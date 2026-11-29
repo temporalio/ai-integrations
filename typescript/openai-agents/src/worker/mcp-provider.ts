@@ -100,11 +100,13 @@ export async function callToolWithMeta(
 const NON_RETRYABLE_PROTOCOL_ERROR_CODES = new Set([-32700, -32600, -32601, -32602]);
 
 // The MCP SDK raises `McpError` (v1) or `ProtocolError` (v2) for a JSON-RPC error response.
-function protocolErrorOf(err: unknown): { code: number; message: string; data?: unknown } | undefined {
+function protocolErrorOf(err: unknown): { code: number; message: string } | undefined {
   for (let current = err, depth = 0; current instanceof Error && depth < 8; current = current.cause, depth++) {
+    // An ApplicationFailure is already classified by whoever threw it.
+    if (current instanceof ApplicationFailure) return undefined;
     const { name, code } = current as Error & { code?: unknown };
     if ((name === 'ProtocolError' || name === 'McpError') && typeof code === 'number') {
-      return current as Error & { code: number; data?: unknown };
+      return current as Error & { code: number };
     }
   }
   return undefined;
@@ -113,8 +115,8 @@ function protocolErrorOf(err: unknown): { code: number; message: string; data?: 
 /**
  * Runs an MCP request. A JSON-RPC error a retry cannot fix (invalid params, invalid request,
  * method not found, parse error) becomes a non-retryable `MCPProtocolError` failure instead of
- * a plain error that the Activity retry policy would retry until it gives up. Any other error
- * is rethrown unchanged.
+ * a plain error that the Activity retry policy would retry until it gives up. Any other error,
+ * including one that is or wraps an ApplicationFailure, is rethrown unchanged.
  */
 export async function failNonRetryableProtocolError<T>(request: () => Promise<T>): Promise<T> {
   try {
@@ -126,7 +128,8 @@ export async function failNonRetryableProtocolError<T>(request: () => Promise<T>
         message: protocolError.message,
         type: MCP_PROTOCOL_ERROR_TYPE,
         nonRetryable: true,
-        details: protocolError.data === undefined ? [protocolError.code] : [protocolError.code, protocolError.data],
+        // The server chooses the contents of the error's `data`, so it is kept out of Workflow History.
+        details: [protocolError.code],
         cause: err instanceof Error ? err : undefined,
       });
     }
@@ -153,8 +156,11 @@ export class StatelessMCPServerProvider {
         rejectCallableToolFilter(s);
         rejectToolMetaResolver(s);
         try {
-          await s.connect();
-          return filterListedTools(s, await failNonRetryableProtocolError(() => s.listTools()));
+          const tools = await failNonRetryableProtocolError(async () => {
+            await s.connect();
+            return s.listTools();
+          });
+          return filterListedTools(s, tools);
         } finally {
           await s.close();
         }
@@ -170,8 +176,10 @@ export class StatelessMCPServerProvider {
         rejectCallableToolFilter(s);
         rejectToolMetaResolver(s);
         try {
-          await s.connect();
-          return await failNonRetryableProtocolError(() => callToolWithMeta(s, input.toolName, input.args, input.meta));
+          return await failNonRetryableProtocolError(async () => {
+            await s.connect();
+            return callToolWithMeta(s, input.toolName, input.args, input.meta);
+          });
         } finally {
           await s.close();
         }
