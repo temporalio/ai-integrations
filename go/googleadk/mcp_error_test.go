@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -213,5 +214,33 @@ func TestMcpToolErrorAfterWorkerStops(t *testing.T) {
 	var appErr *temporal.ApplicationError
 	require.ErrorAs(t, err, &appErr, "CallMcpTool must fail, not return the tool's answer")
 	assert.Equal(t, googleadk.ErrorTypeMCP, appErr.Type())
+	assert.False(t, appErr.NonRetryable())
+}
+
+// TestMcpToolApplicationErrorKeepsRetryability proves an ApplicationError keeps
+// its own type and retryability even when its cause is a JSON-RPC error that a
+// bare MCP request would fail as non-retryable.
+func TestMcpToolApplicationErrorKeepsRetryability(t *testing.T) {
+	cause := &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad"}
+	lookup, err := funcTool("lookup", func(agent.Context, map[string]any) (map[string]any, error) {
+		return nil, temporal.NewApplicationErrorWithCause("order service is warming up", "WarmingUp", cause)
+	})
+	require.NoError(t, err)
+	acts, err := googleadk.NewActivities(googleadk.Config{MCPToolsets: map[string]googleadk.MCPFactory{
+		"orders": func(context.Context) (tool.Toolset, error) {
+			return staticToolset{name: "orders", tools: []tool.Tool{lookup}}, nil
+		},
+	}})
+	require.NoError(t, err)
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestActivityEnvironment()
+	env.RegisterActivityWithOptions(acts.CallMcpTool, activity.RegisterOptions{Name: googleadk.CallMcpToolActivityName})
+
+	_, err = env.ExecuteActivity(googleadk.CallMcpToolActivityName,
+		map[string]any{"Toolset": "orders", "Tool": "lookup", "Args": map[string]any{}})
+
+	var appErr *temporal.ApplicationError
+	require.ErrorAs(t, err, &appErr)
+	assert.Equal(t, "WarmingUp", appErr.Type())
 	assert.False(t, appErr.NonRetryable())
 }
