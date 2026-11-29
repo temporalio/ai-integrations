@@ -204,6 +204,7 @@ export function createModelActivity(
         try {
           const model = await Promise.resolve(modelProvider.getModel(input.modelName));
           const response = await model.getResponse(request);
+          request.signal.throwIfAborted();
           return toSerializedModelResponse(response);
         } catch (error) {
           throw failureOrCancellation(error);
@@ -252,6 +253,8 @@ export function createModelActivity(
           }
           if (modelError !== undefined) throw modelError;
 
+          // Some providers end iteration normally on abort.
+          request.signal.throwIfAborted();
           return events;
         } catch (error) {
           throw failureOrCancellation(error);
