@@ -22,6 +22,9 @@ from agents import (
     ModelBehaviorError,
     RunContextWrapper,
     Tool,
+    ToolOutputFileContent,
+    ToolOutputImage,
+    ToolOutputText,
     _debug,
     default_tool_error_function,
 )
@@ -34,7 +37,7 @@ from agents.tool import (
     FunctionTool,
     ToolErrorFunction,
 )
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from temporalio import activity
 from temporalio import workflow as temporal_workflow
@@ -118,6 +121,62 @@ async def _tool_argument_error(
     if inspect.isawaitable(result):
         result = await result
     return result
+
+
+_TOOL_OUTPUT_MODELS = (ToolOutputText, ToolOutputImage, ToolOutputFileContent)
+_TOOL_OUTPUT: TypeAdapter[ToolOutputText | ToolOutputImage | ToolOutputFileContent] = (
+    TypeAdapter(ToolOutputText | ToolOutputImage | ToolOutputFileContent)
+)
+
+
+def _is_tool_output_item(value: Any) -> bool:
+    """Whether the Agents SDK reads ``value`` as one text, image or file tool output."""
+    if isinstance(value, _TOOL_OUTPUT_MODELS):
+        return True
+    if not isinstance(value, dict) or "type" not in value:
+        return False
+    try:
+        _TOOL_OUTPUT.validate_python(value)
+    except ValidationError:
+        return False
+    return True
+
+
+def _tool_output(result: Any) -> Any:
+    """Return an activity or Nexus operation result as the tool's output.
+
+    A text, image or file output, or a non-empty list of them, goes to the Agents SDK
+    unchanged, so the model receives it as it would from a ``function_tool``. Any other
+    result is sent as its string form.
+
+    Raises:
+        ToolSerializationError: If the result is sent as a string and ``str()`` fails.
+    """
+    if isinstance(result, (list, tuple)):
+        if result and all(_is_tool_output_item(item) for item in result):
+            return result
+    elif _is_tool_output_item(result):
+        return result
+    try:
+        return str(result)
+    except Exception as e:
+        raise ToolSerializationError(
+            "You must return a string representation of the tool output, or something we can call str() on"
+        ) from e
+
+
+def _tool_output_result_type(annotation: Any) -> Any:
+    """Return an activity's return annotation if it names a text, image or file output.
+
+    The data converter leaves out fields that were never set, such as these models'
+    ``type``, so without a result type the Workflow gets them as dicts that the Agents
+    SDK no longer reads as tool outputs.
+    """
+    if annotation in _TOOL_OUTPUT_MODELS or any(
+        _tool_output_result_type(arg) is not None for arg in typing.get_args(annotation)
+    ):
+        return annotation
+    return None
 
 
 def _call_function(method: Any) -> Callable | None:
@@ -421,13 +480,9 @@ def activity_as_tool(
             versioning_intent=versioning_intent,
             summary=summary or schema.description,
             priority=priority,
+            result_type=_tool_output_result_type(ret.ret_type),
         )
-        try:
-            return str(result)
-        except Exception as e:
-            raise ToolSerializationError(
-                "You must return a string representation of the tool output, or something we can call str() on"
-            ) from e
+        return _tool_output(result)
 
     return FunctionTool(
         name=schema.name,
@@ -538,12 +593,7 @@ def nexus_operation_as_tool(
                 if tracked.cancelled and isinstance(e.cause, CancelledError):
                     raise asyncio.CancelledError() from e
                 raise
-        try:
-            return str(result)
-        except Exception as e:
-            raise ToolSerializationError(
-                "You must return a string representation of the tool output, or something we can call str() on"
-            ) from e
+        return _tool_output(result)
 
     return FunctionTool(
         name=schema.name,
@@ -779,7 +829,9 @@ class ToolSerializationError(TemporalError):
 
     This exception is raised when a tool (created from an activity or Nexus operation)
     returns a value that cannot be properly serialized for use by the OpenAI agent.
-    All tool outputs must be convertible to strings for the agent to process them.
+    A tool output that is not a text, image or file output (``ToolOutputText``,
+    ``ToolOutputImage``, ``ToolOutputFileContent`` or a dict of one), or a list of them,
+    must be convertible to a string for the agent to process it.
 
     The error typically occurs when:
     - A tool returns a complex object that doesn't have a meaningful string representation
