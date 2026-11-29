@@ -11,6 +11,8 @@ import static org.mockito.Mockito.when;
 import io.modelcontextprotocol.client.McpSyncClient;
 import io.modelcontextprotocol.spec.McpError;
 import io.modelcontextprotocol.spec.McpSchema;
+import io.temporal.common.converter.DataConverter;
+import io.temporal.common.converter.DefaultDataConverter;
 import io.temporal.failure.ApplicationFailure;
 import java.util.List;
 import java.util.stream.Stream;
@@ -44,7 +46,7 @@ class McpClientActivityImplTest {
             () -> new McpClientActivityImpl(List.of(client)).callTool("srv", REQUEST));
 
     assertTrue(failure.isNonRetryable());
-    assertEquals("McpError", failure.getType());
+    assertConvertedFailure(error, failure);
     assertSame(error, failure.getCause());
   }
 
@@ -52,28 +54,29 @@ class McpClientActivityImplTest {
   @MethodSource("nonRetryableCodes")
   void listToolsProtocolErrorIsNonRetryable(int code) {
     McpSyncClient client = client("srv");
-    when(client.listTools()).thenThrow(protocolError(code));
+    McpError error = protocolError(code);
+    when(client.listTools()).thenThrow(error);
 
     ApplicationFailure failure =
         assertThrows(
             ApplicationFailure.class, () -> new McpClientActivityImpl(List.of(client)).listTools());
 
-    assertTrue(failure.isNonRetryable());
+    assertConvertedFailure(error, failure);
   }
 
   @Test
   void protocolErrorBehindWrapperIsNonRetryable() {
     McpSyncClient client = client("srv");
-    when(client.callTool(any()))
-        .thenThrow(
-            new RuntimeException("wrapped", protocolError(McpSchema.ErrorCodes.INVALID_PARAMS)));
+    RuntimeException error =
+        new IllegalStateException("wrapped", protocolError(McpSchema.ErrorCodes.INVALID_PARAMS));
+    when(client.callTool(any())).thenThrow(error);
 
     ApplicationFailure failure =
         assertThrows(
             ApplicationFailure.class,
             () -> new McpClientActivityImpl(List.of(client)).callTool("srv", REQUEST));
 
-    assertTrue(failure.isNonRetryable());
+    assertConvertedFailure(error, failure);
   }
 
   @Test
@@ -86,6 +89,17 @@ class McpClientActivityImplTest {
 
     assertThrows(McpError.class, () -> activity.callTool("srv", REQUEST));
     assertThrows(IllegalStateException.class, () -> activity.callTool("srv", REQUEST));
+  }
+
+  private static void assertConvertedFailure(
+      RuntimeException original, ApplicationFailure failure) {
+    DataConverter converter = DefaultDataConverter.newDefaultInstance();
+    ApplicationFailure before =
+        (ApplicationFailure) converter.failureToException(converter.exceptionToFailure(original));
+    ApplicationFailure after =
+        (ApplicationFailure) converter.failureToException(converter.exceptionToFailure(failure));
+    assertEquals(before.getType(), after.getType());
+    assertTrue(after.isNonRetryable());
   }
 
   private static McpError protocolError(int code) {

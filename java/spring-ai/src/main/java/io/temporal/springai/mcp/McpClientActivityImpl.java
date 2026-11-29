@@ -4,6 +4,7 @@ import io.modelcontextprotocol.client.McpSyncClient;
 import io.modelcontextprotocol.spec.McpError;
 import io.modelcontextprotocol.spec.McpSchema;
 import io.temporal.failure.ApplicationFailure;
+import io.temporal.serviceclient.CheckedExceptionWrapper;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -96,9 +97,11 @@ public class McpClientActivityImpl implements McpClientActivity {
     Throwable cause = error;
     for (int depth = 0; cause != null && depth < 16; depth++) {
       if (cause instanceof McpError mcpError && isNonRetryable(mcpError)) {
+        // Keep the type Temporal would assign to the original exception, including wrappers.
+        String failureType = CheckedExceptionWrapper.unwrap(error).getClass().getName();
         return ApplicationFailure.newNonRetryableFailureWithCause(
             "MCP client '" + clientName + "' rejected the request: " + error.getMessage(),
-            "McpError",
+            failureType,
             error);
       }
       cause = cause.getCause();
