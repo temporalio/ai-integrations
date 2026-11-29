@@ -81,6 +81,24 @@ test('a rejecting async factory fails the Activity without an unhandled rejectio
   }
 });
 
+test('a fulfilled factory Promise is discarded without reading its value again', async (t) => {
+  const unhandled: unknown[] = [];
+  const listener = (reason: unknown) => unhandled.push(reason);
+  process.on('unhandledRejection', listener);
+  try {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    const fulfilled = Promise.resolve(proxy);
+    revoke();
+    const activities = new StatelessMCPServerProvider('files', (() => fulfilled) as unknown as () => MCPServer)._getActivities();
+    const err = await t.throwsAsync(activities['files-stateless-list-tools']!({}), { instanceOf: ApplicationFailure });
+    t.is(err?.type, 'MCPServerFactoryTypeError');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    t.deepEqual(unhandled, []);
+  } finally {
+    process.off('unhandledRejection', listener);
+  }
+});
+
 test('a thenable factory result is rejected without calling its then', async (t) => {
   let thenCalls = 0;
   const lazy = {

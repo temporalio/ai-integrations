@@ -31,6 +31,8 @@ export function assertMCPServer(name: string, server: unknown): asserts server i
   // type error below fails the Activity, and an unhandled rejection would otherwise crash the Worker.
   // Only a native Promise is touched: a lazy thenable's `.then` can start work, a throwing one would
   // bypass the non-retryable error below, and `.catch()` on a Proxy-wrapped Promise throws.
+  // Both outcomes get a handler: without one, `then` passes a fulfilled value on to a new Promise,
+  // which reads its `then` again and can reject with nothing observing it.
   // `types.isPromise` excludes proxies and also accepts Promises from another realm. The handler is
   // attached with the built-in `then`, so an overridden `catch` or a throwing `then` getter on a
   // native Promise cannot bypass the non-retryable error either.
@@ -39,7 +41,7 @@ export function assertMCPServer(name: string, server: unknown): asserts server i
   // fails with the non-retryable error, but Node may then exit on that unhandled rejection.
   if (types.isPromise(server)) {
     try {
-      void Promise.prototype.then.call(server, undefined, () => undefined);
+      void Promise.prototype.then.call(server, () => undefined, () => undefined);
     } catch {
       // Best effort: the type error below must still be raised.
     }
