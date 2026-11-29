@@ -6,7 +6,13 @@ import { Worker, bundleWorkflowCode } from '@temporalio/worker';
 import { OpenAIAgentsPlugin } from '..';
 import { runningAgentRejectedWorkflow, type RunningAgentRejection } from './workflows/openai-agents';
 import type { AgentCopyCase } from './workflows/openai-agents-copies';
-import { FakeModelProvider, textResponse, toolCallResponse, type FakeModel } from './stubs/openai-agents';
+import {
+  FakeModelProvider,
+  RequestCapturingModelProvider,
+  textResponse,
+  toolCallResponse,
+  type FakeModel,
+} from './stubs/openai-agents';
 import { handoffResponse } from './stubs/openai-agents-fakes';
 import { makeOpenAIAgentsTestFunction, replay } from './helpers/openai-agents';
 
@@ -35,6 +41,36 @@ test('A Workflow module with ES module imports loads with one copy of @openai/ag
   );
   t.is(result, 'ESM module response');
 });
+
+for (const [format, workflowsPath] of [
+  ['ES module', require.resolve('../../src/__tests__/workflows/hosted-search-esm.mjs')],
+  ['CommonJS', require.resolve('../../src/__tests__/workflows/hosted-search-cjs.cjs')],
+] as const) {
+  test(`A Workflow can declare a hosted search tool (${format})`, async (t) => {
+    const { createWorker, taskQueue } = helpers(t);
+    const provider = new RequestCapturingModelProvider();
+    const plugin = new OpenAIAgentsPlugin({ modelProvider: provider });
+    const workflowBundle = await bundleWorkflowCode({
+      workflowsPath,
+      plugins: [plugin],
+    });
+    const worker = await createWorker({ workflowBundle, plugins: [plugin] });
+    await worker.runUntil(async () => {
+      const handle = await t.context.env.client.workflow.start('hostedSearchWorkflow', {
+        taskQueue,
+        workflowId: `hosted-search-${taskQueue}-${Date.now()}`,
+        args: ['Search'],
+        workflowExecutionTimeout: '15 seconds',
+      });
+      t.is(await handle.result(), 'captured');
+      t.like(provider.lastRequest?.tools[0], {
+        type: 'hosted_tool',
+        providerData: { type: 'web_search' },
+      });
+      await Worker.runReplayHistory({ workflowBundle, plugins: [plugin] }, await handle.fetchHistory());
+    });
+  });
+}
 
 test('A Workflow module with ES module imports bundles one copy of @openai/agents-core with async chunks off', async (t) => {
   const plugin = new OpenAIAgentsPlugin({ modelProvider: new FakeModelProvider([]) });

@@ -419,6 +419,9 @@ export class OpenAIAgentsPlugin extends SimplePlugin {
     const existingHook = baseOptions.webpackConfigHook;
     return {
       ...baseOptions,
+      // Hosted tool constructors share an entry point with the OpenAI API client.
+      // The client uses FinalizationRegistry and only runs in model Activities.
+      ignoreModules: [...(baseOptions.ignoreModules ?? []), 'openai'],
       webpackConfigHook: (config) => {
         const cfg = existingHook ? existingHook(config) : config;
         const existingEntry = cfg.entry;
