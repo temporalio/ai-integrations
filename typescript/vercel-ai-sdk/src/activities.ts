@@ -68,25 +68,34 @@ async function callProvider<T>(call: () => PromiseLike<T>): Promise<T> {
 // codes stay retryable.
 const NON_RETRYABLE_MCP_ERROR_CODES = new Set([-32700, -32600, -32601, -32602]);
 
+// The JSON-RPC error response behind an MCP client error. `@ai-sdk/mcp` does not export
+// `MCPClientError`, so it is recognised by name. After a retried tool call, the SDK puts the final
+// error in the `cause` of an error that has no `code`.
+function findJsonRpcError(error: unknown): { code: number; message: string } | undefined {
+  while (AISDKError.isInstance(error) && error.name === 'MCPClientError') {
+    const { code, message, cause } = error as AISDKError & { code?: number };
+    if (code !== undefined) return { code, message };
+    error = cause;
+  }
+  return undefined;
+}
+
 // An MCP request that fails the same way on retry becomes a non-retryable failure instead of an
 // error that the Activity retry policy would retry until it gives up.
 async function failNonRetryableMcpError<T>(request: () => Promise<T>): Promise<T> {
   try {
     return await request();
   } catch (error) {
-    // `@ai-sdk/mcp` does not export `MCPClientError`, so it is recognised by name. It carries the
-    // `code` of a JSON-RPC error response.
-    if (
-      AISDKError.isInstance(error) &&
-      error.name === 'MCPClientError' &&
-      NON_RETRYABLE_MCP_ERROR_CODES.has((error as AISDKError & { code?: number }).code as number)
-    ) {
+    const rpcError = findJsonRpcError(error);
+    if (rpcError !== undefined && NON_RETRYABLE_MCP_ERROR_CODES.has(rpcError.code)) {
+      // No `cause`: the original error holds the whole error response of the server, and Event
+      // History must not record its `data`.
       throw ApplicationFailure.create({
-        message: error.message,
+        message: rpcError.message,
         // The type the other MCP integrations give to the same failure.
         type: 'MCPProtocolError',
         nonRetryable: true,
-        cause: error,
+        details: [rpcError.code],
       });
     }
     throw error;
@@ -265,7 +274,8 @@ function describeValue(value: unknown): string {
 }
 
 async function resolveMcpClient(name: string, factory: McpClientFactory, clientArgs: unknown): Promise<MCPClient> {
-  const client = await factory(clientArgs);
+  // A factory connects to the server, so it can fail with a JSON-RPC error on `initialize`.
+  const client = await failNonRetryableMcpError(async () => await factory(clientArgs));
   if (client == null || typeof client.tools !== 'function' || typeof client.close !== 'function') {
     // A rejected client may still hold a connection; release it before failing. Best-effort, so a
     // cleanup error can't replace the validation failure.
