@@ -598,3 +598,89 @@ async def test_stream_record_merges_provider_text_deltas(
     direct = ChatResponse.from_updates(updates)
     # ChatResponse.text strips the trailing whitespace of the last delta.
     assert rebuilt.text == direct.text == "".join(parts).strip()
+
+
+class _FinalizingStreamClient(BaseChatClient[Any]):
+    def __init__(self, updates: Sequence[ChatResponseUpdate]) -> None:
+        super().__init__()
+        self._updates = updates
+
+    def _inner_get_response(
+        self,
+        *,
+        messages: Sequence[Message],
+        stream: bool,
+        options: Mapping[str, Any],
+        **kwargs: Any,
+    ) -> (
+        Awaitable[ChatResponse[Any]]
+        | ResponseStream[ChatResponseUpdate, ChatResponse[Any]]
+    ):
+        async def _emit() -> AsyncIterator[ChatResponseUpdate]:
+            for update in self._updates:
+                yield update
+
+        def _finalize(updates: Sequence[ChatResponseUpdate]) -> ChatResponse[Any]:
+            for update in updates:
+                for content in update.contents:
+                    if content.type == "text" and content.annotations:
+                        for annotation in content.annotations:
+                            props = annotation.setdefault("additional_properties", {})
+                            props["mcp_document_id"] = "doc1"
+                            props["document_title"] = "Spec"
+                            props["source"] = "searchindex"
+            return ChatResponse.from_updates(updates)
+
+        if stream:
+            return ResponseStream(_emit(), finalizer=_finalize)
+
+        async def _plain() -> ChatResponse[Any]:
+            return _finalize(self._updates)
+
+        return _plain()
+
+
+@pytest.mark.parametrize(
+    "streaming_topic", [None, "events"], ids=["no-topic", "with-topic"]
+)
+async def test_stream_record_preserves_provider_finalizer_enrichments(
+    monkeypatch: pytest.MonkeyPatch, streaming_topic: str | None
+) -> None:
+    if streaming_topic is not None:
+        _install_fake_stream(monkeypatch, _FakeStream())
+    updates = [
+        ChatResponseUpdate(
+            role="assistant",
+            model="gpt-4o",
+            contents=[
+                Content.from_text(
+                    "See doc1.",
+                    annotations=[
+                        {
+                            "type": "citation",
+                            "url": "mcp://searchindex/doc1",
+                            "additional_properties": {"annotation_index": 0},
+                        }
+                    ],
+                )
+            ],
+        )
+    ]
+    activities = ChatClientActivities(
+        {"model": lambda: _FinalizingStreamClient(updates)}
+    )
+    record = await ActivityEnvironment().run(
+        activities.invoke_model_streaming,
+        InvokeModelStreamingInput(
+            model="model", messages=_messages(), streaming_topic=streaming_topic
+        ),
+    )
+    rebuilt = ChatResponse.from_updates([load_update(entry) for entry in record])
+    annotations = rebuilt.messages[0].contents[0].annotations
+    assert annotations is not None
+    assert annotations[0].get("additional_properties") == {
+        "annotation_index": 0,
+        "mcp_document_id": "doc1",
+        "document_title": "Spec",
+        "source": "searchindex",
+    }
