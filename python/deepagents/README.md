@@ -631,8 +631,13 @@ count.
   classes defined inside a workflow method cannot be restored. Unsupported
   state fails with `DeepAgentsWorkflowError` before the first model call when
   present at startup. Later state changes are checked at subsequent breakpoints.
-  Tuples follow native msgpack semantics and restore as lists. Mapping keys,
-  excluded Pydantic fields and private attributes are checked for data loss.
+  Tuples follow native msgpack semantics and restore as lists. Use plain
+  dictionaries for mapping state because LangGraph decodes `defaultdict`,
+  `OrderedDict`, and `Counter` as `dict`. Mapping keys, excluded Pydantic fields
+  and private attributes are checked for data loss. Typed structured responses
+  remain available to middleware and in the final result. If custom graph
+  routing carries a structured response into another run, declare its type
+  in the graph state schema so it can be restored on a fresh worker.
 - **Checkpoint storage:** the driver uses an in-workflow `InMemorySaver`, creating
   one when the agent has none. A caller-supplied `InMemorySaver` retains its
   serializer and requires a configured `thread_id`. Subclasses are accepted.
@@ -644,8 +649,12 @@ count.
   LangGraph's typed serialization with types allowed by the graph's schema and
   must be resumed with the same graph and middleware definitions. Give each
   driven agent a unique, stable `name`, including agents with different prompts,
-  models or tools. A name or graph-shape mismatch fails the Workflow Task so a
-  matching worker can retry it. Configuration and user metadata are not carried.
+  models or tools. When a workflow drives multiple agents, call
+  `temporalio.deepagents.get_checkpoint_agent_name(state_snapshot)` to pick
+  which agent to resume before calling `run_deep_agent`. The helper returns
+  `None` for an absent snapshot or a legacy transcript snapshot. A name or
+  graph-shape mismatch fails the Workflow Task so a matching worker can retry
+  it. Configuration and user metadata are not carried.
   Restore a checkpoint snapshot once into an empty thread. Pass the carried
   input or `None` when restoring; new messages belong to a new invocation.
   By default, mapping inputs omit `messages` and `files` on rollover because the checkpoint
@@ -666,7 +675,8 @@ count.
   Sub-agent interrupts require a caller-owned saver and thread ID too; they
   cannot be detected at startup, and are rejected if encountered without them.
   Driver-owned savers use exit durability to avoid retaining each intermediate
-  sub-agent transcript. Public static breakpoints end callbacks normally.
+  sub-agent transcript. LangChain segments share a parent callback run within
+  each Temporal run. Continuing as new starts a new callback run.
 - **Recursion limits:** the remaining budget applies to the entire unfinished
   invocation, across all continued runs. Continue-as-new does not reset it.
   The framework's configured default is preserved (including LangGraph's
@@ -678,9 +688,9 @@ count.
 - **Conversation workflows:** your workflow owns its input queue and between-turn
   rollover policy. This helper resumes an unfinished invocation and expects the
   workflow signature `(input, state_snapshot=None)` shown above. It does not
-  restart a completed answer to keep a conversation open. Plain agents and
-  wrappers without a compiled graph containing a `model` node warn and run once
-  through `ainvoke`; they cannot honor `continue_as_new_after`. If agent input
+  restart a completed answer to keep a conversation open. Unnamed agents and
+  wrappers without a compiled graph containing a `model` node warn and run
+  once through `ainvoke` with automatic rollover disabled. If agent input
   differs from workflow input, pass `continue_as_new_input` with the workflow's
   first argument, and use `None` as agent input when restoring the checkpoint.
   This argument is required for every `Command` resume. The carried input

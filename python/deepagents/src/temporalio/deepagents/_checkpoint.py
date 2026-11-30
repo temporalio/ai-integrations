@@ -16,11 +16,15 @@ import inspect
 import math
 import warnings
 import zlib
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any, cast, get_args, get_type_hints
 
 from langchain.agents.middleware import HumanInTheLoopMiddleware
 from langchain_core.runnables import RunnableConfig
+from langchain_core.runnables.config import (
+    ensure_config,
+    get_async_callback_manager_for_config,
+)
 from langgraph.channels.base import BaseChannel
 from langgraph.channels.untracked_value import UntrackedValue
 from langgraph.checkpoint.base import Checkpoint, CheckpointMetadata
@@ -69,6 +73,8 @@ class _CheckpointSerializer(JsonPlusSerializer):
 
 class _DriverSaver(InMemorySaver):
     """Observe resolved configuration through LangGraph's saver extension point."""
+
+    recursion_limit: int
 
     def __init__(
         self, *, serde: JsonPlusSerializer, backend: InMemorySaver | None = None
@@ -149,6 +155,17 @@ class _DriverSaver(InMemorySaver):
         return super().get_next_version(*args, **kwargs)
 
 
+def _read_checkpoint(
+    state_snapshot: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    carried = state_snapshot.get(SNAPSHOT_KEY) if state_snapshot else None
+    if carried is None:
+        return None
+    if not isinstance(carried, Mapping) or carried.get("version") != 1:
+        raise DeepAgentsWorkflowError("Unsupported Deep Agents checkpoint snapshot.")
+    return carried
+
+
 def _serializer(agent: Any) -> JsonPlusSerializer:
     """Allow checkpoint types declared by the graph, including message classes."""
     allowed = {
@@ -160,6 +177,13 @@ def _serializer(agent: Any) -> JsonPlusSerializer:
         if isinstance(channel, BaseChannel)
         for typ in (channel.ValueType, channel.UpdateType)
     ]
+    return _CheckpointSerializer(
+        allowed_msgpack_modules=allowed | _schema_classes(pending)
+    )
+
+
+def _schema_classes(pending: list[Any]) -> set[tuple[str, str]]:
+    allowed: set[tuple[str, str]] = set()
     seen: set[Any] = set()
     unhashable: list[Any] = []
     while pending:
@@ -183,7 +207,7 @@ def _serializer(agent: Any) -> JsonPlusSerializer:
                 # Unresolved annotations are not permission to import a type
                 # supplied by the snapshot. Its module must be known here.
                 pass
-    return _CheckpointSerializer(allowed_msgpack_modules=allowed)
+    return allowed
 
 
 def _check_restored_types(original: Any, restored: Any) -> None:
@@ -207,9 +231,15 @@ def _check_restored_types(original: Any, restored: Any) -> None:
             and "<locals>" not in typ.__qualname__
         )
         if not same_type and not sequence:
+            actual = f"{decoded_type.__module__}.{decoded_type.__qualname__}"
+            detail = (
+                "Use a plain dict for this state value."
+                if isinstance(value, Mapping) and decoded_type is dict
+                else "Declare importable state types in the graph schema; local classes are not supported."
+            )
             raise DeepAgentsWorkflowError(
-                f"Checkpoint state type {typ.__module__}.{typ.__qualname__} cannot be restored. "
-                "Declare importable state types in the graph schema; local classes are not supported."
+                f"Checkpoint state type {typ.__module__}.{typ.__qualname__} cannot be restored "
+                f"as its original type. LangGraph decoded it as {actual}. {detail}"
             )
         if isinstance(value, Mapping):
             if len(value) != len(decoded):
@@ -393,7 +423,7 @@ async def run(
     continue_as_new_input: Any = _UNSET,
 ) -> Any:
     """Drive public static breakpoints; carry only a settled root checkpoint."""
-    carried = state_snapshot.get(SNAPSHOT_KEY) if state_snapshot else None
+    carried = _read_checkpoint(state_snapshot)
     if state_snapshot and carried is None:
         input = _merge_files(_merge_snapshot(input, state_snapshot), state_snapshot)
     if not isinstance(agent, CompiledStateGraph) or "model" not in agent.nodes:
@@ -411,6 +441,19 @@ async def run(
     if workflow.in_workflow() and workflow.current_update_info() is not None:
         automatic = False
     name = agent.get_name()
+    owned = agent.checkpointer is None
+    if not owned and not isinstance(agent.checkpointer, InMemorySaver):
+        raise DeepAgentsWorkflowError(
+            "run_deep_agent requires an InMemorySaver or no checkpointer."
+        )
+    if name == "LangGraph" and carried is None:
+        warnings.warn(
+            "run_deep_agent cannot automatically continue an unnamed agent as new; "
+            "pass a unique, stable name= to create_deep_agent or compile.",
+            stacklevel=2,
+        )
+        return await agent.ainvoke(input)
+
     carry_input = (
         _carry_input(input)
         if continue_as_new_input is _UNSET
@@ -425,10 +468,6 @@ async def run(
             raise DeepAgentsWorkflowError(
                 "Command resumes require continue_as_new_input matching the workflow's first argument."
             )
-        if name == "LangGraph":
-            raise DeepAgentsWorkflowError(
-                "run_deep_agent requires a unique, stable agent name; pass name= to create_deep_agent or compile."
-            )
         return _validate_workflow_signature(carry_input)
 
     rollover_validated = automatic and _rollover_allowed()
@@ -440,11 +479,6 @@ async def run(
             "Deep Agent input cannot be copied for checkpoint execution."
         ) from exc
     serde = _serializer(agent)
-    owned = agent.checkpointer is None
-    if not owned and not isinstance(agent.checkpointer, InMemorySaver):
-        raise DeepAgentsWorkflowError(
-            "run_deep_agent requires an InMemorySaver or no checkpointer."
-        )
     # The carry uses schema-declared types. A supplied saver retains its serializer.
     saver = _DriverSaver(
         serde=serde, backend=cast(InMemorySaver | None, agent.checkpointer)
@@ -469,10 +503,6 @@ async def run(
         raise DeepAgentsWorkflowError("recursion_limit must be at least 1.")
     untracked: dict[str, Any] = {}
     if carried is not None:
-        if not isinstance(carried, Mapping) or carried.get("version") != 1:
-            raise DeepAgentsWorkflowError(
-                "Unsupported Deep Agents checkpoint snapshot."
-            )
         if carried.get("graph") != shape:
             raise CheckpointMismatchError(
                 "The graph's nodes, state channels or name changed since its checkpoint. Use a matching worker version."
@@ -555,16 +585,75 @@ async def run(
         configurable["thread_id"] = str(workflow.uuid4())
     config["configurable"] = configurable
     graph = agent.copy({"checkpointer": saver, "config": None})
-    if not _can_resume_interrupts(agent) and _requires_interrupts(agent):
+    can_resume_interrupts = _can_resume_interrupts(agent)
+    if not can_resume_interrupts and _requires_interrupts(agent):
         raise DeepAgentsWorkflowError(
             "Application interrupts require an explicit InMemorySaver and configurable.thread_id so the caller can resume the agent."
         )
     if not automatic:
         return await graph.ainvoke(input, config)
 
+    # Each stream is a LangChain run. Give its callbacks the same parent
+    # throughout this invocation in the current Temporal run.
+    callbacks = get_async_callback_manager_for_config(ensure_config(config))
+    parent = await callbacks.on_chain_start(
+        None,
+        input,
+        name=config.pop("run_name", None) or name,
+        run_id=config.pop("run_id", None),
+    )
+    config["callbacks"] = parent.get_child()
+    try:
+        result, rollover = await _run_segments(
+            graph,
+            input,
+            config,
+            saver=saver,
+            can_resume_interrupts=can_resume_interrupts,
+            serde=serde,
+            shape=shape,
+            budget=budget,
+            restored=carried is not None,
+            carry_input=carry_input,
+            continue_as_new_after=continue_as_new_after,
+            validate_rollover=validate_rollover,
+            rollover_validated=rollover_validated,
+            arg_types=arg_types,
+        )
+    except BaseException as exc:
+        await parent.on_chain_error(exc)
+        raise
+    await parent.on_chain_end(result)
+    if rollover is not None:
+        # A callback may await while a new handler starts.
+        if not _rollover_allowed():
+            await workflow.wait_condition(workflow.all_handlers_finished)
+        workflow.continue_as_new(args=rollover)
+    return result
+
+
+async def _run_segments(
+    graph: CompiledStateGraph,
+    input: Any,
+    config: RunnableConfig,
+    *,
+    saver: _DriverSaver,
+    can_resume_interrupts: bool,
+    serde: JsonPlusSerializer,
+    shape: dict[str, Any],
+    budget: int | None,
+    restored: bool,
+    carry_input: Any,
+    continue_as_new_after: int | None,
+    validate_rollover: Callable[[], list[type] | None],
+    rollover_validated: bool,
+    arg_types: list[type] | None,
+) -> tuple[Any, list[Any] | None]:
+    configurable = config.setdefault("configurable", {})
+    owned = saver.backend is None
     initial = await saver.aget_tuple(config)
     resuming = (
-        carried is None
+        not restored
         and initial is not None
         and (input is None or isinstance(input, Command))
     )
@@ -577,7 +666,7 @@ async def run(
     if initial is not None and input is not None and not isinstance(input, Command):
         previous_step += 1
     next_nodes = (await graph.aget_state(initial.config)).next if initial else ()
-    progressed = carried is None and initial is not None
+    progressed = not restored and initial is not None
     keys = (
         list(graph.output_channels)
         if not isinstance(graph.output_channels, str)
@@ -594,11 +683,11 @@ async def run(
         else list(graph.stream_channels or keys)
     )
     output_keys = list(dict.fromkeys([*state_keys, *untracked_keys]))
+    local_serde = serde
+    response_types: set[type] = set()
     while True:
         if budget is not None and hasattr(saver, "recursion_limit"):
             managed_offset["steps"] = saver.recursion_limit - budget + 1
-        if budget is not None and budget <= 0:
-            raise DeepAgentsWorkflowError("Deep Agent exceeded its recursion limit.")
         values: dict[str, Any] = {}
         interrupts: list[Any] = []
         try:
@@ -624,39 +713,53 @@ async def run(
             raise DeepAgentsWorkflowError(
                 "Deep Agent exceeded its recursion limit."
             ) from exc
+        # LangChain types structured_response with a TypeVar. The live model
+        # result supplies the concrete class for this in-memory invocation.
+        # A carried snapshot still uses only classes declared by the graph.
+        response = values.get("structured_response")
+        if response is not None and type(response) not in response_types:
+            response_types.add(type(response))
+            local_serde = local_serde.with_msgpack_allowlist(
+                _schema_classes([type(response)])
+            )
+            if owned:
+                saver.serde = local_serde
         configurable.pop("checkpoint_id", None)
         saved = await saver.aget_tuple(config)
         if saved is None:
             raise DeepAgentsWorkflowError("Graph checkpoint metadata is missing.")
-        step = saved.metadata["step"]
-        if budget is None:
-            budget = saver.recursion_limit + (1 if resuming else 0)
-        if budget is not None:
-            budget -= step - previous_step
-            if budget < 0:
-                raise DeepAgentsWorkflowError(
-                    "Deep Agent exceeded its recursion limit."
-                )
+        step: int = saved.metadata["step"]
+        remaining_steps = (
+            budget if budget is not None else saver.recursion_limit + int(resuming)
+        ) - (step - previous_step)
+        budget = remaining_steps
         previous_step = step
-        state = await graph.aget_state(saved.config)
-        progressed = progressed or "model" in next_nodes
-        next_nodes = state.next
         result = (
             values.get(keys[0])
             if isinstance(graph.output_channels, str)
             else {key: value for key, value in values.items() if key in keys}
         )
         if interrupts:
-            if not _can_resume_interrupts(agent):
+            if not can_resume_interrupts:
                 raise DeepAgentsWorkflowError(
                     "Application interrupts require an explicit InMemorySaver and configurable.thread_id so the caller can resume the agent."
                 )
-            return {
-                **(result if isinstance(result, dict) else {}),
-                "__interrupt__": interrupts,
-            }
-        if not state.next:
-            return result
+            return (
+                {
+                    **(result if isinstance(result, dict) else {}),
+                    "__interrupt__": interrupts,
+                },
+                None,
+            )
+        # LangGraph runs the final superstep, honoring any interrupt before
+        # checking the limit on the following tick, even when no tasks remain.
+        if remaining_steps < 0:
+            raise DeepAgentsWorkflowError("Deep Agent exceeded its recursion limit.")
+        state = await graph.aget_state(saved.config)
+        progressed = progressed or "model" in next_nodes
+        next_nodes = state.next
+        if not next_nodes:
+            return result, None
         # Materialize tracked state and validate before the first paid model
         # call, even when this execution never needs a rollover.
         checkpoint = {
@@ -670,8 +773,8 @@ async def run(
                 },
             },
         }
-        data = _round_trip(serde, checkpoint)
-        at_model = state.next == ("model",)
+        data = _round_trip(local_serde, checkpoint)
+        at_model = next_nodes == ("model",)
         if at_model:
             allowed = _rollover_allowed()
             if allowed and not rollover_validated:
@@ -691,6 +794,8 @@ async def run(
                     raise DeepAgentsWorkflowError(
                         "Cannot carry an unsettled graph checkpoint."
                     )
+                if local_serde is not serde:
+                    data = _round_trip(serde, checkpoint)
                 snapshot = {
                     SNAPSHOT_KEY: {
                         "version": 1,
@@ -740,7 +845,7 @@ async def run(
                         "The workflow's state_snapshot parameter must decode the Deep Agents checkpoint. "
                         "Use an annotation such as dict[str, Any] | None."
                     ) from None
-                workflow.continue_as_new(args=[carry_input, snapshot])
+                return result, [carry_input, snapshot]
             progressed = True
         # Keep every invocation-local value within this run. Only small,
         # losslessly serializable ones cross continue-as-new.

@@ -260,6 +260,25 @@ def _as_message_list(input: Any) -> list[Any]:
     return [input]
 
 
+def get_checkpoint_agent_name(state_snapshot: Mapping[str, Any] | None) -> str | None:
+    """Read the agent name from a checkpoint snapshot for workflow dispatch.
+
+    Returns None for an absent snapshot or a legacy transcript snapshot.
+    """
+    from temporalio.deepagents._checkpoint import _read_checkpoint
+
+    carried = _read_checkpoint(state_snapshot)
+    if carried is None:
+        return None
+    graph = carried.get("graph")
+    name = graph.get("name") if isinstance(graph, Mapping) else None
+    if not isinstance(name, str) or not name:
+        raise DeepAgentsWorkflowError(
+            "Deep Agents checkpoint snapshot has no agent name."
+        )
+    return name
+
+
 async def run_deep_agent(
     agent: Any,
     input: Any,
@@ -285,14 +304,15 @@ async def run_deep_agent(
     loops own their between-turn rollover decisions. Application interrupts are
     returned to the caller; these flows require an explicit ``InMemorySaver``
     and a configured ``thread_id`` so the caller can resume. Caller-configured
-    static breakpoints disable automatic rollover. Plain agents or wrappers
+    static breakpoints disable automatic rollover. Unnamed agents and wrappers
     that do not expose a compiled graph run once. Call ``agent.ainvoke`` directly
     to omit this driver entirely.
 
     The graph must use an in-memory checkpointer or none; no external checkpoint
     I/O runs inside the workflow. The enclosing ``@workflow.run`` method must
-    accept ``(input, state_snapshot=None)``. Give the agent a stable, unique
-    ``name``. Pass ``continue_as_new_input`` when the agent input differs from
+    accept ``(input, state_snapshot=None)`` for automatic rollover. Give each
+    such agent a stable, unique ``name``. Use :func:`get_checkpoint_agent_name`
+    to route a snapshot when the workflow drives multiple agents. Pass ``continue_as_new_input`` when the agent input differs from
     the workflow input, including every ``Command`` resume. Signal and Update
     handlers run to completion without automatic rollover.
 

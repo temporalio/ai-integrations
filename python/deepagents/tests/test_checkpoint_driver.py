@@ -8,6 +8,7 @@ import copy
 import dataclasses
 import time
 import uuid
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
@@ -21,6 +22,7 @@ from langchain.agents.middleware import (
     AgentState,
     ModelCallLimitMiddleware,
 )
+from langchain.agents.structured_output import ToolStrategy
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.channels.untracked_value import UntrackedValue
@@ -34,7 +36,12 @@ from pydantic import BaseModel, Field, PrivateAttr
 from typing_extensions import NotRequired
 
 from temporalio import workflow
-from temporalio.deepagents import DeepAgentsWorkflowError, _checkpoint, _serde
+from temporalio.deepagents import (
+    DeepAgentsWorkflowError,
+    _checkpoint,
+    _serde,
+    get_checkpoint_agent_name,
+)
 from temporalio.deepagents.testing import FakeModel
 
 
@@ -307,11 +314,7 @@ class ReportMiddleware(AgentMiddleware):
         assert isinstance(state["report"].authors[0], Author)
 
 
-@pytest.mark.parametrize("strict_msgpack", [False, True])
-async def test_nested_schema_types_survive_rollover(
-    monkeypatch: pytest.MonkeyPatch, strict_msgpack: bool
-) -> None:
-    monkeypatch.setenv("LANGGRAPH_STRICT_MSGPACK", str(strict_msgpack).lower())
+async def test_nested_schema_types_survive_rollover() -> None:
     model = FakeModel([_tool_reply(0), _tool_reply(1), "Done."])
 
     def factory() -> Any:
@@ -322,6 +325,39 @@ async def test_nested_schema_types_survive_rollover(
     result, carries = await _drive(factory, rollover=True)
     assert len(carries) == 2
     assert result["report"].authors[0].name == "Ada"
+
+
+@pytest.mark.parametrize("rollover", [False, True])
+async def test_structured_output_reaches_after_model_middleware(rollover: bool) -> None:
+    class CheckReport(AgentMiddleware):
+        async def aafter_model(self, state: Any, runtime: Any) -> None:
+            if response := state.get("structured_response"):
+                assert isinstance(response, Report)
+                assert isinstance(response.authors[0], Author)
+
+    reply = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "Report",
+                "args": {"authors": [{"name": "Ada"}]},
+                "id": "report",
+            }
+        ],
+    )
+    model = FakeModel([_tool_reply(0), reply])
+
+    def factory() -> Any:
+        return create_deep_agent(
+            name="test-agent",
+            model=model,
+            response_format=ToolStrategy(Report),
+            middleware=[CheckReport()],
+        )
+
+    result, carries = await _drive(factory, rollover=rollover)
+    assert result["structured_response"] == Report(authors=[Author(name="Ada")])
+    assert len(carries) == int(rollover)
 
 
 async def test_driver_preserves_the_supplied_savers_serializer() -> None:
@@ -602,14 +638,22 @@ async def test_snapshots_are_bound_to_a_named_agent() -> None:
             continue_as_new_after=1,
             state_snapshot=carry.snapshot,
         )
-    with pytest.raises(DeepAgentsWorkflowError, match="unique, stable agent name"):
-        await _checkpoint.run(
-            create_deep_agent(model=model),
-            {},
-            continue_as_new_after=1,
-            state_snapshot=None,
-        )
+    assert get_checkpoint_agent_name(carry.snapshot) == "test-agent"
+    assert get_checkpoint_agent_name({"messages": []}) is None
+    assert get_checkpoint_agent_name(None) is None
     assert model._cursor == 1
+
+
+async def test_unnamed_agent_warns_and_runs_without_rollover() -> None:
+    model = FakeModel([_tool_reply(0), "Done."])
+    with pytest.warns(
+        UserWarning, match="cannot automatically continue an unnamed agent"
+    ):
+        result, carries = await _drive(
+            lambda: create_deep_agent(model=model), rollover=True
+        )
+    assert result["messages"][-1].content == "Done."
+    assert not carries
 
 
 async def test_checkpoint_snapshot_is_rejected_by_legacy_driver() -> None:
@@ -675,6 +719,27 @@ async def test_falsy_thread_ids_support_interrupts(thread_id: Any) -> None:
     assert result["messages"][-1].content == "Done."
 
 
+async def test_application_interrupt_at_recursion_limit_matches_native() -> None:
+    def factory(model: FakeModel) -> Any:
+        return create_deep_agent(
+            name="test-agent",
+            model=model,
+            checkpointer=InMemorySaver(),
+            interrupt_on={"ls": True},
+        ).with_config({"configurable": {"thread_id": "approval"}, "recursion_limit": 3})
+
+    input = {"messages": [{"role": "user", "content": "Go."}]}
+    native_model = FakeModel([_tool_reply(0)])
+    native = await factory(native_model).ainvoke(input)
+    model = FakeModel([_tool_reply(0)])
+    driven, carries = await _drive(lambda: factory(model), rollover=False, input=input)
+    assert [item.value for item in driven["__interrupt__"]] == [
+        item.value for item in native["__interrupt__"]
+    ]
+    assert model._cursor == native_model._cursor == 1
+    assert not carries
+
+
 async def test_serialization_and_deepcopy_errors_fail_before_model_work() -> None:
     class Uncopyable:
         def __deepcopy__(self, memo: Any) -> Any:
@@ -721,6 +786,20 @@ def test_lossy_mapping_keys_fail_explicitly(key: Any) -> None:
         _checkpoint._round_trip(serde, {key: "value"})
 
 
+@pytest.mark.parametrize(
+    "value", [defaultdict(int, count=1), OrderedDict(count=1), Counter(count=1)]
+)
+def test_checkpoint_error_identifies_lossy_mapping_type(value: Any) -> None:
+    serde = _checkpoint._serializer(
+        create_deep_agent(name="test-agent", model=FakeModel(["Unused."]))
+    )
+    with pytest.raises(
+        DeepAgentsWorkflowError,
+        match=rf"collections\.{type(value).__name__} .*decoded it as builtins\.dict",
+    ):
+        _checkpoint._round_trip(serde, {"state": value})
+
+
 def test_checkpoint_serialization_accepts_tuples_and_nan() -> None:
     serde = _checkpoint._serializer(
         create_deep_agent(name="test-agent", model=FakeModel(["Unused."]))
@@ -728,12 +807,34 @@ def test_checkpoint_serialization_accepts_tuples_and_nan() -> None:
     _checkpoint._round_trip(serde, {"tuple": (1, "two", (3, float("nan")))})
 
 
-async def test_breakpoint_rollover_does_not_report_callback_errors() -> None:
+@pytest.mark.parametrize("rollover", [False, True])
+async def test_segments_share_a_callback_root_in_each_run(rollover: bool) -> None:
     from langchain_core.callbacks import AsyncCallbackHandler
 
     errors = []
+    roots: list[uuid.UUID] = []
+    started: dict[uuid.UUID, uuid.UUID | None] = {}
+    ended: set[uuid.UUID] = set()
 
     class Handler(AsyncCallbackHandler):
+        async def on_chain_start(
+            self,
+            serialized: Any,
+            inputs: Any,
+            *,
+            run_id: uuid.UUID,
+            parent_run_id: uuid.UUID | None = None,
+            **kwargs: Any,
+        ) -> None:
+            started[run_id] = parent_run_id
+            if parent_run_id is None:
+                roots.append(run_id)
+
+        async def on_chain_end(
+            self, outputs: Any, *, run_id: uuid.UUID, **kwargs: Any
+        ) -> None:
+            ended.add(run_id)
+
         async def on_chain_error(self, error: BaseException, **kwargs: Any) -> None:
             errors.append(error)
 
@@ -742,10 +843,12 @@ async def test_breakpoint_rollover_does_not_report_callback_errors() -> None:
         lambda: create_deep_agent(name="test-agent", model=model).with_config(
             {"callbacks": [Handler()]}
         ),
-        rollover=True,
+        rollover=rollover,
     )
-    assert len(carries) == 2
+    assert len(carries) == (2 if rollover else 0)
     assert result["messages"][-1].content == "Done."
+    assert len(roots) == len(carries) + 1
+    assert all(root in ended and root in started.values() for root in roots)
     assert errors == []
 
 

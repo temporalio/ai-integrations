@@ -615,7 +615,7 @@ class HandlerAgentWorkflow:
         return self.completed
 
     async def _turn(self, message: str) -> str:
-        agent = create_deep_agent(model="fake:model")
+        agent = create_deep_agent(name="handler-agent", model="fake:model")
         result = await run_deep_agent(
             agent,
             {"messages": [{"role": "user", "content": message}]},
