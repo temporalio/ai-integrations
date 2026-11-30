@@ -25,6 +25,7 @@ __all__ = [
     "activity_as_tool",
     "tool_as_activity",
     "run_deep_agent",
+    "get_checkpoint_agent_name",
     "create_temporal_deep_agent",
     "get_model_profile",
     "DeepAgentsWorkflowError",
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
     from temporalio.deepagents.workflow import (
         DeepAgentsWorkflowError,
         create_temporal_deep_agent,
+        get_checkpoint_agent_name,
         get_model_profile,
         run_deep_agent,
     )
@@ -62,6 +64,7 @@ def __getattr__(name: str) -> object:
     if name in (
         "DeepAgentsWorkflowError",
         "run_deep_agent",
+        "get_checkpoint_agent_name",
         "create_temporal_deep_agent",
         "get_model_profile",
     ):

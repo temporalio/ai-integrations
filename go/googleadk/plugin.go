@@ -8,7 +8,6 @@ import (
 	"sync"
 
 	"go.opentelemetry.io/otel"
-	otelloglobal "go.opentelemetry.io/otel/log/global"
 
 	"go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
@@ -63,7 +62,7 @@ func NewPlugin(cfg Config) (worker.Plugin, error) {
 	// construction are still seen.
 	warnOnGlobals := func() {
 		warnOnNonReplaySafeTelemetryProviders(log.NewStructuredLogger(slog.Default()),
-			otel.GetTracerProvider(), otelloglobal.GetLoggerProvider(), otel.GetMeterProvider())
+			otel.GetTracerProvider(), otel.GetLoggerProvider(), otel.GetMeterProvider())
 	}
 	p, err := temporal.NewSimplePlugin(temporal.SimplePluginOptions{
 		Name: "go.temporal.io/googleadk",
