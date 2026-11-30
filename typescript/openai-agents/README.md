@@ -96,7 +96,7 @@ main();
 
 Differences from the upstream runner:
 
-- `runConfig.model` accepts a model name string or a `TemporalModel`. The Worker's `modelProvider` resolves it inside the model Activity. As upstream, it applies to agents that set no model of their own. Upstream's docs say it overrides every agent's model, but its code and tests let an agent's own model win, and the plugin follows the code. The Python plugin follows the Python SDK, where the run's model wins.
+- `runConfig.model` accepts a model name string or a `TemporalModel`. The Worker's `modelProvider` resolves it inside the model Activity. As upstream, it applies to agents that set no model of their own. The Python plugin follows the Python SDK, where the run's model wins.
 - `signal` is not supported. Use Temporal cancellation APIs, such as `CancellationScope`, to cancel Workflow work.
 - If the cancellation scope `run()` started in is cancelled, `run()` throws the `CancelledFailure`, and a streamed run fails with it, even if the run ended on a tool's output or failed another way. As upstream, an `agent.asTool()` tool returns a nested run's failure, including a cancelled model Activity, as its output, and with `toolUseBehavior: 'stop_on_first_tool'` the run ends on that output.
 
