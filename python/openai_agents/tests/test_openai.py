@@ -2998,12 +2998,32 @@ async def test_response_serialization():
     await pydantic_data_converter.encode([model_response])
 
 
-async def assert_status_retry_behavior(
+@pytest.mark.parametrize(
+    ("status", "expected_attempt", "retry_policy"),
+    [
+        pytest.param(408, 2, None, id="408-retried"),
+        pytest.param(409, 2, None, id="409-retried"),
+        pytest.param(429, 2, None, id="429-retried"),
+        pytest.param(500, 2, None, id="500-retried"),
+        pytest.param(400, 1, None, id="400-final"),
+        pytest.param(403, 1, None, id="403-final"),
+        pytest.param(404, 1, None, id="404-final"),
+        pytest.param(
+            429,
+            1,
+            RetryPolicy(
+                maximum_attempts=2,
+                non_retryable_error_types=["APIStatusError"],
+            ),
+            id="429-final-by-policy",
+        ),
+    ],
+)
+async def test_exception_handling(
     status: int,
     client: Client,
-    should_retry: bool,
-    *,
-    retry_policy: RetryPolicy | None = None,
+    expected_attempt: int,
+    retry_policy: RetryPolicy | None,
 ) -> None:
     def status_error(status: int) -> ModelResponse:
         with workflow.unsafe.imports_passed_through():
@@ -3048,31 +3068,11 @@ async def assert_status_retry_behavior(
             async for event in workflow_handle.fetch_history_events():
                 if event.HasField("activity_task_started_event_attributes"):
                     found = True
-                    if should_retry:
-                        assert event.activity_task_started_event_attributes.attempt == 2
-                    else:
-                        assert event.activity_task_started_event_attributes.attempt == 1
+                    assert (
+                        event.activity_task_started_event_attributes.attempt
+                        == expected_attempt
+                    )
             assert found
-
-
-async def test_exception_handling(client: Client):
-    await assert_status_retry_behavior(408, client, should_retry=True)
-    await assert_status_retry_behavior(409, client, should_retry=True)
-    await assert_status_retry_behavior(429, client, should_retry=True)
-    await assert_status_retry_behavior(500, client, should_retry=True)
-
-    await assert_status_retry_behavior(400, client, should_retry=False)
-    await assert_status_retry_behavior(403, client, should_retry=False)
-    await assert_status_retry_behavior(404, client, should_retry=False)
-    await assert_status_retry_behavior(
-        429,
-        client,
-        should_retry=False,
-        retry_policy=RetryPolicy(
-            maximum_attempts=2,
-            non_retryable_error_types=["APIStatusError"],
-        ),
-    )
 
 
 def _openai_status_error(status: int, headers: dict[str, str]) -> APIStatusError:

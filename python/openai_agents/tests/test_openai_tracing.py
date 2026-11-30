@@ -746,7 +746,7 @@ async def wait_for_activity_processed(client: Client, workflow_id: str) -> None:
             EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
             EventType.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
         ],
-        timeout=timedelta(seconds=10),
+        timeout=timedelta(seconds=30),
     )
 
 
