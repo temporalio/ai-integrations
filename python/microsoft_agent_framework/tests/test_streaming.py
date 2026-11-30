@@ -364,6 +364,35 @@ async def test_stream_publish_failure_types(
     assert fake.published
 
 
+class _PlainIteratorClient:
+    """Returns a plain async iterator, which has no finalizer to run."""
+
+    additional_properties: dict[str, Any] = {}
+
+    def get_response(
+        self, *args: Any, **kwargs: Any
+    ) -> AsyncIterator[ChatResponseUpdate]:
+        del args, kwargs
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            yield ChatResponseUpdate(
+                role="assistant", contents=[Content.from_text("streamed text")]
+            )
+
+        return updates()
+
+
+async def test_streamed_call_accepts_a_plain_async_iterator() -> None:
+    client: Any = _PlainIteratorClient()
+    activities = ChatClientActivities({"model": lambda: client})
+    record = await ActivityEnvironment().run(
+        activities.invoke_model_streaming,
+        InvokeModelStreamingInput(model="model", messages=_messages()),
+    )
+    rebuilt = ChatResponse.from_updates([load_update(entry) for entry in record])
+    assert rebuilt.text == "streamed text"
+
+
 async def test_model_error_with_topic_stays_the_model_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

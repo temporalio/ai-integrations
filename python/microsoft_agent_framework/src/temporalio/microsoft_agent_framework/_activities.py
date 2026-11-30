@@ -12,7 +12,7 @@ from email.utils import parsedate_to_datetime
 from functools import wraps
 from typing import Any, TypeVar, cast
 
-from agent_framework import ChatResponseUpdate, SupportsChatGetResponse
+from agent_framework import ChatResponseUpdate, ResponseStream, SupportsChatGetResponse
 
 from temporalio import activity
 from temporalio.contrib.workflow_streams import WorkflowStreamClient
@@ -378,8 +378,10 @@ class ChatClientActivities:
                 # place (the OpenAI Responses client adds MCP search and Azure
                 # AI Search citation metadata and pairs completed computer
                 # calls). The workflow can only rebuild the response from the
-                # record, so the record is taken after it.
-                await stream.get_final_response()
+                # record, so the record is taken after it. A client that returns a
+                # plain async iterator has no finalizer to run.
+                if isinstance(stream, ResponseStream):
+                    await stream.get_final_response()
 
         def record() -> list[dict[str, Any]]:
             recorder = _serde.StreamRecorder()
