@@ -2745,7 +2745,7 @@ requires-dist = [
     { name = "mcp-types", specifier = ">=2,<3" },
     { name = "pydantic", specifier = ">=2,<3" },
     { name = "temporalio", specifier = ">=1.36.0,<2" },
-    { name = "temporalio-nexus-mcp", git = "https://github.com/temporalio/nexus-connector-mcp?subdirectory=python&rev=299847040da7c73bae8a76e8633b89be39085a29" },
+    { name = "temporalio-nexus-mcp", git = "https://github.com/temporalio/nexus-connector-mcp?subdirectory=python&rev=long%2Fmcp-inbound-authoring-py" },
 ]
 
 [package.metadata.requires-dev]
@@ -2767,7 +2767,7 @@ dev = [
 [[package]]
 name = "temporalio-nexus-mcp"
 version = "0.0.0"
-source = { git = "https://github.com/temporalio/nexus-connector-mcp?subdirectory=python&rev=299847040da7c73bae8a76e8633b89be39085a29#299847040da7c73bae8a76e8633b89be39085a29" }
+source = { git = "https://github.com/temporalio/nexus-connector-mcp?subdirectory=python&rev=long%2Fmcp-inbound-authoring-py#1804cc041b84450c316f28fd46a01611bf7736ac" }
 dependencies = [
     { name = "mcp" },
     { name = "temporalio" },
