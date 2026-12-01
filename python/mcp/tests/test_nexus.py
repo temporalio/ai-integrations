@@ -5,29 +5,23 @@ from datetime import timedelta
 from typing import Any, cast
 from uuid import uuid4
 
+import nexusrpc.handler
 import pytest
+from mcp import Client as MCPClient
+from mcp.server.mcpserver import MCPServer
+from mcp.types import RequestParamsMeta, TextContent
 
-from temporalio import workflow
-from temporalio.mcp import NexusService, TemporalMCPClient
-
-with workflow.unsafe.imports_passed_through():
-    import nexusrpc
-    import nexusrpc.handler
-    from mcp import Client as MCPClient
-    from mcp.server.mcpserver import MCPServer
-    from mcp.types import RequestParamsMeta, TextContent
-
-    from temporalio import nexus, nexus_mcp
-    from temporalio.client import Client, WorkflowFailureError
-    from temporalio.exceptions import ApplicationError, is_cancelled_exception
-    from temporalio.mcp import MCPPlugin
-    from temporalio.testing import WorkflowEnvironment
-    from temporalio.worker import Replayer
-    from tests.helpers import new_worker
+from temporalio import nexus, nexusmcp, workflow
+from temporalio.client import Client, WorkflowFailureError
+from temporalio.exceptions import ApplicationError, is_cancelled_exception
+from temporalio.mcp import MCPPlugin, NexusService, TemporalMCPClient
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Replayer
+from tests.helpers import new_worker
 
 
 @nexusrpc.service
-@nexus_mcp.service
+@nexusmcp.service
 class Tools:
     echo: nexusrpc.Operation[dict[str, str], dict[str, str]]
     fail: nexusrpc.Operation[dict[str, str], str]
@@ -44,23 +38,23 @@ class SlowTool:
 
 
 @nexusrpc.handler.service_handler(service=Tools)
-@nexus_mcp.service_handler
+@nexusmcp.service_handler
 class ToolHandler:
-    @nexus_mcp.tool(description="Echo the supplied value")
+    @nexusmcp.tool(description="Echo the supplied value")
     @nexusrpc.handler.sync_operation
     async def echo(
         self, _ctx: nexusrpc.handler.StartOperationContext, input: dict[str, str]
     ) -> dict[str, str]:
         return input
 
-    @nexus_mcp.tool(description="Return a tool error")
+    @nexusmcp.tool(description="Return a tool error")
     @nexusrpc.handler.sync_operation
     async def fail(
         self, _ctx: nexusrpc.handler.StartOperationContext, _input: dict[str, str]
     ) -> str:
         raise ApplicationError("tool failed", non_retryable=True)
 
-    @nexus_mcp.tool(description="Run a durable tool")
+    @nexusmcp.tool(description="Run a durable tool")
     @nexus.workflow_run_operation
     async def slow(
         self, ctx: nexus.WorkflowRunOperationContext, input: dict[str, str]

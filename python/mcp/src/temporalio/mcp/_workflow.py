@@ -30,7 +30,7 @@ from temporalio.mcp._nexus import _registration_key
 from temporalio.workflow import ActivityConfig
 
 if TYPE_CHECKING:
-    from temporalio.nexus_mcp.workflow import NexusMCPClient
+    from temporalio.nexusmcp.workflow import NexusMCPClient
 
 
 class TemporalMCPClient:
@@ -100,7 +100,7 @@ class TemporalMCPClient:
                 type="MCPUnsupportedOption",
                 non_retryable=True,
             )
-        from temporalio.nexus_mcp.workflow import NexusMCPClient
+        from temporalio.nexusmcp.workflow import NexusMCPClient
 
         self._nexus = NexusMCPClient(**destination)
         return self._nexus
