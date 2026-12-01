@@ -33,8 +33,8 @@ Skip it if the whole agent runs in one Activity. Relay already sees that as one 
 | One Relay trace per Workflow run | Every Activity rebuilds a Relay scope stack from a context rooted at the Workflow's first Run Id. Activities on any Worker, in any process and on any retry join the same trace. Child Workflows and continue-as-new join it too. |
 | Any agent framework | The context travels in Temporal headers, so it reaches an Activity whichever plugin started it. That covers [LangGraph](#langgraph) nodes and tasks, OpenAI Agents SDK model and tool calls, and Activities you start yourself. |
 | Relay-managed model calls | `relay_openai_client()` returns an `AsyncOpenAI` whose chat completion and response calls run through `nemo_relay.llm.execute`, so Relay's guardrails, request intercepts, sanitizers and pricing apply. It works with OpenAI-compatible endpoints such as NVIDIA NIM. |
-| Relay-managed tool calls | `governed_activity_as_tool(fn)` is `activity_as_tool` plus governance. The Worker runs the Activity through `nemo_relay.tools.execute`, so Relay's tool guardrails and intercepts apply. |
-| Durable approvals | A Relay rejection of a governed tool becomes a non-retryable `ApplicationError` of type `RelayGuardrailRejected`. The Workflow records a pending approval, shows it through the `tool_approvals` Query and waits for the `approve_tool` Update. No process has to stay alive while it waits. On approval the tool runs again. A decision covers one tool call. |
+| Relay-managed tool calls | `governed_activity_as_tool(fn)` is `activity_as_tool` plus governance. The Worker runs the Activity through `nemo_relay.tools.execute`, so Relay's tool guardrails and intercepts apply. The call has its own Activity type, `nemo_relay.governed.<activity name>`, which only a Worker with the plugin registers. |
+| Durable approvals | When a guardrail built with `requires_temporal_approval` rejects a governed tool, the Activity fails with a non-retryable `ApplicationError` of type `RelayApprovalRequired`. The Workflow records a pending approval, shows it through the `tool_approvals` Query and waits for the `approve_tool` Update. No process has to stay alive while it waits. On approval the tool runs again. A decision covers one tool call. |
 | Relay asks Temporal | `requires_temporal_approval(predicate)` builds a Relay tool guardrail that queries the Workflow's approval ledger before it allows a call. The approval never travels in arguments or headers, so neither the model nor an Activity input can forge it. |
 
 ## Install
@@ -194,6 +194,16 @@ output. Pass `on_deny="raise"` to fail the tool call instead.
 A decision is for the one tool call that `tool_call_id` names. If the model makes the same call
 again, the new call shows up as a pending approval of its own.
 
+Only a guardrail built with `requires_temporal_approval` asks for a decision. No decision changes
+the rejection of any other Relay guardrail, so nobody is asked about it: the Activity fails with
+type `RelayGuardrailRejected` and the call is denied at once. A call that a guardrail rejects
+after its approval is denied too. For these calls the model gets the rejection as the tool's
+output, and with `on_deny="raise"` the Activity's failure fails the tool call.
+
+Relay runs guardrails in the order of their priority and stops at the first one that rejects.
+Give a guardrail that blocks a call outright a lower priority number than the approval guardrail.
+Otherwise a person is asked about a call that is rejected after the approval.
+
 ## How it works
 
 - **Nothing from Relay runs in the Workflow.** `nemo_relay` is a native extension with
@@ -205,10 +215,18 @@ again, the new call shows up as a pending approval of its own.
   caller's Relay scope instead, so the run continues the caller's trace.
 - **Workers can get the plugin one at a time.** An Activity that arrives without the header runs
   as before.
+- **A governed tool runs only on a Worker that has the plugin.** For each Activity a Worker is
+  given, the plugin registers a second Activity type, `nemo_relay.governed.<activity name>`, that
+  runs the same function through Relay. A governed tool call is scheduled on that type. A Worker
+  that has the Activity but not the plugin fails the task as not registered, and Temporal retries
+  it until a Worker with the plugin takes it. So during a rollout the call waits. It does not run
+  without its guardrails. The Worker that runs the Workflow needs the plugin too: without it the
+  tool starts no Activity and the Workflow Task fails.
 - **Errors keep their type.** Relay turns an exception raised inside a managed call into a
   `RuntimeError`. The plugin raises the Activity's original exception again, so a non-retryable
   `ApplicationError` stays non-retryable. Only a guardrail rejection becomes
-  `RelayGuardrailRejected`. For a model call the transport answers `403` with
+  `RelayGuardrailRejected`, or `RelayApprovalRequired` when the guardrail is one built with
+  `requires_temporal_approval`. For a model call the transport answers `403` with
   `x-should-retry: false`, which the OpenAI Agents plugin maps to a non-retryable error.
 - **A model answer comes back only when Relay is done with it.** An HTTP error from the endpoint
   reaches the OpenAI SDK as it came. If Relay fails after the endpoint answered, for example in an
@@ -224,7 +242,7 @@ again, the new call shows up as a pending approval of its own.
   name and the arguments the Activity got, defaults included, and sends both with the rejection.
   The guardrail computes the key again before it allows the approved call. If the arguments have
   changed, for example because a deployment changed a default during the wait, the call does not
-  run and the Workflow fails.
+  run and is denied.
 - **Payloads stay small.** The plugin adds two headers to an Activity: the Relay context, and for
   a governed tool its name and call id. It adds nothing to Activity inputs or results. A guardrail
   rejection carries the tool's arguments in its failure details, and the `tool_approvals` Query
@@ -246,6 +264,11 @@ again, the new call shows up as a pending approval of its own.
 - `requires_temporal_approval` can approve only tools made with `governed_activity_as_tool`. For
   any other tool call that its predicate selects, the guardrail raises and Relay does not run the
   tool.
+- `requires_temporal_approval` needs an `async def` Activity. The guardrail queries the Workflow
+  with the Activity's Client, and a sync Activity has none. There the guardrail raises on the
+  first attempt, before anyone is asked.
+- A governed entry point exists for the Activities a Worker has when `NeMoRelayPlugin` configures
+  it. An Activity that a later plugin adds has none, and neither does a dynamic Activity.
 
 ## Documentation
 

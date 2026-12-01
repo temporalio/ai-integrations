@@ -19,10 +19,13 @@ Predicate = Callable[[str, dict[str, Any]], bool]
 ReasonFn = Callable[[str, dict[str, Any]], str]
 
 
-@dataclass(frozen=True)
+@dataclass
 class _GovernedCall:
     tool_call_id: str
     attempt_kind: str
+    approval_required: bool = False
+    """Set by a :func:`requires_temporal_approval` guardrail when it rejects the call. Relay stops
+    at the first guardrail that rejects, so the rejection it reports is that guardrail's."""
 
 
 _GOVERNED_CALL: ContextVar[_GovernedCall | None] = ContextVar(
@@ -31,15 +34,16 @@ _GOVERNED_CALL: ContextVar[_GovernedCall | None] = ContextVar(
 
 
 @contextmanager
-def governed_call(tool_call_id: str, attempt_kind: str) -> Generator[None]:
+def governed_call(tool_call_id: str, attempt_kind: str) -> Generator[_GovernedCall]:
     """Mark the code inside as one attempt of a governed tool call (the interceptor does this).
 
     A guardrail built with :func:`requires_temporal_approval` reads it to know which tool call it
-    is asked about.
+    is asked about, and records on it that the call needs an approval.
     """
-    token = _GOVERNED_CALL.set(_GovernedCall(tool_call_id, attempt_kind))
+    call = _GovernedCall(tool_call_id, attempt_kind)
+    token = _GOVERNED_CALL.set(call)
     try:
-        yield
+        yield call
     finally:
         _GOVERNED_CALL.reset(token)
 
@@ -60,6 +64,13 @@ def requires_temporal_approval(
     call, the retries of its activity included. Approvals never travel in the call itself, so
     neither the model nor the activity input can forge one.
 
+    A rejection by this guardrail fails the activity with an ``ApplicationError`` of type
+    ``RelayApprovalRequired``, and the workflow then asks a person. A rejection by any other
+    guardrail has the type ``RelayGuardrailRejected``, and nobody is asked. Relay runs guardrails
+    in the order of their priority and stops at the first one that rejects. Give a guardrail that
+    no approval can change a lower priority number than this one, or a person is asked about a
+    call that is rejected after the approval.
+
     Register it with ``nemo_relay.guardrails.register_tool_conditional_execution`` or from a Relay
     plugin's ``register`` via ``context.register_tool_conditional_execution_guardrail``.
 
@@ -75,7 +86,10 @@ def requires_temporal_approval(
             when a conditional guardrail raises (it fails closed).
     """
 
-    def rejection(tool_name: str, args: dict[str, Any]) -> str:
+    def needs_approval(
+        call: _GovernedCall, tool_name: str, args: dict[str, Any]
+    ) -> str:
+        call.approval_required = True
         if callable(reason):
             return reason(tool_name, args)
         return reason or f"human approval required for {tool_name}"
@@ -94,16 +108,19 @@ def requires_temporal_approval(
                 "requires_temporal_approval needs a tool call started by "
                 "governed_activity_as_tool"
             )
+        # A sync activity has no client, and this raises. It does so on the first attempt too,
+        # before a person is asked for a decision that could not be looked up.
+        client = activity.client()
         if call.attempt_kind != "post_approval":
             # The workflow takes a decision only for a call it has seen rejected, so the first
             # attempt has none to look up.
-            return rejection(tool_name, args)
+            return needs_approval(call, tool_name, args)
         info = activity.info()
         if not info.workflow_id:
             raise RuntimeError(
                 "requires_temporal_approval needs a workflow-owned activity"
             )
-        handle = activity.client().get_workflow_handle(
+        handle = client.get_workflow_handle(
             info.workflow_id, run_id=info.workflow_run_id
         )
         ledger = await handle.query(ledger_query, result_type=ToolApprovalLedger)
@@ -111,7 +128,7 @@ def requires_temporal_approval(
         decision = ledger.decisions.get(call.tool_call_id)
         # The decision must be for this tool call, and for the arguments the call has now.
         if decision is None or not decision.approved or decision.approval_key != key:
-            return rejection(tool_name, args)
+            return needs_approval(call, tool_name, args)
 
         from nemo_relay import scope
 

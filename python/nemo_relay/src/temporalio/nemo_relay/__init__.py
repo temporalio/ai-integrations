@@ -22,6 +22,7 @@ from temporalio.nemo_relay._approvals import (
 )
 from temporalio.nemo_relay._errors import (
     CONTEXT_HEADER,
+    RELAY_APPROVAL_REQUIRED,
     RELAY_GUARDRAIL_REJECTED,
     TOOL_HEADER,
 )
@@ -33,6 +34,7 @@ from temporalio.nemo_relay._transport import RelayHttpxTransport, relay_openai_c
 __all__ = [
     "APPROVE_TOOL_UPDATE",
     "CONTEXT_HEADER",
+    "RELAY_APPROVAL_REQUIRED",
     "RELAY_GUARDRAIL_REJECTED",
     "TOOL_APPROVALS_QUERY",
     "TOOL_HEADER",

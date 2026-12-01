@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, Collection
 from contextlib import asynccontextmanager
 from typing import Any
 
+from temporalio.nemo_relay._entry_points import with_governed_entry_points
 from temporalio.nemo_relay._interceptor import NeMoRelayInterceptor
 from temporalio.plugin import SimplePlugin
 from temporalio.worker import WorkflowRunner
@@ -28,6 +29,10 @@ class NeMoRelayPlugin(SimplePlugin):
     Adds :class:`~._interceptor.NeMoRelayInterceptor` to the client and worker and, when a Relay
     plugin configuration is given, activates Relay's plugin host (observability exporters, PII
     redaction, pricing, custom policy components) for the lifetime of ``Worker.run``.
+
+    For each activity of the worker it also registers the activity type that a governed tool call
+    is scheduled on, ``nemo_relay.governed.<activity name>`` (see :mod:`._entry_points`). A worker
+    that does not have the plugin does not have that type, so it cannot run a governed call.
 
     Compose it after any OpenTelemetry plugin and before the agent framework's plugin
     (``OpenAIAgentsPlugin``, ``LangGraphPlugin``)::
@@ -102,6 +107,7 @@ class NeMoRelayPlugin(SimplePlugin):
         super().__init__(
             "nvidia.NeMoRelayPlugin",
             interceptors=[interceptor],
+            activities=with_governed_entry_points,
             workflow_runner=workflow_runner,
             run_context=run_context,
         )

@@ -56,6 +56,19 @@ async def test_call_that_is_not_a_governed_tool_fails_closed() -> None:
         await ActivityEnvironment().run(guard, "open_ticket", ARGS)
 
 
+async def test_an_activity_without_a_client_fails_before_a_person_is_asked() -> None:
+    guard = requires_temporal_approval(lambda name, args: True)
+
+    async def first_attempt() -> str | None:
+        with governed_call("call-1", "initial"):
+            return await guard("open_ticket", ARGS)
+
+    # A sync activity has no client, like this environment. The guardrail could not look up
+    # the decision later, so it does not ask for one.
+    with pytest.raises(RuntimeError, match="No client available"):
+        await ActivityEnvironment().run(first_attempt)
+
+
 class _Workflow:
     """Stands in for the client and the workflow handle the guardrail queries."""
 
@@ -133,12 +146,15 @@ async def test_only_the_approved_call_with_its_arguments_is_allowed(
     guard = requires_temporal_approval(lambda name, args: True, reason=REASON)
     workflow = _Workflow(ledger)
 
-    async def call_one() -> str | None:
-        with governed_call("call-1", attempt_kind):
-            return await guard("open_ticket", ARGS)
+    async def call_one() -> tuple[str | None, bool]:
+        with governed_call("call-1", attempt_kind) as call:
+            return await guard("open_ticket", ARGS), call.approval_required
 
     environment = ActivityEnvironment(client=cast(Client, cast(object, workflow)))
-    assert await environment.run(call_one) == (None if allowed else REASON)
+    # A rejection by this guardrail is marked on the call: an approval can let the call through.
+    assert await environment.run(call_one) == (
+        (None, False) if allowed else (REASON, True)
+    )
     # The guardrail asks the run that owns the activity, and only when a decision can exist.
     info = environment.info
     assert (

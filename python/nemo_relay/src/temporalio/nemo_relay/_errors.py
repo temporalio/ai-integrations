@@ -9,6 +9,11 @@ from __future__ import annotations
 RELAY_GUARDRAIL_REJECTED = "RelayGuardrailRejected"
 """``ApplicationError.type`` raised when a NeMo Relay guardrail rejects a tool or LLM call."""
 
+RELAY_APPROVAL_REQUIRED = "RelayApprovalRequired"
+"""``ApplicationError.type`` raised when the guardrail that rejects a tool call is one built with
+:func:`~._policy.requires_temporal_approval`. A person's approval can let such a call through. No
+approval changes a rejection of type :data:`RELAY_GUARDRAIL_REJECTED`."""
+
 CONTEXT_HEADER = "__nemo_relay_context"
 """Header carrying the Relay propagation context (``{"version", "parent_uuid", "root_uuid"}``)."""
 

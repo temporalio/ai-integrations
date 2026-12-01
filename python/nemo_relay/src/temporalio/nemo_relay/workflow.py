@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import json
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import timedelta
@@ -25,9 +24,11 @@ from temporalio.nemo_relay._approvals import (
     PendingToolApproval,
     ToolApprovalDecision,
     ToolApprovalLedger,
-    approval_key,
 )
-from temporalio.nemo_relay._errors import RELAY_GUARDRAIL_REJECTED
+from temporalio.nemo_relay._errors import (
+    RELAY_APPROVAL_REQUIRED,
+    RELAY_GUARDRAIL_REJECTED,
+)
 from temporalio.nemo_relay._governance import (
     GovernanceState,
     NextStart,
@@ -74,21 +75,45 @@ def _install_handlers(state: GovernanceState) -> None:
     workflow.set_update_handler(APPROVE_TOOL_UPDATE, handler, validator=validator)
 
 
-def _rejection(err: ActivityError) -> dict[str, Any] | None:
-    """Return the details of a Relay guardrail rejection, or None for any other failure."""
+@dataclasses.dataclass(frozen=True)
+class _Rejection:
+    """A Relay guardrail's rejection of a governed tool call, read from the activity's failure."""
+
+    reason: str
+    approval_required: bool
+    """Whether a person's approval can let the call through."""
+    args: dict[str, Any]
+    approval_key: str
+
+    def answer(self) -> str:
+        """Return the tool output that tells the model about a rejection nobody can lift."""
+        return f"Tool call rejected by a NeMo Relay guardrail: {self.reason}"
+
+
+def _rejection(err: ActivityError) -> _Rejection | None:
+    """Return the Relay guardrail rejection in ``err``, or None for any other failure."""
     cause = err.cause
-    if (
-        not isinstance(cause, ApplicationError)
-        or cause.type != RELAY_GUARDRAIL_REJECTED
+    if not isinstance(cause, ApplicationError) or cause.type not in (
+        RELAY_APPROVAL_REQUIRED,
+        RELAY_GUARDRAIL_REJECTED,
     ):
         return None
     details: dict[str, Any] = {}
     for detail in cause.details:
         if isinstance(detail, dict):
             details.update(detail)
-    if not details.get("reason"):
-        details["reason"] = cause.message
-    return details
+    args = details.get("args")
+    key = details.get("approval_key")
+    return _Rejection(
+        reason=str(details.get("reason") or cause.message),
+        # The guardrail checks a decision against the worker's arguments and key. A rejection
+        # that does not carry them could never be approved.
+        approval_required=cause.type == RELAY_APPROVAL_REQUIRED
+        and isinstance(args, dict)
+        and isinstance(key, str),
+        args=args if isinstance(args, dict) else {},
+        approval_key=key if isinstance(key, str) else "",
+    )
 
 
 def governed_activity_as_tool(
@@ -100,22 +125,37 @@ def governed_activity_as_tool(
 ) -> Tool:
     """Like :func:`temporalio.openai_agents.workflow.activity_as_tool`, plus durable approvals.
 
-    When NeMo Relay rejects the tool call (a conditional-execution guardrail returned a reason), the
-    workflow records a :class:`~._approvals.PendingToolApproval`, exposes it through the
-    ``tool_approvals`` query, and waits durably for an ``approve_tool`` update. On approval the
-    activity runs again; the Relay guardrail then finds the decision in the ledger (see
-    :func:`~._policy.requires_temporal_approval`) and lets the call through.
+    The tool call is scheduled on the activity's governed entry point, the activity type
+    ``nemo_relay.governed.<activity name>``. Only a worker that has the plugin registers that type
+    (see :mod:`._entry_points`), so no worker runs the call without NeMo Relay's guardrails.
+
+    When a guardrail built with :func:`~._policy.requires_temporal_approval` rejects the tool
+    call, the workflow records a :class:`~._approvals.PendingToolApproval`, exposes it through
+    the ``tool_approvals`` query, and waits durably for an ``approve_tool`` update. On approval
+    the activity runs again; the guardrail then finds the decision in the ledger and lets the call
+    through.
 
     A decision covers one tool call. When the model makes the same call again, that call waits for
     a decision of its own.
+
+    No approval changes the rejection of any other guardrail, so the workflow asks nobody about
+    it: the call is denied at once. A call that a guardrail rejects after the approval is denied
+    too.
 
     Args:
         fn: A ``@activity.defn`` function.
         approval_timeout: How long to wait for a human. ``None`` waits forever. On timeout the call
             is treated as denied.
-        on_deny: ``"return_message"`` hands the model a denial message so the agent can adapt;
-            ``"raise"`` fails the tool call.
+        on_deny: What a denied call does. ``"return_message"`` hands the model a message that
+            says who or what denied the call, so the agent can adapt. ``"raise"`` fails the tool
+            call: with an ``ApplicationError`` of type ``ToolCallDenied`` after a person's denial
+            or the timeout, and with the activity's own failure after a guardrail's rejection.
         **activity_options: Forwarded to ``activity_as_tool`` (timeouts, retry policy, ...).
+
+    Raises:
+        RuntimeError: Inside the tool when the worker that runs the workflow does not have
+            :class:`~._plugin.NeMoRelayPlugin`. Without it the activity would start with no
+            guardrail.
     """
     base = activity_as_tool(fn, **activity_options)
     if not isinstance(
@@ -134,6 +174,13 @@ def governed_activity_as_tool(
 
     async def invoke(ctx: ToolContext[Any], input_json: str) -> Any:
         state = governance_state()
+        if not state.interceptor_present:
+            # The interceptor sends the call to the governed entry point. Without it the activity
+            # would start under its own type, on any worker, with no guardrail.
+            raise RuntimeError(
+                f"The governed tool {tool_name} needs NeMoRelayPlugin on the worker that runs "
+                "the workflow"
+            )
         state.tools_by_activity[activity_name] = tool_name
         _install_handlers(state)
         tool_call_id = str(workflow.uuid4())
@@ -157,24 +204,25 @@ def governed_activity_as_tool(
             rejection = _rejection(err)
             if rejection is None:
                 raise
+            if not rejection.approval_required and on_deny == "raise":
+                raise
 
-        reason = str(rejection["reason"])
-        # The guardrail compares the decision's key with the key of the arguments it sees, so the
-        # ledger uses the worker's key and arguments, not the model's JSON.
-        args = rejection.get("args")
-        key = rejection.get("approval_key")
-        if not isinstance(args, dict) or not isinstance(key, str):
-            # A worker whose version of the plugin does not send them.
-            args = json.loads(input_json) if input_json else {}
-            key = approval_key(tool_name, args)
+        reason = rejection.reason
+        if not rejection.approval_required:
+            # No decision changes what this guardrail answers, so nobody is asked.
+            workflow.logger.info("NeMo Relay rejected %s (%s)", tool_name, reason)
+            return rejection.answer()
 
         workflow.logger.info(
             "NeMo Relay rejected %s (%s); waiting for human approval", tool_name, reason
         )
+        # The guardrail compares the decision's key with the key of the arguments it sees, so the
+        # ledger uses the worker's key and arguments, not the model's JSON.
+        key = rejection.approval_key
         state.ledger.pending[tool_call_id] = PendingToolApproval(
             tool_call_id=tool_call_id,
             tool_name=tool_name,
-            args=args,
+            args=rejection.args,
             approval_key=key,
             reason=reason,
             requested_at=workflow.now(),
@@ -201,13 +249,31 @@ def governed_activity_as_tool(
             state.ledger.pending.pop(tool_call_id, None)
         decision = state.ledger.decisions[tool_call_id]
 
-        if decision.approved:
-            return await attempt("post_approval")
+        if not decision.approved:
+            message = (
+                f"Tool call denied by {decision.approver}: {decision.note or reason}"
+            )
+            if on_deny == "raise":
+                raise ApplicationError(
+                    message, type="ToolCallDenied", non_retryable=True
+                )
+            return message
 
-        message = f"Tool call denied by {decision.approver}: {decision.note or reason}"
-        if on_deny == "raise":
-            raise ApplicationError(message, type="ToolCallDenied", non_retryable=True)
-        return message
+        try:
+            return await attempt("post_approval")
+        except ActivityError as err:
+            # The approval does not get the call past a guardrail that rejects it now: another
+            # guardrail, or the approval guardrail when the arguments are no longer the ones the
+            # decision was made for. The person is not asked a second time.
+            rejection = _rejection(err)
+            if rejection is None or on_deny == "raise":
+                raise
+        workflow.logger.info(
+            "NeMo Relay rejected %s after its approval (%s)",
+            tool_name,
+            rejection.reason,
+        )
+        return rejection.answer()
 
     return dataclasses.replace(base, on_invoke_tool=invoke)
 

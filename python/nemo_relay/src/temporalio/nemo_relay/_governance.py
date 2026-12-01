@@ -32,6 +32,10 @@ class GovernanceState:
     tools_by_activity: dict[str, str] = field(default_factory=dict)
     next_start: dict[str, NextStart] = field(default_factory=dict)
     handlers_installed: bool = False
+    interceptor_present: bool = False
+    """Set by the plugin's workflow interceptor. Without the interceptor a governed tool's
+    activity would start under its own type and with no tool header, and no guardrail would see
+    it."""
 
 
 def governance_state() -> GovernanceState:
@@ -42,6 +46,14 @@ def governance_state() -> GovernanceState:
         state = GovernanceState()
         inst.__dict__[_STATE_ATTR] = state
     return state
+
+
+def mark_interceptor_present() -> None:
+    """Record on the running workflow that the plugin's interceptor is in place."""
+    inst = workflow.instance()
+    # A workflow class without __dict__ cannot hold the state, and so cannot use governed tools.
+    if hasattr(inst, "__dict__"):
+        governance_state().interceptor_present = True
 
 
 def consume_next_start(activity_name: str) -> NextStart | None:

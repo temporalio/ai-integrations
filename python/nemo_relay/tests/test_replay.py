@@ -1,16 +1,14 @@
 """Replay a recorded run of the fleet triage agent through both plugins.
 
-In the recorded run a NeMo Relay guardrail rejected the P0 ticket, the workflow waited for the
-``approve_tool`` update, and the second attempt of the tool went through. Replaying it shows that
-the workflow-side code (headers, governance state, dynamic handlers) is deterministic and that
-neither plugin has side effects during replay.
+In the recorded run the approval guardrail rejected the P0 ticket, the workflow waited for the
+``approve_tool`` update, and the second attempt of the tool went through. Both attempts ran on
+the tool's governed entry point. Replaying it shows that the workflow-side code (headers,
+governance state, dynamic handlers) is deterministic and that neither plugin has side effects
+during replay.
 
 The history was recorded with ``temporalio`` 1.37.0 and ``temporalio-openai-agents`` 2.0.0, with
 a scripted test model. The client identity was ``recorder`` and stack traces were removed, so the
 file holds no machine names or local paths.
-
-The recorded rejection carries no bound arguments, so replay also covers the workflow's fallback
-to the model's arguments.
 """
 
 from __future__ import annotations

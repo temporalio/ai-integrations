@@ -3,10 +3,11 @@
 * Client outbound (optional): propagate the caller's Relay scope into ``start_workflow``.
 * Workflow inbound/outbound: mint a root for the run (the first execution run id, so the Relay
   trajectory and OpenTelemetry trace survive continue-as-new) and stamp every activity start with
-  the propagation context plus, for governed tools, the tool record. Child workflows and
+  the propagation context. A governed tool call also gets the tool record, and starts on the
+  activity's governed entry point (see :mod:`._entry_points`). Child workflows and
   continue-as-new carry the context too.
 * Activity inbound: rebuild an isolated Relay scope stack from the headers, open a scope for the
-  activity attempt, and run governed tools through ``nemo_relay.tools.execute`` so Relay
+  activity attempt, and run governed entry points through ``nemo_relay.tools.execute`` so Relay
   guardrails and middleware apply.
 
 Nothing in the workflow-side classes imports ``nemo_relay``, and nothing here imports an agent
@@ -36,8 +37,14 @@ from temporalio.nemo_relay._context import (
     tool_from_headers,
     with_header,
 )
+from temporalio.nemo_relay._entry_points import (
+    GOVERNED_ACTIVITY_PREFIX,
+    governed_activity_type,
+    is_governed_activity_type,
+)
 from temporalio.nemo_relay._errors import (
     CONTEXT_HEADER,
+    RELAY_APPROVAL_REQUIRED,
     RELAY_GUARDRAIL_REJECTED,
     TOOL_HEADER,
 )
@@ -56,7 +63,11 @@ _GUARDRAIL_REJECTED_MARKER = "guardrail rejected"
 class NeMoRelayInterceptor(
     temporalio.client.Interceptor, temporalio.worker.Interceptor
 ):
-    """Propagates Relay context and runs governed tool activities through Relay middleware."""
+    """Propagates Relay context and runs governed tool activities through Relay middleware.
+
+    A governed tool call runs on an activity type that :class:`~._plugin.NeMoRelayPlugin`
+    registers, so governed tools need the plugin, not this interceptor alone.
+    """
 
     def __init__(
         self,
@@ -180,11 +191,24 @@ class _WorkflowInbound(temporalio.worker.WorkflowInboundInterceptor):
             self.root_uuid = info.first_execution_run_id
             self.parent_uuid = info.first_execution_run_id
 
+    # Workflow code starts an activity from the run method or from a signal or update handler.
+    # Each of them records that the interceptor is in place before that code runs.
     async def execute_workflow(
         self, input: temporalio.worker.ExecuteWorkflowInput
     ) -> Any:
         self._ensure_context(input.headers)
+        _governance.mark_interceptor_present()
         return await super().execute_workflow(input)
+
+    async def handle_signal(self, input: temporalio.worker.HandleSignalInput) -> None:
+        _governance.mark_interceptor_present()
+        return await super().handle_signal(input)
+
+    async def handle_update_handler(
+        self, input: temporalio.worker.HandleUpdateInput
+    ) -> Any:
+        _governance.mark_interceptor_present()
+        return await super().handle_update_handler(input)
 
     def current_context(self) -> dict[str, Any]:
         if self.root_uuid is None:
@@ -218,6 +242,9 @@ class _WorkflowOutbound(temporalio.worker.WorkflowOutboundInterceptor):
                     "attempt_kind": record.attempt_kind,
                 },
             )
+            # A worker that has the activity but not the plugin does not have this type, so it
+            # cannot run the call with no guardrail.
+            input.activity = governed_activity_type(activity_name)
         input.headers = headers
 
     def start_activity(
@@ -306,14 +333,24 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
     async def execute_activity(
         self, input: temporalio.worker.ExecuteActivityInput
     ) -> Any:
+        info = temporalio.activity.info()
+        # The activity type says that the call is governed. A header alone does not: any worker
+        # that has the activity could take a call under the activity's own type.
+        governed = is_governed_activity_type(info.activity_type)
         stack = scope_stack_from_headers(input.headers)
+        tool = tool_from_headers(input.headers) if governed else None
+        if governed and (stack is None or tool is None):
+            raise ApplicationError(
+                f"Activity {info.activity_type} runs a governed tool, and this start does not "
+                "have the headers that governed_activity_as_tool sends",
+                non_retryable=True,
+            )
         if stack is None:
             return await super().execute_activity(input)
 
         import nemo_relay
         from nemo_relay import scope, subscribers
 
-        info = temporalio.activity.info()
         metadata: Any = {
             "temporal.workflow_id": info.workflow_id,
             "temporal.run_id": info.workflow_run_id,
@@ -323,7 +360,6 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
             "temporal.task_queue": info.task_queue,
             "session.id": info.workflow_id,
         }
-        tool = tool_from_headers(input.headers)
         scope_type = (
             nemo_relay.ScopeType.Agent
             if self._config._is_agent_activity(
@@ -350,7 +386,10 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
         from nemo_relay import scope, tools
 
         tool_name = str(
-            tool.get("tool_name") or temporalio.activity.info().activity_type
+            tool.get("tool_name")
+            or temporalio.activity.info().activity_type.removeprefix(
+                GOVERNED_ACTIVITY_PREFIX
+            )
         )
         tool_call_id = str(
             tool.get("tool_call_id") or temporalio.activity.info().activity_id
@@ -370,10 +409,10 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
             result_holder.append(result)
             return nemo_relay.ToolExecutionResult(_jsonable(result))
 
-        try:
-            # An approval covers one tool call, so a guardrail built with
-            # requires_temporal_approval has to know which call it is asked about.
-            with governed_call(tool_call_id, attempt_kind):
+        # An approval covers one tool call, so a guardrail built with requires_temporal_approval
+        # has to know which call it is asked about. It records on the call that it rejected it.
+        with governed_call(tool_call_id, attempt_kind) as call:
+            try:
                 await tools.execute(
                     tool_name,
                     args,
@@ -381,23 +420,30 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
                     tool_call_id=tool_call_id,
                     metadata={"temporal.attempt_kind": attempt_kind},
                 )
-        except BaseException as err:
-            if raised:
-                # Relay flattens callback exceptions into RuntimeError; surface the original so
-                # Temporal keeps its retry semantics (e.g. non-retryable ApplicationError).
-                raise raised[0] from None
-            message = str(err)
-            if isinstance(err, RuntimeError) and _GUARDRAIL_REJECTED_MARKER in message:
+            except BaseException as err:
+                if raised:
+                    # Relay flattens callback exceptions into RuntimeError; surface the original
+                    # so Temporal keeps its retry semantics (e.g. non-retryable
+                    # ApplicationError).
+                    raise raised[0] from None
+                message = str(err)
+                if not (
+                    isinstance(err, RuntimeError)
+                    and _GUARDRAIL_REJECTED_MARKER in message
+                ):
+                    raise
                 reason = message.split(":", 1)[1].strip() if ":" in message else message
-                scope.event(
-                    "approval_requested",
-                    data={
-                        "tool_name": tool_name,
-                        "tool_call_id": tool_call_id,
-                        "attempt_kind": attempt_kind,
-                        "reason": reason,
-                    },
-                )
+                if call.approval_required and attempt_kind == "initial":
+                    # The workflow asks a person once, for the first attempt.
+                    scope.event(
+                        "approval_requested",
+                        data={
+                            "tool_name": tool_name,
+                            "tool_call_id": tool_call_id,
+                            "attempt_kind": attempt_kind,
+                            "reason": reason,
+                        },
+                    )
                 raise ApplicationError(
                     f"NeMo Relay guardrail rejected tool {tool_name!r}: {reason}",
                     {
@@ -411,8 +457,13 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
                         "args": args,
                         "approval_key": approval_key(tool_name, args),
                     },
-                    type=RELAY_GUARDRAIL_REJECTED,
+                    # A person's approval lets the call through only when the guardrail that
+                    # rejected it is one that looks for an approval.
+                    type=(
+                        RELAY_APPROVAL_REQUIRED
+                        if call.approval_required
+                        else RELAY_GUARDRAIL_REJECTED
+                    ),
                     non_retryable=True,
                 ) from err
-            raise
         return result_holder[0]
