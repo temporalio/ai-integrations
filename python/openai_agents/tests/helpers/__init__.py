@@ -80,34 +80,26 @@ async def assert_event_subsequence(
     expected_events: list[EventType.ValueType],
     timeout: timedelta = timedelta(seconds=5),
 ) -> None:
-    """
-    Given a workflow handle and a sequence of event types, assert that the workflow's history
-    contains that subsequence of events in the order specified.
-    """
+    """Wait for the expected event types to appear in workflow history in order."""
+    remaining_events = iter(expected_events)
+    expected_event = next(remaining_events, None)
+    if expected_event is None:
+        return
 
-    async def check():
-        history = await wf_handle.fetch_history()
+    try:
+        async with asyncio.timeout(timeout.total_seconds()):
+            async for event in wf_handle.fetch_history_events(wait_new_event=True):
+                if event.event_type != expected_event:
+                    continue
+                next_event = next(remaining_events, None)
+                if next_event is None:
+                    return
+                expected_event = next_event
+    except TimeoutError as exc:
+        raise AssertionError(
+            f"Timed out waiting for {EventType.Name(expected_event)} in workflow {wf_handle.id}"
+        ) from exc
 
-        _all_events = iter(history.events)
-        _expected_events = iter(expected_events)
-
-        previous_expected_event_type_name = None
-        for expected_event_type in _expected_events:
-            expected_event_type_name = EventType.Name(expected_event_type).removeprefix(
-                "EVENT_TYPE_"
-            )
-            has_expected = next(
-                (e for e in _all_events if e.event_type == expected_event_type),
-                None,
-            )
-            if not has_expected:
-                if previous_expected_event_type_name is not None:
-                    prefix = f"After {previous_expected_event_type_name}, "
-                else:
-                    prefix = ""
-                raise AssertionError(
-                    f"{prefix}expected {expected_event_type_name} in workflow {wf_handle.id}"
-                )
-            previous_expected_event_type_name = expected_event_type_name
-
-    await assert_eventually(check, timeout=timeout)
+    raise AssertionError(
+        f"History ended before {EventType.Name(expected_event)} in workflow {wf_handle.id}"
+    )
