@@ -55,8 +55,12 @@ def _install_handlers(state: GovernanceState) -> None:
 
     async def handler(decision: ToolApprovalDecision) -> ToolApprovalDecision:
         pending = state.ledger.pending.pop(decision.tool_call_id)
-        recorded = replace(decision, decided_at=workflow.now())
-        state.ledger.decisions[pending.approval_key] = recorded
+        # The key comes from the pending entry, so an update cannot choose what its decision
+        # covers.
+        recorded = replace(
+            decision, decided_at=workflow.now(), approval_key=pending.approval_key
+        )
+        state.ledger.decisions[decision.tool_call_id] = recorded
         workflow.logger.info(
             "Governed tool %s %s by %s (%s)",
             pending.tool_name,
@@ -101,6 +105,9 @@ def governed_activity_as_tool(
     ``tool_approvals`` query, and waits durably for an ``approve_tool`` update. On approval the
     activity runs again; the Relay guardrail then finds the decision in the ledger (see
     :func:`~._policy.requires_temporal_approval`) and lets the call through.
+
+    A decision covers one tool call. When the model makes the same call again, that call waits for
+    a decision of its own.
 
     Args:
         fn: A ``@activity.defn`` function.
@@ -152,7 +159,7 @@ def governed_activity_as_tool(
                 raise
 
         reason = str(rejection["reason"])
-        # The guardrail looks the decision up under the key of the arguments it saw, so the
+        # The guardrail compares the decision's key with the key of the arguments it sees, so the
         # ledger uses the worker's key and arguments, not the model's JSON.
         args = rejection.get("args")
         key = rejection.get("approval_key")
@@ -173,22 +180,26 @@ def governed_activity_as_tool(
             requested_at=workflow.now(),
         )
         try:
+            # The decision is for this tool call. A decision for another call does not end the
+            # wait, also when that call has the same arguments.
             await workflow.wait_condition(
-                lambda: key in state.ledger.decisions, timeout=approval_timeout
+                lambda: tool_call_id in state.ledger.decisions, timeout=approval_timeout
             )
         except asyncio.TimeoutError:
-            state.ledger.decisions[key] = ToolApprovalDecision(
+            state.ledger.decisions[tool_call_id] = ToolApprovalDecision(
                 tool_call_id=tool_call_id,
                 approved=False,
                 approver="timeout",
                 note=f"no decision within {approval_timeout}",
                 decided_at=workflow.now(),
+                approval_key=key,
             )
         finally:
-            # A decision for another call with the same arguments ends this wait too, and so
-            # does cancellation. An entry left behind would still accept an update.
+            # The update handler removes the entry when it records a decision. A timeout and
+            # cancellation end the wait without one, and an entry left behind would still accept
+            # an update.
             state.ledger.pending.pop(tool_call_id, None)
-        decision = state.ledger.decisions[key]
+        decision = state.ledger.decisions[tool_call_id]
 
         if decision.approved:
             return await attempt("post_approval")

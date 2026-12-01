@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 
 from temporalio import activity
@@ -16,6 +19,31 @@ Predicate = Callable[[str, dict[str, Any]], bool]
 ReasonFn = Callable[[str, dict[str, Any]], str]
 
 
+@dataclass(frozen=True)
+class _GovernedCall:
+    tool_call_id: str
+    attempt_kind: str
+
+
+_GOVERNED_CALL: ContextVar[_GovernedCall | None] = ContextVar(
+    "nemo_relay_governed_call", default=None
+)
+
+
+@contextmanager
+def governed_call(tool_call_id: str, attempt_kind: str) -> Generator[None]:
+    """Mark the code inside as one attempt of a governed tool call (the interceptor does this).
+
+    A guardrail built with :func:`requires_temporal_approval` reads it to know which tool call it
+    is asked about.
+    """
+    token = _GOVERNED_CALL.set(_GovernedCall(tool_call_id, attempt_kind))
+    try:
+        yield
+    finally:
+        _GOVERNED_CALL.reset(token)
+
+
 def requires_temporal_approval(
     predicate: Predicate,
     *,
@@ -25,10 +53,12 @@ def requires_temporal_approval(
     """Build a Relay tool conditional-execution guardrail that needs a Temporal approval.
 
     The guardrail allows any call for which ``predicate(tool_name, args)`` is false. Otherwise it
-    queries the workflow that owns the current activity for its
-    :class:`~._approvals.ToolApprovalLedger` and allows the call only if a human approved this
-    exact ``(tool_name, args)`` (see :func:`~._approvals.approval_key`). Approvals never travel in
-    the call itself, so neither the model nor the activity input can forge one.
+    rejects the first attempt of the tool call. On the attempt that follows a decision it queries
+    the workflow that owns the current activity for its :class:`~._approvals.ToolApprovalLedger`
+    and allows the call only if a human approved this tool call, and only with the arguments the
+    decision was made for (see :func:`~._approvals.approval_key`). An approval covers one tool
+    call, the retries of its activity included. Approvals never travel in the call itself, so
+    neither the model nor the activity input can forge one.
 
     Register it with ``nemo_relay.guardrails.register_tool_conditional_execution`` or from a Relay
     plugin's ``register`` via ``context.register_tool_conditional_execution_guardrail``.
@@ -39,10 +69,16 @@ def requires_temporal_approval(
         ledger_query: Query name of the ledger (default from the workflow helpers).
 
     Raises:
-        RuntimeError: Inside the guardrail when it does not run within an async Temporal activity
-            or the query fails. Relay treats a raising conditional guardrail as a rejection (fails
-            closed).
+        RuntimeError: Inside the guardrail when it does not run within an async Temporal activity,
+            or when the tool call was not started by ``governed_activity_as_tool`` and so has no
+            approval to look up. A failed query raises its own error. Relay does not run the tool
+            when a conditional guardrail raises (it fails closed).
     """
+
+    def rejection(tool_name: str, args: dict[str, Any]) -> str:
+        if callable(reason):
+            return reason(tool_name, args)
+        return reason or f"human approval required for {tool_name}"
 
     async def guardrail(tool_name: str, raw_args: Any) -> str | None:
         args: dict[str, Any] = dict(raw_args) if isinstance(raw_args, dict) else {}
@@ -52,6 +88,16 @@ def requires_temporal_approval(
             raise RuntimeError(
                 "requires_temporal_approval guardrails must run inside a Temporal activity"
             )
+        call = _GOVERNED_CALL.get()
+        if call is None:
+            raise RuntimeError(
+                "requires_temporal_approval needs a tool call started by "
+                "governed_activity_as_tool"
+            )
+        if call.attempt_kind != "post_approval":
+            # The workflow takes a decision only for a call it has seen rejected, so the first
+            # attempt has none to look up.
+            return rejection(tool_name, args)
         info = activity.info()
         if not info.workflow_id:
             raise RuntimeError(
@@ -62,26 +108,26 @@ def requires_temporal_approval(
         )
         ledger = await handle.query(ledger_query, result_type=ToolApprovalLedger)
         key = approval_key(tool_name, args)
-        decision = ledger.decisions.get(key)
-        if decision is not None and decision.approved:
-            from nemo_relay import scope
+        decision = ledger.decisions.get(call.tool_call_id)
+        # The decision must be for this tool call, and for the arguments the call has now.
+        if decision is None or not decision.approved or decision.approval_key != key:
+            return rejection(tool_name, args)
 
-            scope.event(
-                "approval_verified",
-                data={
-                    "tool_name": tool_name,
-                    "tool_call_id": decision.tool_call_id,
-                    "approval_key": key,
-                    "approver": decision.approver,
-                    "note": decision.note,
-                    "decided_at": decision.decided_at.isoformat()
-                    if decision.decided_at
-                    else None,
-                },
-            )
-            return None
-        if callable(reason):
-            return reason(tool_name, args)
-        return reason or f"human approval required for {tool_name}"
+        from nemo_relay import scope
+
+        scope.event(
+            "approval_verified",
+            data={
+                "tool_name": tool_name,
+                "tool_call_id": call.tool_call_id,
+                "approval_key": key,
+                "approver": decision.approver,
+                "note": decision.note,
+                "decided_at": decision.decided_at.isoformat()
+                if decision.decided_at
+                else None,
+            },
+        )
+        return None
 
     return guardrail

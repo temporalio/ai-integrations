@@ -41,6 +41,7 @@ from temporalio.nemo_relay._errors import (
     RELAY_GUARDRAIL_REJECTED,
     TOOL_HEADER,
 )
+from temporalio.nemo_relay._policy import governed_call
 
 logger = logging.getLogger(__name__)
 
@@ -370,13 +371,16 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
             return nemo_relay.ToolExecutionResult(_jsonable(result))
 
         try:
-            await tools.execute(
-                tool_name,
-                args,
-                run,
-                tool_call_id=tool_call_id,
-                metadata={"temporal.attempt_kind": attempt_kind},
-            )
+            # An approval covers one tool call, so a guardrail built with
+            # requires_temporal_approval has to know which call it is asked about.
+            with governed_call(tool_call_id, attempt_kind):
+                await tools.execute(
+                    tool_name,
+                    args,
+                    run,
+                    tool_call_id=tool_call_id,
+                    metadata={"temporal.attempt_kind": attempt_kind},
+                )
         except BaseException as err:
             if raised:
                 # Relay flattens callback exceptions into RuntimeError; surface the original so

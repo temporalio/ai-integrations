@@ -22,13 +22,13 @@ APPROVE_TOOL_UPDATE = "approve_tool"
 
 
 def approval_key(tool_name: str, args: Mapping[str, Any]) -> str:
-    """Return the stable key identifying one governed tool call.
+    """Return the stable key of a tool and its arguments.
 
     It is the tool name plus the canonical JSON of the arguments bound to the activity's
-    parameters. The worker computes it twice from the same arguments: when a guardrail rejects the
-    call, for the workflow's ledger, and when the guardrail looks a decision up. The workflow never
-    computes it from the model's tool-call JSON, which can leave out a default or hold a value the
-    tool's schema coerces.
+    parameters. The worker computes it twice: when a guardrail rejects the call, for the workflow's
+    ledger, and when the guardrail checks a decision, to see that the arguments are still the ones
+    the decision was made for. The key in the ledger comes from the worker, not from the model's
+    tool-call JSON, which can leave out a default or hold a value the tool's schema coerces.
     """
     canonical = json.dumps(args, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(f"{tool_name}\n{canonical}".encode()).hexdigest()[:32]
@@ -36,13 +36,19 @@ def approval_key(tool_name: str, args: Mapping[str, Any]) -> str:
 
 @dataclass
 class ToolApprovalDecision:
-    """A human decision about a pending governed tool call (the ``approve_tool`` update payload)."""
+    """A human decision about a pending governed tool call (the ``approve_tool`` update payload).
+
+    A decision covers the one tool call it names. The workflow sets ``decided_at`` and
+    ``approval_key`` when it records the decision, whatever the update sent for them.
+    """
 
     tool_call_id: str
     approved: bool
     approver: str
     note: str = ""
     decided_at: datetime | None = None
+    approval_key: str = ""
+    """The :func:`approval_key` of the tool and arguments the decision was made for."""
 
 
 @dataclass
@@ -65,4 +71,4 @@ class ToolApprovalLedger:
     """Pending approvals keyed by ``tool_call_id``."""
 
     decisions: dict[str, ToolApprovalDecision] = field(default_factory=dict)
-    """Decisions keyed by :func:`approval_key`."""
+    """Decisions keyed by ``tool_call_id``. Each one covers that tool call only."""

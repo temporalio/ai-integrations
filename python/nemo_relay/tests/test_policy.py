@@ -2,9 +2,23 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 import pytest
 
-from temporalio.nemo_relay import approval_key, requires_temporal_approval
+from temporalio.client import Client
+from temporalio.nemo_relay import (
+    TOOL_APPROVALS_QUERY,
+    ToolApprovalDecision,
+    ToolApprovalLedger,
+    approval_key,
+    requires_temporal_approval,
+)
+from temporalio.nemo_relay._policy import governed_call
+from temporalio.testing import ActivityEnvironment
+
+ARGS = {"node_id": "dgx-03", "priority": "P0"}
+REASON = "a human must approve"
 
 
 def test_approval_key_is_stable_and_order_insensitive() -> None:
@@ -34,3 +48,100 @@ async def test_predicate_true_outside_activity_fails_closed() -> None:
     guard = requires_temporal_approval(lambda name, args: True)
     with pytest.raises(RuntimeError, match="inside a Temporal activity"):
         await guard("open_ticket", {"priority": "P0"})
+
+
+async def test_call_that_is_not_a_governed_tool_fails_closed() -> None:
+    guard = requires_temporal_approval(lambda name, args: True)
+    with pytest.raises(RuntimeError, match="governed_activity_as_tool"):
+        await ActivityEnvironment().run(guard, "open_ticket", ARGS)
+
+
+class _Workflow:
+    """Stands in for the client and the workflow handle the guardrail queries."""
+
+    def __init__(self, ledger: ToolApprovalLedger) -> None:
+        self.ledger = ledger
+        self.queries: list[tuple[str, str | None, str]] = []
+        self._asked: tuple[str, str | None] = ("", None)
+
+    def get_workflow_handle(
+        self, workflow_id: str, *, run_id: str | None = None
+    ) -> _Workflow:
+        self._asked = (workflow_id, run_id)
+        return self
+
+    async def query(
+        self, query: str, *, result_type: type[ToolApprovalLedger]
+    ) -> ToolApprovalLedger:
+        assert result_type is ToolApprovalLedger
+        self.queries.append((*self._asked, query))
+        return self.ledger
+
+
+def _decision(
+    tool_call_id: str, *, approved: bool = True, args: dict[str, Any] | None = None
+) -> ToolApprovalLedger:
+    """Return a ledger with one decision, made for ``open_ticket`` with ``args``."""
+    key = approval_key("open_ticket", ARGS if args is None else args)
+    return ToolApprovalLedger(
+        decisions={
+            tool_call_id: ToolApprovalDecision(
+                tool_call_id, approved, "fleet-lead", approval_key=key
+            )
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("attempt_kind", "ledger", "allowed", "queries"),
+    [
+        pytest.param("post_approval", _decision("call-1"), True, 1, id="approved"),
+        pytest.param(
+            # No decision can exist yet, so the guardrail does not ask the workflow.
+            "initial",
+            _decision("call-1"),
+            False,
+            0,
+            id="first-attempt",
+        ),
+        pytest.param(
+            "post_approval",
+            _decision("call-1", approved=False),
+            False,
+            1,
+            id="denied",
+        ),
+        pytest.param(
+            "post_approval",
+            _decision("call-2"),
+            False,
+            1,
+            id="approval-for-another-call",
+        ),
+        pytest.param(
+            "post_approval",
+            _decision("call-1", args={**ARGS, "priority": "P1"}),
+            False,
+            1,
+            id="arguments-changed-since-the-approval",
+        ),
+    ],
+)
+async def test_only_the_approved_call_with_its_arguments_is_allowed(
+    attempt_kind: str, ledger: ToolApprovalLedger, allowed: bool, queries: int
+) -> None:
+    guard = requires_temporal_approval(lambda name, args: True, reason=REASON)
+    workflow = _Workflow(ledger)
+
+    async def call_one() -> str | None:
+        with governed_call("call-1", attempt_kind):
+            return await guard("open_ticket", ARGS)
+
+    environment = ActivityEnvironment(client=cast(Client, cast(object, workflow)))
+    assert await environment.run(call_one) == (None if allowed else REASON)
+    # The guardrail asks the run that owns the activity, and only when a decision can exist.
+    info = environment.info
+    assert (
+        workflow.queries
+        == [(info.workflow_id, info.workflow_run_id, TOOL_APPROVALS_QUERY)] * queries
+    )

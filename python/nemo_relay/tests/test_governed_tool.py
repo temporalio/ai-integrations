@@ -17,9 +17,11 @@ from nemo_relay import guardrails
 from openai.types.responses import ResponseFunctionToolCall
 
 from temporalio import activity, workflow
-from temporalio.client import Client, WorkflowHandle
+from temporalio.client import Client, WorkflowFailureError, WorkflowHandle
+from temporalio.exceptions import ApplicationError
 from temporalio.nemo_relay import (
     APPROVE_TOOL_UPDATE,
+    RELAY_GUARDRAIL_REJECTED,
     TOOL_APPROVALS_QUERY,
     NeMoRelayPlugin,
     PendingToolApproval,
@@ -40,6 +42,7 @@ from tests.helpers.relay import RelayEvents
 TICKET_CALLS: list[dict[str, Any]] = []
 DELETED: list[list[str]] = []
 DRAINED: list[dict[str, Any]] = []
+RESTART_ATTEMPTS: list[int] = []
 
 
 @activity.defn
@@ -63,7 +66,20 @@ async def drain_node(node_id: str, grace_seconds: int = 0) -> str:
     return f"drained {node_id}"
 
 
-def _agent() -> Agent[Any]:
+@activity.defn
+async def restart_node(node_id: str) -> str:
+    """Restart a node (test double). The first attempt fails."""
+    attempt = activity.info().attempt
+    RESTART_ATTEMPTS.append(attempt)
+    if attempt == 1:
+        raise RuntimeError("the node did not answer")
+    return f"restarted {node_id}"
+
+
+ACTIVITIES = (open_ticket, delete_files, drain_node, restart_node)
+
+
+def _agent(approval_timeout: timedelta = timedelta(minutes=5)) -> Agent[Any]:
     return Agent(
         name="triage",
         instructions="Open tickets.",
@@ -71,9 +87,9 @@ def _agent() -> Agent[Any]:
             governed_activity_as_tool(
                 fn,
                 start_to_close_timeout=timedelta(seconds=10),
-                approval_timeout=timedelta(minutes=5),
+                approval_timeout=approval_timeout,
             )
-            for fn in (open_ticket, delete_files, drain_node)
+            for fn in ACTIVITIES
         ],
     )
 
@@ -92,6 +108,16 @@ DIRECT_ARGS = {
     "reason": "started by the workflow",
     "priority": "P0",
 }
+
+
+@workflow.defn
+class ShortApprovalTimeoutWorkflow:
+    """Runs the same agent, with one second for a human to decide."""
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await Runner.run(_agent(approval_timeout=timedelta(seconds=1)), prompt)
+        return str(result.final_output)
 
 
 @workflow.defn
@@ -142,6 +168,11 @@ async def _wait_for_pending(
     raise AssertionError("no pending approval appeared")
 
 
+async def _next_pending(handle: WorkflowHandle[Any, Any]) -> PendingToolApproval:
+    ledger = await _wait_for_pending(handle)
+    return next(iter(ledger.pending.values()))
+
+
 async def _decide(
     handle: WorkflowHandle[Any, Any],
     pending: PendingToolApproval,
@@ -150,16 +181,20 @@ async def _decide(
     approver: str,
     note: str = "",
 ) -> ToolApprovalDecision:
-    return await handle.execute_update(
+    recorded = await handle.execute_update(
         APPROVE_TOOL_UPDATE,
         ToolApprovalDecision(
             tool_call_id=pending.tool_call_id,
             approved=approved,
             approver=approver,
             note=note,
+            # The workflow decides what a decision covers. It must not take this key.
+            approval_key="sent-by-the-caller",
         ),
         result_type=ToolApprovalDecision,
     )
+    assert recorded.approval_key == pending.approval_key
+    return recorded
 
 
 async def _model_inputs(handle: WorkflowHandle[Any, Any]) -> list[bytes]:
@@ -226,8 +261,12 @@ async def _started(
     async with Worker(
         plugged,
         task_queue=task_queue,
-        workflows=[GovernedAgentWorkflow, AgentThenDirectCallWorkflow],
-        activities=[open_ticket, delete_files, drain_node],
+        workflows=[
+            GovernedAgentWorkflow,
+            ShortApprovalTimeoutWorkflow,
+            AgentThenDirectCallWorkflow,
+        ],
+        activities=list(ACTIVITIES),
         max_cached_workflows=0,  # force replay on every workflow task
     ):
         yield await plugged.start_workflow(
@@ -256,7 +295,10 @@ async def _run(
         )
         assert recorded.decided_at is not None
         result = await handle.result()
-        return result, handle, await _ledger(handle)
+        ledger = await _ledger(handle)
+        # The decision is recorded under the id of the tool call it was made for.
+        assert list(ledger.decisions) == [pending.tool_call_id]
+        return result, handle, ledger
 
 
 @pytest.mark.usefixtures("p0_guardrail")
@@ -405,8 +447,8 @@ async def test_approval_holds_for_an_argument_left_to_its_default(
         async with _started(client, model) as handle:
             ledger = await _wait_for_pending(handle)
             pending = next(iter(ledger.pending.values()))
-            # The ledger holds what the activity got, not the model's JSON, so the guardrail
-            # finds the approval under the same key on the second attempt.
+            # The ledger holds what the activity got, not the model's JSON, so the key the
+            # guardrail computes on the second attempt is the decision's key.
             assert pending.args == {"node_id": "dgx-03", "grace_seconds": 0}
             await _decide(handle, pending, approved=True, approver="fleet-lead")
             assert await handle.result() == "Drained dgx-03."
@@ -452,7 +494,42 @@ async def test_arguments_the_tool_refuses_do_not_govern_a_later_start(
 
 
 @pytest.mark.usefixtures("p0_guardrail")
-async def test_a_call_repeated_after_a_denial_leaves_nothing_pending(
+async def test_an_approved_call_made_again_needs_a_new_approval(client: Client) -> None:
+    call = json.dumps(P0_ARGS)
+    model = TestModel.returning_responses(
+        [
+            ResponseBuilders.tool_call(call, "open_ticket", call_id="call-1"),
+            ResponseBuilders.tool_call(call, "open_ticket", call_id="call-2"),
+            ResponseBuilders.output_message("Opened TCK-1 only."),
+        ]
+    )
+    async with _started(client, model) as handle:
+        first = await _next_pending(handle)
+        await _decide(handle, first, approved=True, approver="fleet-lead")
+        # The approval was for the first call. The model makes the same call again, and that
+        # call waits for a human too.
+        second = await _next_pending(handle)
+        assert second.tool_call_id != first.tool_call_id
+        assert second.approval_key == first.approval_key
+        assert TICKET_CALLS == [P0_ARGS]
+        await _decide(
+            handle, second, approved=False, approver="oncall", note="one is enough"
+        )
+        assert await handle.result() == "Opened TCK-1 only."
+        ledger = await _ledger(handle)
+    assert not ledger.pending
+    assert {call_id: d.approved for call_id, d in ledger.decisions.items()} == {
+        first.tool_call_id: True,
+        second.tool_call_id: False,
+    }
+    assert TICKET_CALLS == [P0_ARGS]
+    model_inputs = await _model_inputs(handle)
+    assert len(model_inputs) == 3
+    assert b"Tool call denied by oncall: one is enough" in model_inputs[2]
+
+
+@pytest.mark.usefixtures("p0_guardrail")
+async def test_a_call_repeated_after_a_denial_waits_for_its_own_decision(
     client: Client,
 ) -> None:
     call = json.dumps(P0_ARGS)
@@ -460,33 +537,35 @@ async def test_a_call_repeated_after_a_denial_leaves_nothing_pending(
         [
             ResponseBuilders.tool_call(call, "open_ticket", call_id="call-1"),
             ResponseBuilders.tool_call(call, "open_ticket", call_id="call-2"),
-            ResponseBuilders.output_message("I could not open the ticket."),
+            ResponseBuilders.output_message("Opened TCK-1 for dgx-03."),
         ]
     )
     async with _started(client, model) as handle:
-        ledger = await _wait_for_pending(handle)
-        pending = next(iter(ledger.pending.values()))
-        await _decide(handle, pending, approved=False, approver="oncall", note="no")
-        assert await handle.result() == "I could not open the ticket."
+        first = await _next_pending(handle)
+        await _decide(handle, first, approved=False, approver="oncall", note="no")
+        # The denial was for the first call. It does not answer the same call made again.
+        second = await _next_pending(handle)
+        assert second.tool_call_id != first.tool_call_id
+        assert TICKET_CALLS == []
+        await _decide(handle, second, approved=True, approver="fleet-lead")
+        assert await handle.result() == "Opened TCK-1 for dgx-03."
         ledger = await _ledger(handle)
-    # The denial stands for the same arguments, so the second call is denied without a wait. It
-    # leaves no entry that a later update could decide.
     assert not ledger.pending
-    assert [d.approver for d in ledger.decisions.values()] == ["oncall"]
-    assert TICKET_CALLS == []
-    model_inputs = await _model_inputs(handle)
-    assert len(model_inputs) == 3
-    assert model_inputs[2].count(b"Tool call denied by oncall: no") == 2
+    assert {call_id: d.approved for call_id, d in ledger.decisions.items()} == {
+        first.tool_call_id: False,
+        second.tool_call_id: True,
+    }
+    assert TICKET_CALLS == [P0_ARGS]
 
 
 @pytest.mark.usefixtures("p0_guardrail")
-async def test_one_decision_ends_every_wait_for_the_same_arguments(
+async def test_calls_with_the_same_arguments_each_wait_for_a_decision(
     client: Client,
 ) -> None:
     model = TestModel.returning_responses(
         [
             _tool_calls(json.dumps(P0_ARGS), "open_ticket", count=2),
-            ResponseBuilders.output_message("Opened both."),
+            ResponseBuilders.output_message("Opened one of the two."),
         ]
     )
     async with _started(client, model) as handle:
@@ -494,7 +573,101 @@ async def test_one_decision_ends_every_wait_for_the_same_arguments(
         first, second = ledger.pending.values()
         assert first.approval_key == second.approval_key
         await _decide(handle, first, approved=True, approver="fleet-lead")
-        assert await handle.result() == "Opened both."
+        # The approval was for the first call. The second has the same arguments and still
+        # waits.
+        assert list((await _ledger(handle)).pending) == [second.tool_call_id]
+        await _decide(
+            handle, second, approved=False, approver="oncall", note="one is enough"
+        )
+        assert await handle.result() == "Opened one of the two."
         ledger = await _ledger(handle)
-    assert not ledger.pending and len(ledger.decisions) == 1
-    assert TICKET_CALLS == [P0_ARGS, P0_ARGS]
+    assert not ledger.pending
+    assert {call_id: d.approved for call_id, d in ledger.decisions.items()} == {
+        first.tool_call_id: True,
+        second.tool_call_id: False,
+    }
+    assert TICKET_CALLS == [P0_ARGS]
+
+
+async def test_an_approval_covers_the_retries_of_the_activity(
+    client: Client, relay_events: RelayEvents
+) -> None:
+    RESTART_ATTEMPTS.clear()
+    model = TestModel.returning_responses(
+        [
+            ResponseBuilders.tool_call(
+                json.dumps({"node_id": "dgx-03"}), "restart_node"
+            ),
+            ResponseBuilders.output_message("Restarted dgx-03."),
+        ]
+    )
+    with _approval_required(lambda tool, args: tool == "restart_node"):
+        async with _started(client, model) as handle:
+            pending = await _next_pending(handle)
+            assert RESTART_ATTEMPTS == []
+            await _decide(handle, pending, approved=True, approver="fleet-lead")
+            assert await handle.result() == "Restarted dgx-03."
+    # The approved activity failed once. Temporal retried it, and the guardrail found the same
+    # approval for the second attempt.
+    assert RESTART_ATTEMPTS == [1, 2]
+    await relay_events.flush()
+    assert len(relay_events.where(kind="mark", name="approval_verified")) == 2
+
+
+@pytest.mark.usefixtures("p0_guardrail")
+async def test_a_call_nobody_decides_is_denied_when_the_timeout_passes(
+    client: Client,
+) -> None:
+    model = TestModel.returning_responses(
+        [
+            ResponseBuilders.tool_call(json.dumps(P0_ARGS), "open_ticket"),
+            ResponseBuilders.output_message("Nobody answered."),
+        ]
+    )
+    async with _started(client, model, ShortApprovalTimeoutWorkflow.run) as handle:
+        assert await handle.result() == "Nobody answered."
+        ledger = await _ledger(handle)
+    assert not ledger.pending
+    ((call_id, decision),) = ledger.decisions.items()
+    assert decision.tool_call_id == call_id
+    assert not decision.approved and decision.approver == "timeout"
+    assert TICKET_CALLS == []
+    model_inputs = await _model_inputs(handle)
+    assert len(model_inputs) == 2
+    assert b"Tool call denied by timeout: no decision within 0:00:01" in model_inputs[1]
+
+
+async def _never_allowed(tool_name: str, args: Any) -> str | None:
+    return f"{tool_name} is never allowed with {sorted(args)}"
+
+
+async def test_a_call_rejected_again_after_the_approval_fails_the_run(
+    client: Client,
+) -> None:
+    TICKET_CALLS.clear()
+    model = TestModel.returning_responses(
+        [
+            ResponseBuilders.tool_call(json.dumps(P0_ARGS), "open_ticket"),
+            ResponseBuilders.output_message("Opened TCK-1 for dgx-03."),
+        ]
+    )
+    name = f"test-never-{uuid.uuid4()}"
+    guardrails.register_tool_conditional_execution(name, 10, _never_allowed)
+    try:
+        async with _started(client, model) as handle:
+            pending = await _next_pending(handle)
+            await _decide(handle, pending, approved=True, approver="fleet-lead")
+            # An approval does not get a call past a guardrail that rejects it again. The
+            # approval guardrail does that too, when the arguments changed after the decision.
+            with pytest.raises(WorkflowFailureError) as failure:
+                await handle.result()
+    finally:
+        guardrails.deregister_tool_conditional_execution(name)
+    assert TICKET_CALLS == []
+    error_types: list[str | None] = []
+    cause = failure.value.__cause__
+    while cause is not None:
+        if isinstance(cause, ApplicationError):
+            error_types.append(cause.type)
+        cause = cause.__cause__
+    assert RELAY_GUARDRAIL_REJECTED in error_types
