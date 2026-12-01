@@ -72,6 +72,24 @@ for (const [format, workflowsPath] of [
   });
 }
 
+test('A Workflow with a deterministic OpenAI helper can replay with the plugin', async (t) => {
+  const { createWorker, taskQueue } = helpers(t);
+  const workflowsPath = require.resolve('../../src/__tests__/workflows/openai-zod-helper.mjs');
+  const worker = await createWorker({ workflowBundle: await bundleWorkflowCode({ workflowsPath }) });
+  const history = await worker.runUntil(async () => {
+    const handle = await t.context.env.client.workflow.start('openAIZodHelperWorkflow', {
+      taskQueue,
+      workflowId: `openai-zod-helper-${taskQueue}`,
+      workflowExecutionTimeout: '15 seconds',
+    });
+    t.is(await handle.result(), 'answer');
+    return handle.fetchHistory();
+  });
+  const plugin = new OpenAIAgentsPlugin({ modelProvider: new FakeModelProvider([]) });
+  const workflowBundle = await bundleWorkflowCode({ workflowsPath, plugins: [plugin] });
+  await t.notThrowsAsync(Worker.runReplayHistory({ workflowBundle, plugins: [plugin] }, history));
+});
+
 test('A Workflow module with ES module imports bundles one copy of @openai/agents-core with async chunks off', async (t) => {
   const plugin = new OpenAIAgentsPlugin({ modelProvider: new FakeModelProvider([]) });
   // These configs avoid the async chunk, so a bundle with both builds of @openai/agents-core would

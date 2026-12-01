@@ -419,9 +419,6 @@ export class OpenAIAgentsPlugin extends SimplePlugin {
     const existingHook = baseOptions.webpackConfigHook;
     return {
       ...baseOptions,
-      // Hosted tool constructors share an entry point with the OpenAI API client.
-      // The client uses FinalizationRegistry and only runs in model Activities.
-      ignoreModules: [...(baseOptions.ignoreModules ?? []), 'openai'],
       webpackConfigHook: (config) => {
         const cfg = existingHook ? existingHook(config) : config;
         const existingEntry = cfg.entry;
@@ -431,7 +428,12 @@ export class OpenAIAgentsPlugin extends SimplePlugin {
             ? [existingEntry as string]
             : [];
         const plugins = [...(cfg.plugins ?? []), resolveAgentsCoreAsCommonJs];
-        return { ...cfg, entry: [polyfillPath, ...entries], plugins };
+        // Keep the worker-side client out of the bundle while preserving subpath helpers.
+        const aliases = cfg.resolve?.alias;
+        const alias = Array.isArray(aliases)
+          ? [...aliases, { name: 'openai', alias: false as const, onlyModule: true }]
+          : { ...aliases, openai$: false as const };
+        return { ...cfg, entry: [polyfillPath, ...entries], plugins, resolve: { ...cfg.resolve, alias } };
       },
     };
   }
