@@ -43,13 +43,20 @@ class _InvocationStateWorkflow:
             model="recording",
             start_to_close_timeout=timedelta(seconds=15),
             tools=[echo],
+            system_prompt="You are terse.",
         )
 
     @workflow.run
     async def run(self, prompt: str) -> str:
         result = await self.agent.invoke_async(
             prompt,
-            invocation_state={"user_key": "user_value", "non_json": object()},
+            invocation_state={
+                "user_key": "user_value",
+                "non_json": object(),
+                # Caller entries under names the tool executor also stores.
+                "model": "fast",
+                "system_prompt": "caller's",
+            },
         )
         return str(result)
 
@@ -85,11 +92,16 @@ async def test_invocation_state_round_trip(client: Client):
     first, after_tool_call = _RECEIVED
     assert first.get("user_key") == "user_value"
     assert "non_json" not in first
+    # A caller's entry named like the executor's reaches the model as it does
+    # natively, until the executor overwrites it.
+    assert first.get("model") == "fast"
+    assert first.get("system_prompt") == "caller's"
 
-    # Strands' tool executor adds the agent, its model, messages, system prompt
-    # and a tool config to the state before each tool call. The model call that
-    # follows already carries the messages, system prompt and tool specs as its
-    # own arguments, so the copies are not sent (and not recorded in history).
+    # Strands' tool executor stores the agent, its model, messages, system
+    # prompt and a tool config in the state before each tool call, over the
+    # caller's entries of those names. The model call that follows already
+    # carries the messages, system prompt and tool specs as its own arguments,
+    # so the executor's values are not sent (and not recorded in history).
     assert after_tool_call.get("user_key") == "user_value"
     for key in ("agent", "model", "messages", "system_prompt", "tool_config"):
         assert key not in after_tool_call, key
