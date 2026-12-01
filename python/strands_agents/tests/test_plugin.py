@@ -3,7 +3,6 @@ import functools
 import importlib.metadata
 import inspect
 import logging
-import re
 import sys
 import typing
 from collections.abc import AsyncGenerator
@@ -544,28 +543,35 @@ def _tenant_keyword_region_factory(tenant: str, *, region: str) -> mcp.Client:
 
 
 @pytest.mark.parametrize(
-    ("tenant_factory", "reason"),
+    ("tenant_factory", "missing"),
     [
-        (_tenant_region_factory, "missing a required argument: 'region'"),
-        (_keyword_tenant_factory, "too many positional arguments"),
-        (_tenant_keyword_region_factory, "missing a required argument: 'region'"),
+        (_tenant_region_factory, "region"),
+        (_keyword_tenant_factory, None),
+        (_tenant_keyword_region_factory, "region"),
     ],
     ids=["two-positional", "keyword-only", "positional-and-keyword-only"],
 )
 def test_mcp_factory_that_needs_more_arguments_fails_when_the_plugin_is_built(
-    tenant_factory: typing.Callable[..., mcp.Client], reason: str
+    tenant_factory: typing.Callable[..., mcp.Client], missing: str | None
 ) -> None:
     """Only a parameterless factory or one with a single positional parameter is accepted."""
-    with pytest.raises(
-        TypeError,
-        match=re.escape(
-            "MCP server factory 'weather' must take no arguments or one positional "
-            f"parameter: {reason}"
-        ),
-    ):
+    with pytest.raises(TypeError) as error:
         StrandsPlugin(
             models={}, mcp_clients={"weather": typing.cast(typing.Any, tenant_factory)}
         )
+
+    # The plugin names the server and ends with inspect's reason for not
+    # binding one argument, whose wording differs between Python versions
+    # (3.12 and later say "keyword-only argument"), so only the parameter it
+    # names is checked.
+    cause = error.value.__cause__
+    assert isinstance(cause, TypeError)
+    assert str(error.value) == (
+        "MCP server factory 'weather' must take no arguments or one positional "
+        f"parameter: {cause}"
+    )
+    if missing is not None:
+        assert repr(missing) in str(cause)
 
 
 async def test_mcp_factory_with_one_parameter_receives_the_factory_argument() -> None:

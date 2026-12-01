@@ -83,7 +83,9 @@ class TemporalMCPClient(ToolProvider):
     activity through the payload converter, which records any other value as
     JSON (``bytes`` as a ``str``, a ``tuple`` as a ``list``), so the factory
     would not receive it as sent; the constructor raises ``TypeError`` for such
-    a value, wherever it is nested.
+    a value, wherever it is nested, and for a ``str`` with a surrogate code
+    point (what ``surrogateescape`` decoding leaves for an undecodable byte),
+    which the converter cannot encode at all.
 
     The activity options apply to every MCP activity. With neither
     ``start_to_close_timeout`` nor ``schedule_to_close_timeout``, a one-minute
@@ -198,7 +200,7 @@ class TemporalMCPClient(ToolProvider):
         return None
 
 
-_JSON_SCALARS: tuple[type, ...] = (str, int, float, bool, type(None))
+_JSON_SCALARS: tuple[type, ...] = (int, float, bool, type(None))
 
 
 def _not_json(value: object, path: str) -> str | None:
@@ -207,7 +209,12 @@ def _not_json(value: object, path: str) -> str | None:
     Exact types only: the payload converter records a subclass, such as a
     ``StrEnum`` member, as its base value, a ``tuple`` or ``set`` as a list and
     a non-``str`` key as a string, so the factory would not get those as sent.
+    A ``str`` must encode as UTF-8: the converter cannot encode a surrogate
+    code point, such as the one ``surrogateescape`` decoding leaves for an
+    undecodable byte, and would fail when the activity is scheduled.
     """
+    if type(value) is str:
+        return _surrogate(value, f"str at {path}")
     kind = type(value)
     if kind in _JSON_SCALARS:
         return None
@@ -221,11 +228,22 @@ def _not_json(value: object, path: str) -> str | None:
         for key, item in cast("dict[object, object]", value).items():
             if type(key) is not str:
                 return f"{type(key).__name__} key {key!r} in {path}"
-            found = _not_json(item, f"{path}[{key!r}]")
+            found = _surrogate(key, f"str key {key!r} in {path}")
+            if found is None:
+                found = _not_json(item, f"{path}[{key!r}]")
             if found is not None:
                 return found
         return None
     return f"{kind.__name__} at {path}"
+
+
+def _surrogate(text: str, where: str) -> str | None:
+    """Return the first surrogate code point in ``text``, or ``None`` if none."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as err:
+        return f"surrogate {text[err.start]!r} in {where}"
+    return None
 
 
 def _included(tool: TemporalMCPTool, filters: ToolFilters | None) -> bool:

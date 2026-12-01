@@ -479,8 +479,29 @@ class _Color(StrEnum):
             {"ids": [1, {"tenant": b"acme"}]},
             "bytes at factory_argument['ids'][1]['tenant']",
         ),
+        # What surrogateescape decoding leaves for an undecodable byte, such as
+        # os.fsdecode(b"caller-\xff") on POSIX: the converter cannot encode it.
+        ("caller-\udcff", "surrogate '\\udcff' in str at factory_argument"),
+        (
+            {"ids": ["a", "b\udcff"]},
+            "surrogate '\\udcff' in str at factory_argument['ids'][1]",
+        ),
+        (
+            {"caller-\udcff": 1},
+            "surrogate '\\udcff' in str key 'caller-\\udcff' in factory_argument",
+        ),
     ],
-    ids=["bytes", "tuple", "int-key", "datetime", "str-enum", "nested"],
+    ids=[
+        "bytes",
+        "tuple",
+        "int-key",
+        "datetime",
+        "str-enum",
+        "nested",
+        "surrogate",
+        "nested-surrogate",
+        "surrogate-key",
+    ],
 )
 def test_mcp_factory_argument_must_be_a_json_value(argument: Any, found: str) -> None:
     """A value the converter would record differently is refused when the handle is built."""
