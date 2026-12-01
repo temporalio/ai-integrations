@@ -67,8 +67,9 @@ client = await Client.connect(
 ```
 
 `plugins_toml` and `plugin_config` are optional. With one of them, the plugin activates Relay's
-plugin host (exporters, redaction, pricing, your own policy components) while the Worker runs.
-Without them, events still reach the subscribers your application registers.
+plugin host (exporters, redaction, pricing, your own policy components) while a Worker of the
+plugin runs. Workers that share the plugin share the host. Without them, events still reach the
+subscribers your application registers.
 
 Each Activity attempt runs in a Relay scope named `RunActivity:<activity type>`, tagged with the
 Workflow Id, Run Id, Task Queue and attempt. What the Activity records with Relay nests under
@@ -212,7 +213,8 @@ Otherwise a person is asked about a call that is rejected after the approval.
   tagged `temporal.attempt`.
 - **The root is the first Run Id.** It stays the same across continue-as-new and Workflow
   retries. `NeMoRelayPlugin(propagate_client_context=True)` makes `start_workflow` send the
-  caller's Relay scope instead, so the run continues the caller's trace.
+  caller's Relay scope instead, so the run continues the caller's trace. The caller's context
+  reaches every Activity as it came, with its W3C `traceparent` and `tracestate`.
 - **Workers can get the plugin one at a time.** An Activity that arrives without the header runs
   as before.
 - **A governed tool runs only on a Worker that has the plugin.** For each Activity a Worker is
@@ -235,6 +237,14 @@ Otherwise a person is asked about a call that is rejected after the approval.
   to parameter names before it hands them to Relay, so a guardrail sees
   `{"node_id": ..., "priority": ...}`. The arguments that `*args` takes are bound to its name as a
   list.
+- **Relay's intercepts change what a governed tool does.** A request intercept runs after the
+  guardrails, so a person approves the arguments from before the rewrite. The Activity runs with
+  the rewritten arguments, each converted to its parameter's type. A rewrite that does not fit the
+  Activity (an argument added or removed, a value of another type) fails the Activity with a
+  non-retryable `ApplicationError` of type `RelayRewriteUnsupported`. An execution intercept can
+  answer for the tool or change its result, and the Activity returns what Relay returns.
+- **A governed tool heartbeats on a timer.** When the tool has a `heartbeat_timeout`, the plugin
+  sends a heartbeat at half of it while the guardrails, Relay's intercepts and the Activity run.
 - **A decision covers one tool call.** The Workflow records it under the tool call's id, and the
   guardrail allows only that call, the retries of its Activity included. The same call made again
   waits for its own decision, whether the first one was approved or denied.
@@ -269,6 +279,11 @@ Otherwise a person is asked about a call that is rejected after the approval.
   first attempt, before anyone is asked.
 - A governed entry point exists for the Activities a Worker has when `NeMoRelayPlugin` configures
   it. An Activity that a later plugin adds has none, and neither does a dynamic Activity.
+- Relay has one plugin host in a process. A second `NeMoRelayPlugin` with a Relay configuration
+  of its own cannot run a Worker in the same process while the first one's host is active: Relay
+  refuses the second activation, and that Worker's `run()` raises. To own the host yourself,
+  activate it in your application with `nemo_relay.plugin.activate` and give the plugin no
+  `plugins_toml` or `plugin_config`.
 
 ## Documentation
 

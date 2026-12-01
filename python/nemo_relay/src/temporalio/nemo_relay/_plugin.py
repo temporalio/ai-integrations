@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import os
 from collections.abc import AsyncGenerator, Collection
@@ -20,6 +21,53 @@ from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 _PASSTHROUGH_MODULES = ("nemo_relay",)
 
 
+class _RelayHost:
+    """Relay's plugin host, activated once for all the workers of one plugin.
+
+    Relay has one plugin host in a process and refuses a second activation while one is active.
+    So the workers that share a plugin share one activation: the first to start activates the
+    host, and the last to stop closes it.
+    """
+
+    def __init__(
+        self, plugin_config: Any | None, plugins_toml: str | os.PathLike[str] | None
+    ) -> None:
+        self._plugin_config = plugin_config
+        self._plugins_toml = plugins_toml
+        self._lock = asyncio.Lock()
+        self._users = 0
+        self._activation: Any = None
+
+    @asynccontextmanager
+    async def use(self) -> AsyncGenerator[None]:
+        """Keep the host active while the block runs."""
+        import nemo_relay.plugin as relay_plugin
+        from nemo_relay import subscribers
+
+        async with self._lock:
+            if self._users == 0:
+                config: Any = (
+                    self._plugin_config
+                    if self._plugin_config is not None
+                    else relay_plugin.PluginConfig()
+                )
+                self._activation = await relay_plugin.initialize(
+                    config, self._plugins_toml
+                )
+            self._users += 1
+        try:
+            yield
+        finally:
+            async with self._lock:
+                self._users -= 1
+                try:
+                    await subscribers.flush_async()
+                finally:
+                    if self._users == 0:
+                        activation, self._activation = self._activation, None
+                        await activation.close()
+
+
 class NeMoRelayPlugin(SimplePlugin):
     """Temporal plugin for NVIDIA NeMo Relay.
 
@@ -28,7 +76,11 @@ class NeMoRelayPlugin(SimplePlugin):
 
     Adds :class:`~._interceptor.NeMoRelayInterceptor` to the client and worker and, when a Relay
     plugin configuration is given, activates Relay's plugin host (observability exporters, PII
-    redaction, pricing, custom policy components) for the lifetime of ``Worker.run``.
+    redaction, pricing, custom policy components) while a worker of the plugin runs. Relay has
+    one plugin host in a process, so the workers of one plugin share it. A second plugin with a
+    Relay configuration of its own cannot start a worker in the same process while the first
+    one's host is active: Relay refuses the second activation. An application that activates
+    the host itself gives the plugin no configuration.
 
     For each activity of the worker it also registers the activity type that a governed tool call
     is scheduled on, ``nemo_relay.governed.<activity name>`` (see :mod:`._entry_points`). A worker
@@ -72,25 +124,15 @@ class NeMoRelayPlugin(SimplePlugin):
         )
         self._plugin_config = plugin_config
         self._plugins_toml = plugins_toml
+        host = _RelayHost(plugin_config, plugins_toml)
 
         @asynccontextmanager
         async def run_context() -> AsyncGenerator[None]:
             if plugin_config is None and plugins_toml is None:
                 yield
                 return
-            import nemo_relay.plugin as relay_plugin
-            from nemo_relay import subscribers
-
-            config: Any = (
-                plugin_config
-                if plugin_config is not None
-                else relay_plugin.PluginConfig()
-            )
-            async with relay_plugin.activate(config, plugins_toml):
-                try:
-                    yield
-                finally:
-                    await subscribers.flush_async()
+            async with host.use():
+                yield
 
         def workflow_runner(runner: WorkflowRunner | None) -> WorkflowRunner:
             if runner is None:

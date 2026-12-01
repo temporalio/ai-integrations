@@ -24,6 +24,7 @@ from temporalio.nemo_relay._errors import (
     CONTEXT_HEADER,
     RELAY_APPROVAL_REQUIRED,
     RELAY_GUARDRAIL_REJECTED,
+    RELAY_REWRITE_UNSUPPORTED,
     TOOL_HEADER,
 )
 from temporalio.nemo_relay._interceptor import NeMoRelayInterceptor
@@ -36,6 +37,7 @@ __all__ = [
     "CONTEXT_HEADER",
     "RELAY_APPROVAL_REQUIRED",
     "RELAY_GUARDRAIL_REJECTED",
+    "RELAY_REWRITE_UNSUPPORTED",
     "TOOL_APPROVALS_QUERY",
     "TOOL_HEADER",
     "NeMoRelayInterceptor",

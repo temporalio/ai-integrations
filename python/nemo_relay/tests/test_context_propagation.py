@@ -22,7 +22,13 @@ async def relay_context() -> dict[str, Any]:
     """Return the Relay propagation context visible inside the activity."""
     ctx = nemo_relay.capture_propagation_context()
     info = activity.info()
-    return {"root": ctx.root_uuid, "parent": ctx.parent_uuid, "attempt": info.attempt}
+    return {
+        "root": ctx.root_uuid,
+        "parent": ctx.parent_uuid,
+        "attempt": info.attempt,
+        "traceparent": ctx.traceparent,
+        "tracestate": ctx.tracestate,
+    }
 
 
 @workflow.defn
@@ -181,6 +187,42 @@ async def test_client_scope_owns_the_run_when_enabled(client: Client) -> None:
             scope.pop(run_scope)
         results = await handle.result()
     assert {r["root"] for r in results} == {run_scope.uuid}
+
+
+async def test_the_callers_w3c_trace_reaches_every_activity(client: Client) -> None:
+    plugged = _plugged(client, propagate_client_context=True)
+    task_queue = f"ctx-{uuid.uuid4()}"
+    # The caller is inside a trace that it got from somewhere else. Its trace id is not the
+    # Relay root's.
+    trace_id = "0af7651916cd43dd8448eb211c80319c"
+    inherited = nemo_relay.PropagationContext(
+        str(uuid.uuid4()),
+        str(uuid.uuid4()),
+        1,
+        f"00-{trace_id}-b7ad6b7169203331-01",
+        "vendor=value",
+    )
+    async with Worker(
+        plugged,
+        task_queue=task_queue,
+        workflows=[ParentContextWorkflow, ChildContextWorkflow],
+        activities=[relay_context],
+    ):
+        with nemo_relay.use_scope_stack(
+            nemo_relay.create_scope_stack_from_propagation(inherited)
+        ):
+            handle = await plugged.start_workflow(
+                ParentContextWorkflow.run,
+                id=f"wf-{uuid.uuid4()}",
+                task_queue=task_queue,
+            )
+        result = await handle.result()
+    # An activity, a local activity, and a child workflow before and after continue-as-new.
+    steps = [result["activity"], result["local_activity"], *result["child"]]
+    assert len(steps) == 4
+    assert {step["root"] for step in steps} == {inherited.root_uuid}
+    assert {step["traceparent"].split("-")[1] for step in steps} == {trace_id}
+    assert {step["tracestate"] for step in steps} == {"vendor=value"}
 
 
 async def test_activities_without_header_are_untouched(client: Client) -> None:

@@ -16,10 +16,13 @@ framework: any activity gets the context, whichever plugin started it.
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import inspect
 import json
 import logging
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any, ClassVar, NoReturn
 
 import temporalio.activity
@@ -46,6 +49,7 @@ from temporalio.nemo_relay._errors import (
     CONTEXT_HEADER,
     RELAY_APPROVAL_REQUIRED,
     RELAY_GUARDRAIL_REJECTED,
+    RELAY_REWRITE_UNSUPPORTED,
     TOOL_HEADER,
 )
 from temporalio.nemo_relay._policy import governed_call
@@ -172,24 +176,24 @@ class _WorkflowInbound(temporalio.worker.WorkflowInboundInterceptor):
 
     def __init__(self, next: temporalio.worker.WorkflowInboundInterceptor) -> None:
         super().__init__(next)
-        self.root_uuid: str | None = None
-        self.parent_uuid: str | None = None
+        self._context: dict[str, Any] | None = None
 
     def init(self, outbound: temporalio.worker.WorkflowOutboundInterceptor) -> None:
         super().init(_WorkflowOutbound(outbound, self))
 
-    def _ensure_context(self, headers: Mapping[str, Any]) -> None:
-        if self.root_uuid is not None:
-            return
-        ctx = context_from_headers(headers)
-        info = temporalio.workflow.info()
-        if ctx is not None:
-            self.root_uuid = str(ctx.get("root_uuid") or ctx.get("parent_uuid"))
-            self.parent_uuid = str(ctx.get("parent_uuid"))
-        else:
-            # A server-minted UUID that is stable across continue-as-new and retries.
-            self.root_uuid = info.first_execution_run_id
-            self.parent_uuid = info.first_execution_run_id
+    def _ensure_context(self, headers: Mapping[str, Any]) -> dict[str, Any]:
+        if self._context is None:
+            ctx = context_from_headers(headers)
+            if ctx is not None:
+                # A context that a client or a parent workflow sent goes on as it came, with
+                # the W3C trace it carries. Only a missing root is filled in.
+                root = ctx.get("root_uuid") or ctx.get("parent_uuid")
+                self._context = {**ctx, "root_uuid": root}
+            else:
+                # A server-minted UUID that is stable across continue-as-new and retries.
+                run_id = temporalio.workflow.info().first_execution_run_id
+                self._context = propagation_context(run_id, run_id)
+        return self._context
 
     # Workflow code starts an activity from the run method or from a signal or update handler.
     # Each of them records that the interceptor is in place before that code runs.
@@ -211,11 +215,8 @@ class _WorkflowInbound(temporalio.worker.WorkflowInboundInterceptor):
         return await super().handle_update_handler(input)
 
     def current_context(self) -> dict[str, Any]:
-        if self.root_uuid is None:
-            # A signal or update handler can start an activity before execute_workflow runs.
-            self._ensure_context(temporalio.workflow.info().headers)
-        assert self.root_uuid is not None and self.parent_uuid is not None
-        return propagation_context(self.parent_uuid, self.root_uuid)
+        # A signal or update handler can start an activity before execute_workflow runs.
+        return dict(self._ensure_context(temporalio.workflow.info().headers))
 
 
 class _WorkflowOutbound(temporalio.worker.WorkflowOutboundInterceptor):
@@ -295,12 +296,10 @@ def _jsonable(value: Any) -> Any:
     return str(value)
 
 
-def bind_activity_args(fn: Any, args: Sequence[Any]) -> dict[str, Any]:
-    """Bind positional activity arguments to parameter names (this is what guardrails see).
-
-    The arguments that ``*args`` takes are bound to its name as a list, the shape the tool's
-    schema gives them, so a guardrail can check them by name.
-    """
+def _positional_parameters(
+    fn: Any,
+) -> tuple[list[inspect.Parameter], inspect.Parameter | None]:
+    """Return the parameters that take positional arguments by name, and ``*args`` if any."""
     try:
         params = list(inspect.signature(fn).parameters.values())
     except (TypeError, ValueError):  # pragma: no cover - builtins etc.
@@ -308,7 +307,16 @@ def bind_activity_args(fn: Any, args: Sequence[Any]) -> dict[str, Any]:
     named = [
         p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
     ]
-    variadic = next((p for p in params if p.kind is p.VAR_POSITIONAL), None)
+    return named, next((p for p in params if p.kind is p.VAR_POSITIONAL), None)
+
+
+def bind_activity_args(fn: Any, args: Sequence[Any]) -> dict[str, Any]:
+    """Bind positional activity arguments to parameter names (this is what guardrails see).
+
+    The arguments that ``*args`` takes are bound to its name as a list, the shape the tool's
+    schema gives them, so a guardrail can check them by name.
+    """
+    named, variadic = _positional_parameters(fn)
     bound: dict[str, Any] = {
         param.name: _jsonable(value) for param, value in zip(named, args)
     }
@@ -321,6 +329,87 @@ def bind_activity_args(fn: Any, args: Sequence[Any]) -> dict[str, Any]:
     return bound
 
 
+def unbind_activity_args(
+    fn: Any,
+    args: Sequence[Any],
+    bound: Mapping[str, Any],
+    rewritten: Any,
+    arg_types: Sequence[Any] | None,
+    converter: temporalio.converter.PayloadConverter,
+) -> Sequence[Any]:
+    """Return the activity's positional arguments for the arguments Relay hands the tool.
+
+    A request or execution intercept can rewrite the bound arguments. A value that Relay left
+    as it was keeps the activity's own object. A rewritten value is converted to its parameter's
+    type, as the worker converts the activity's input.
+
+    Args:
+        fn: The activity function.
+        args: The positional arguments the activity was started with.
+        bound: Those arguments as :func:`bind_activity_args` gave them to Relay.
+        rewritten: The arguments Relay passes to the tool callback.
+        arg_types: The parameter types from the activity's definition, if it has them.
+        converter: The activity's payload converter.
+
+    Raises:
+        ApplicationError: Non-retryable, of type ``RelayRewriteUnsupported``, when the rewrite
+            does not fit the activity: the arguments are not an object, one was added or
+            removed, or a value does not convert to its parameter's type.
+    """
+    if rewritten == bound:
+        return args
+
+    def unsupported(detail: str) -> ApplicationError:
+        return ApplicationError(
+            "A NeMo Relay intercept rewrote the tool's arguments in a way the activity "
+            f"cannot take: {detail}",
+            type=RELAY_REWRITE_UNSUPPORTED,
+            non_retryable=True,
+        )
+
+    if not isinstance(rewritten, dict):
+        raise unsupported("the arguments are no longer a JSON object")
+    # An activity takes its arguments by position, so a new name has no parameter to go to and
+    # a missing one leaves a parameter without a value.
+    if added := sorted(set(rewritten) - set(bound)):
+        raise unsupported(f"it added {', '.join(added)}")
+    if removed := sorted(set(bound) - set(rewritten)):
+        raise unsupported(f"it removed {', '.join(removed)}")
+
+    def convert(name: str, value: Any, hint: Any) -> Any:
+        if hint is None:
+            return value
+        try:
+            return converter.from_payload(converter.to_payload(value), hint)
+        except Exception as err:
+            raise unsupported(
+                f"the new value of {name} is not of the parameter's type"
+            ) from err
+
+    named, variadic = _positional_parameters(fn)
+    rebuilt: list[Any] = []
+    for index, (param, value) in enumerate(zip(named, args)):
+        if rewritten[param.name] == bound[param.name]:
+            rebuilt.append(value)
+            continue
+        hint = arg_types[index] if arg_types and index < len(arg_types) else None
+        rebuilt.append(convert(param.name, rewritten[param.name], hint))
+    # The definition has no types for the arguments past the named ones, so the worker decoded
+    # them as plain JSON values, and the rewritten ones are taken the same way.
+    rest = list(args[len(named) :])
+    if variadic is not None:
+        if rewritten[variadic.name] != bound[variadic.name]:
+            if not isinstance(rewritten[variadic.name], list):
+                raise unsupported(f"{variadic.name} is no longer a list")
+            rest = list(rewritten[variadic.name])
+    else:
+        for offset in range(len(rest)):
+            name = f"arg{len(named) + offset}"
+            if rewritten[name] != bound[name]:
+                rest[offset] = rewritten[name]
+    return [*rebuilt, *rest]
+
+
 class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
     def __init__(
         self,
@@ -329,6 +418,39 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
     ) -> None:
         super().__init__(next)
         self._config = config
+        self._outbound: temporalio.worker.ActivityOutboundInterceptor | None = None
+
+    def init(self, outbound: temporalio.worker.ActivityOutboundInterceptor) -> None:
+        self._outbound = outbound
+        super().init(outbound)
+
+    @contextmanager
+    def _heartbeating(self) -> Generator[None]:
+        """Heartbeat at half the activity's heartbeat timeout while the block runs.
+
+        The guardrails, the approval lookup and Relay's intercepts run before the activity's own
+        code, which cannot heartbeat for them. The beats come from a timer, so a slow tool is
+        not mistaken for a lost worker.
+        """
+        timeout = temporalio.activity.info().heartbeat_timeout
+        outbound = self._outbound
+        if not timeout or outbound is None:
+            yield
+            return
+
+        async def beat(interval: float) -> None:
+            while True:
+                await asyncio.sleep(interval)
+                # Not temporalio.activity.heartbeat: while a sync activity runs on its
+                # executor, that call waits for this event loop.
+                outbound.heartbeat()
+
+        task = asyncio.create_task(beat(timeout.total_seconds() / 2))
+        try:
+            yield
+        finally:
+            # Not awaited: awaiting it here could swallow a cancel of the activity.
+            task.cancel()
 
     async def execute_activity(
         self, input: temporalio.worker.ExecuteActivityInput
@@ -397,23 +519,39 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
         attempt_kind = str(tool.get("attempt_kind") or "initial")
         args = bind_activity_args(input.fn, input.args)
 
-        raised: list[BaseException] = []
-        result_holder: list[Any] = []
+        definition = temporalio.activity._Definition.from_callable(input.fn)
+        arg_types = definition.arg_types if definition else None
+        converter = temporalio.activity.payload_converter()
 
-        async def run(_: Any) -> Any:
+        raised: list[BaseException] = []
+        # Each result of the activity, with the JSON form Relay got for it.
+        results: list[tuple[Any, Any]] = []
+
+        # An execution intercept can call this more than once, or not at all.
+        async def run(rewritten: Any) -> Any:
             try:
-                result = await self.next.execute_activity(input)
+                # A request or execution intercept can rewrite the arguments. The activity
+                # runs with what Relay hands the tool, not with its own input.
+                result = await self.next.execute_activity(
+                    dataclasses.replace(
+                        input,
+                        args=unbind_activity_args(
+                            input.fn, input.args, args, rewritten, arg_types, converter
+                        ),
+                    )
+                )
             except BaseException as err:
                 raised.append(err)
                 raise
-            result_holder.append(result)
-            return nemo_relay.ToolExecutionResult(_jsonable(result))
+            sent = _jsonable(result)
+            results.append((result, sent))
+            return nemo_relay.ToolExecutionResult(sent)
 
         # An approval covers one tool call, so a guardrail built with requires_temporal_approval
         # has to know which call it is asked about. It records on the call that it rejected it.
-        with governed_call(tool_call_id, attempt_kind) as call:
+        with self._heartbeating(), governed_call(tool_call_id, attempt_kind) as call:
             try:
-                await tools.execute(
+                outcome = await tools.execute(
                     tool_name,
                     args,
                     run,
@@ -422,10 +560,10 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
                 )
             except BaseException as err:
                 if raised:
-                    # Relay flattens callback exceptions into RuntimeError; surface the original
-                    # so Temporal keeps its retry semantics (e.g. non-retryable
+                    # Relay can flatten a callback's exception into RuntimeError; surface the
+                    # original so Temporal keeps its retry semantics (e.g. non-retryable
                     # ApplicationError).
-                    raise raised[0] from None
+                    raise raised[-1] from None
                 message = str(err)
                 if not (
                     isinstance(err, RuntimeError)
@@ -466,4 +604,10 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
                     ),
                     non_retryable=True,
                 ) from err
-        return result_holder[0]
+        # An execution intercept can answer for the tool or reshape its result, so the tool's
+        # result is what Relay returns. When that is what the activity returned, the activity's
+        # own object goes back, with its type.
+        for result, sent in reversed(results):
+            if sent == outcome.result:
+                return result
+        return outcome.result

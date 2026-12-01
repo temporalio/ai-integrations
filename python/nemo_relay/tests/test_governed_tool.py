@@ -7,14 +7,16 @@ import asyncio
 import concurrent.futures
 import contextlib
 import json
+import time
 import uuid
 from collections.abc import AsyncGenerator, Callable, Generator, Iterator
 from datetime import timedelta
 from typing import Any, Literal
 
+import nemo_relay
 import pytest
 from agents import Agent, ModelResponse, Runner, Usage
-from nemo_relay import guardrails
+from nemo_relay import guardrails, intercepts
 from openai.types.responses import ResponseFunctionToolCall
 
 from temporalio import activity, workflow
@@ -25,6 +27,7 @@ from temporalio.nemo_relay import (
     APPROVE_TOOL_UPDATE,
     RELAY_APPROVAL_REQUIRED,
     RELAY_GUARDRAIL_REJECTED,
+    RELAY_REWRITE_UNSUPPORTED,
     TOOL_APPROVALS_QUERY,
     NeMoRelayPlugin,
     PendingToolApproval,
@@ -102,6 +105,29 @@ async def open_ticket_without_relay(node_id: str, reason: str, priority: str) ->
 
 ACTIVITIES = (open_ticket, delete_files, drain_node, restart_node, reboot_node)
 
+SLOW_ATTEMPTS: list[tuple[str, int]] = []
+SLOW_SECONDS = 2.5
+"""How long a slow tool runs: longer than its heartbeat timeout of one second."""
+
+
+@activity.defn
+async def probe_node(node_id: str) -> str:
+    """Probe a node (test double). It is slow and sends no heartbeat."""
+    SLOW_ATTEMPTS.append(("probe_node", activity.info().attempt))
+    await asyncio.sleep(SLOW_SECONDS)
+    return f"probed {node_id}"
+
+
+@activity.defn
+def scan_node(node_id: str) -> str:
+    """Scan a node (test double). A sync activity that is slow and sends no heartbeat."""
+    SLOW_ATTEMPTS.append(("scan_node", activity.info().attempt))
+    time.sleep(SLOW_SECONDS)
+    return f"scanned {node_id}"
+
+
+SLOW_ACTIVITIES = (probe_node, scan_node)
+
 
 def _agent(
     approval_timeout: timedelta = timedelta(minutes=5),
@@ -155,6 +181,28 @@ class DenialsRaiseWorkflow:
     @workflow.run
     async def run(self, prompt: str) -> str:
         result = await Runner.run(_agent(on_deny="raise"), prompt)
+        return str(result.final_output)
+
+
+@workflow.defn
+class SlowToolsWorkflow:
+    """Runs an agent whose tools take longer than their heartbeat timeout."""
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        agent = Agent(
+            name="triage",
+            instructions="Check nodes.",
+            tools=[
+                governed_activity_as_tool(
+                    fn,
+                    start_to_close_timeout=timedelta(seconds=30),
+                    heartbeat_timeout=timedelta(seconds=1),
+                )
+                for fn in SLOW_ACTIVITIES
+            ],
+        )
+        result = await Runner.run(agent, prompt)
         return str(result.final_output)
 
 
@@ -391,9 +439,10 @@ async def _started(
                 GovernedAgentWorkflow,
                 ShortApprovalTimeoutWorkflow,
                 DenialsRaiseWorkflow,
+                SlowToolsWorkflow,
                 AgentThenDirectCallWorkflow,
             ],
-            activities=list(ACTIVITIES),
+            activities=[*ACTIVITIES, *SLOW_ACTIVITIES],
             activity_executor=executor,
             max_cached_workflows=0,  # force replay on every workflow task
         ):
@@ -892,6 +941,112 @@ async def test_a_call_rejected_after_its_approval_fails_a_tool_whose_denials_rai
                 await handle.result()
     assert TICKET_CALLS == []
     assert RELAY_GUARDRAIL_REJECTED in _error_types(failure.value)
+
+
+@contextlib.contextmanager
+def _request_intercept(fn: Callable[[str, Any], Any]) -> Generator[None]:
+    """Register a Relay intercept that rewrites the arguments of every tool call."""
+    name = f"test-request-{uuid.uuid4()}"
+    intercepts.register_tool_request(name, 10, False, fn)
+    try:
+        yield
+    finally:
+        intercepts.deregister_tool_request(name)
+
+
+@contextlib.contextmanager
+def _execution_intercept(fn: Callable[[Any, Any], Any]) -> Generator[None]:
+    """Register a Relay intercept around the execution of every tool call."""
+    name = f"test-execution-{uuid.uuid4()}"
+    intercepts.register_tool_execution(name, 10, fn)
+    try:
+        yield
+    finally:
+        intercepts.deregister_tool_execution(name)
+
+
+def _as_p2(tool_name: str, args: Any) -> Any:
+    return {**args, "priority": "P2"} if tool_name == "open_ticket" else args
+
+
+@pytest.mark.usefixtures("p0_guardrail")
+async def test_the_activity_runs_with_the_arguments_a_request_intercept_returns(
+    client: Client,
+) -> None:
+    with _request_intercept(_as_p2):
+        async with _started(client, _ticket_then("Opened TCK-1 as P2.")) as handle:
+            pending = await _next_pending(handle)
+            # Relay runs its guardrails before its request intercepts, so the person sees
+            # the arguments from before the rewrite.
+            assert pending.args == P0_ARGS
+            await _decide(handle, pending, approved=True, approver="fleet-lead")
+            assert await handle.result() == "Opened TCK-1 as P2."
+    assert TICKET_CALLS == [{**P0_ARGS, "priority": "P2"}]
+
+
+def _with_trace_id(_tool_name: str, args: Any) -> Any:
+    return {**args, "trace_id": "req-123"}
+
+
+async def test_a_rewrite_the_activity_cannot_take_fails_the_tool_call(
+    client: Client,
+) -> None:
+    TICKET_CALLS.clear()
+    with _request_intercept(_with_trace_id):
+        async with _started(client, _ticket_then("Opened TCK-1.")) as handle:
+            with pytest.raises(WorkflowFailureError) as failure:
+                await handle.result()
+    # open_ticket has no parameter for the new argument. It did not run without it.
+    assert TICKET_CALLS == []
+    assert RELAY_REWRITE_UNSUPPORTED in _error_types(failure.value)
+
+
+async def _answer_from_cache(_context: Any, _next_call: Any) -> Any:
+    return nemo_relay.ToolExecutionInterceptOutcome("TCK-cached")
+
+
+async def test_an_execution_intercept_can_answer_for_the_tool(client: Client) -> None:
+    TICKET_CALLS.clear()
+    with _execution_intercept(_answer_from_cache):
+        async with _started(client, _ticket_then("Reused TCK-cached.")) as handle:
+            assert await handle.result() == "Reused TCK-cached."
+    # The activity's own code did not run, and the activity returned Relay's answer.
+    assert TICKET_CALLS == []
+    assert b"TCK-cached" in (await _model_inputs(handle))[1]
+
+
+async def _mark_as_logged(context: Any, next_call: Any) -> Any:
+    result = await next_call(context.args)
+    return nemo_relay.ToolExecutionInterceptOutcome(f"{result.result} (logged)")
+
+
+async def test_an_execution_intercept_can_change_the_tools_result(
+    client: Client,
+) -> None:
+    TICKET_CALLS.clear()
+    with _execution_intercept(_mark_as_logged):
+        async with _started(client, _ticket_then("Opened TCK-1.")) as handle:
+            assert await handle.result() == "Opened TCK-1."
+    assert TICKET_CALLS == [P0_ARGS]
+    assert b"TCK-1 (logged)" in (await _model_inputs(handle))[1]
+
+
+@pytest.mark.parametrize("tool", ["probe_node", "scan_node"])
+async def test_a_governed_tool_heartbeats_while_it_runs(
+    client: Client, tool: str
+) -> None:
+    SLOW_ATTEMPTS.clear()
+    model = TestModel.returning_responses(
+        [
+            ResponseBuilders.tool_call(json.dumps({"node_id": "dgx-03"}), tool),
+            ResponseBuilders.output_message("Checked dgx-03."),
+        ]
+    )
+    async with _started(client, model, SlowToolsWorkflow.run) as handle:
+        assert await handle.result() == "Checked dgx-03."
+    # The tool runs for longer than its heartbeat timeout and sends no heartbeat. Without
+    # the plugin's timer Temporal would have timed the attempt out and started another.
+    assert SLOW_ATTEMPTS == [(tool, 1)]
 
 
 async def _failed_attempt(handle: WorkflowHandle[Any, Any]) -> tuple[str, str]:
