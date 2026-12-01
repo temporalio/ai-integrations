@@ -271,8 +271,9 @@ One entry workflow, one reusable workflow per language, plugin as a parameter, n
 locally and in CI. The launcher needs Python 3.11 or newer. The non-Python Make targets select the
 system interpreter, with `TEMPORAL_TEST_PYTHON` available as an override. The launcher provisions a
 single headless Temporal dev server and passes `TEMPORAL_TEST_ADDRESS` to the suite. The four languages
-use the same CLI version pinned in the launcher. It verifies the archive against its release digest
-and caches the executable locally. Pass native test-runner flags and selectors through `TEST_ARGS`.
+use the same CLI version pinned in the launcher. It downloads the archive from the Temporal CDN
+at `temporal.download`, verifies it against its release digest, and caches the executable locally.
+Pass native test-runner flags and selectors through `TEST_ARGS`.
 Direct test-runner calls can attach to a server they manage by setting `TEMPORAL_TEST_ADDRESS`.
 The launcher retries the suite once with a fresh server if its local server exits during the run or
 two independent health checks fail after a test failure. It prints the failed server's log and

@@ -785,6 +785,12 @@ durations include Activity scheduling, retries, and waits; provider-reported
 latency and token usage still come from the recorded model response. Activities
 and ordinary Strands calls outside Workflows keep their native clocks.
 
+The inferred `timeToFirstByteMs` also uses the Workflow clock. With Strands 1.65,
+earlier plugin versions mixed wall time and Workflow time for this metric. Open
+Workflows that branched on the affected metric can fail replay after upgrading.
+Let those runs finish on their original Workers, or use Worker Versioning to
+route them there.
+
 Graph and Swarm orchestration-level `execution_time` and `execution_timeout`
 still use native wall clocks and are not replay-safe. Their agents' cycle and
 tool metrics use the Workflow clock as described above.
