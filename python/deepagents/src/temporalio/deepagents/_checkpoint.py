@@ -811,7 +811,9 @@ async def _run_segments(
                             if key in _METADATA_KEYS
                         },
                         "remaining_steps": budget,
-                        "recursion_limit": saver.recursion_limit,
+                        # LangGraph can represent its default limit as an int
+                        # subclass. The payload stores only its numeric value.
+                        "recursion_limit": int(saver.recursion_limit),
                         "input_digest": _input_digest(carry_input),
                         "untracked": base64.b64encode(
                             _round_trip(serde, _untracked_values(graph, values, serde))
