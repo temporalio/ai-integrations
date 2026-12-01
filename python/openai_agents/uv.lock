@@ -2729,17 +2729,48 @@ pydantic = [
 
 [[package]]
 name = "temporalio-mcp"
-version = "0.4.0"
-source = { registry = "https://pypi.org/simple" }
+version = "0.0.0"
+source = { directory = "../mcp" }
 dependencies = [
     { name = "mcp" },
     { name = "mcp-types" },
     { name = "pydantic" },
     { name = "temporalio" },
+    { name = "temporalio-nexus-mcp" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/06/81/c44d7de24ebb18feb0fdb098866f2a80c06975fc76e3d94aacc902a2f6a5/temporalio_mcp-0.4.0.tar.gz", hash = "sha256:442fee7dcb7b44e5479d61f4b704cdd1d3c4fa5644853d04a087733056846729", size = 17878, upload-time = "2026-11-13T17:34:21.839Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/ff/16/a4828a00ab56e9038742c809d3d3a41d018a19b3eb720c298cfda5bd1e17/temporalio_mcp-0.4.0-py3-none-any.whl", hash = "sha256:ab8295e03f1db7a9daeb67101f9e7a1182cab520ba3f9cbb52160cdef539760a", size = 21767, upload-time = "2026-11-13T17:34:20.676Z" },
+
+[package.metadata]
+requires-dist = [
+    { name = "mcp", specifier = ">=2,<3" },
+    { name = "mcp-types", specifier = ">=2,<3" },
+    { name = "pydantic", specifier = ">=2,<3" },
+    { name = "temporalio", specifier = ">=1.36.0,<2" },
+    { name = "temporalio-nexus-mcp", git = "https://github.com/temporalio/nexus-connector-mcp?subdirectory=python&rev=299847040da7c73bae8a76e8633b89be39085a29" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "basedpyright", specifier = ">=1.40.2,<2" },
+    { name = "mypy", specifier = ">=1.20.2,<2" },
+    { name = "pydocstyle", specifier = ">=6.3,<7" },
+    { name = "pyright", specifier = ">=1.1.414,<2" },
+    { name = "pytest", specifier = ">=9.2,<10" },
+    { name = "pytest-asyncio", specifier = ">=1.4.1,<2" },
+    { name = "pytest-pretty", specifier = ">=1.3" },
+    { name = "pytest-rerunfailures", specifier = ">=16.1" },
+    { name = "pytest-timeout", specifier = "~=2.2" },
+    { name = "pytest-xdist", specifier = ">=3.6,<4" },
+    { name = "ruff", specifier = ">=0.15.12,<0.16" },
+    { name = "uvicorn", specifier = ">=0.31,<1" },
+]
+
+[[package]]
+name = "temporalio-nexus-mcp"
+version = "0.0.0"
+source = { git = "https://github.com/temporalio/nexus-connector-mcp?subdirectory=python&rev=299847040da7c73bae8a76e8633b89be39085a29#299847040da7c73bae8a76e8633b89be39085a29" }
+dependencies = [
+    { name = "mcp" },
+    { name = "temporalio" },
 ]
 
 [[package]]
@@ -2802,7 +2833,7 @@ requires-dist = [
     { name = "opentelemetry-sdk", marker = "extra == 'openinference'", specifier = ">=1.26,<2" },
     { name = "pydantic", specifier = ">=2,<3" },
     { name = "temporalio", extras = ["opentelemetry", "pydantic"], specifier = ">=1.36.0,<2" },
-    { name = "temporalio-mcp", marker = "extra == 'mcp'", specifier = ">=0.4.0,<0.5" },
+    { name = "temporalio-mcp", marker = "extra == 'mcp'", directory = "../mcp" },
     { name = "typing-extensions", specifier = ">=4.2,<5" },
 ]
 provides-extras = ["mcp", "openinference"]
@@ -2829,7 +2860,7 @@ dev = [
     { name = "pytest-xdist", specifier = ">=3.6,<4" },
     { name = "rich", specifier = ">=13" },
     { name = "ruff", specifier = ">=0.15.12,<0.16" },
-    { name = "temporalio-mcp", specifier = ">=0.4.0,<0.5" },
+    { name = "temporalio-mcp", directory = "../mcp" },
 ]
 
 [[package]]
