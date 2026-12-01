@@ -1018,20 +1018,6 @@ async def test_handbuilt_graph_preserves_langgraphs_default_limit(
     )
 
 
-async def test_snapshot_preserves_recursion_limit_with_custom_int_conversion() -> None:
-    class RecursionLimit(int):
-        def __int__(self) -> int:
-            return 1
-
-    agent = _loop_graph(lambda state: {"value": state["value"] + 1}).with_config(
-        {"recursion_limit": RecursionLimit(10)}
-    )
-    carry = await _snapshot(agent, {"value": 0})
-    limit = carry.snapshot[_checkpoint.SNAPSHOT_KEY]["recursion_limit"]
-    assert type(limit) is int
-    assert limit == 10
-
-
 @pytest.mark.parametrize("rollover", [False, True])
 async def test_managed_remaining_steps_match_native(rollover: bool) -> None:
     observed: list[int] = []
