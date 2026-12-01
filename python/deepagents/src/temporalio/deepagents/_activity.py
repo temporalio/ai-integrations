@@ -31,6 +31,7 @@ import dataclasses
 import functools
 import importlib
 import inspect
+import threading
 from collections.abc import Mapping
 from datetime import timedelta
 from functools import wraps
@@ -299,8 +300,16 @@ async def _call_backend(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) ->
         if activity.in_activity()
         else None
     )
+    start_lock = threading.Lock()
+    started = False
+    cancelled = False
 
     def run() -> Any:
+        nonlocal started
+        with start_lock:
+            if cancelled:
+                return None
+            started = True
         # This runs in a copy of the caller's contextvars, so the context
         # set here is seen only by this call.
         if context is not None and context.heartbeat is not None:
@@ -322,6 +331,11 @@ async def _call_backend(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) ->
     try:
         result = await asyncio.shield(future)
     except asyncio.CancelledError:
+        with start_lock:
+            if not started:
+                cancelled = True
+                future.cancel()
+                raise
         while not future.done():
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.wait([future])

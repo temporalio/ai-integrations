@@ -437,6 +437,54 @@ async def test_cancelled_backend_op_waits_for_the_running_thread() -> None:
     assert events == ["write returned"]
 
 
+async def test_cancelled_backend_op_does_not_start_queued_thread_work() -> None:
+    """Cancellation before an executor slot opens skips the backend call."""
+    loop = asyncio.get_running_loop()
+    submitted = asyncio.Event()
+
+    class SignalingExecutor(concurrent.futures.ThreadPoolExecutor):
+        submissions = 0
+
+        def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+            future = super().submit(fn, *args, **kwargs)
+            self.submissions += 1
+            if self.submissions == 2:
+                submitted.set()
+            return future
+
+    busy = SignalingExecutor(max_workers=1)
+    loop.set_default_executor(busy)
+    release = threading.Event()
+    blocker = loop.run_in_executor(None, release.wait)
+    calls: list[str] = []
+
+    class WriteBackend:
+        def write(self, file_path: str) -> str:
+            calls.append(file_path)
+            return file_path
+
+    ref = f"queued-write-{uuid.uuid4()}"
+    register_backend(ref, WriteBackend())
+    env = ActivityEnvironment()
+    task = asyncio.create_task(
+        env.run(
+            DeepAgentActivities(backend_ops_in_thread=True).backend_op,
+            BackendOpInput(backend_ref=ref, op="write", args=["notes.txt"]),
+        )
+    )
+    try:
+        await submitted.wait()
+        env.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        await blocker
+        loop.set_default_executor(concurrent.futures.ThreadPoolExecutor())
+        busy.shutdown(wait=True)
+    assert calls == []
+
+
 @pytest.mark.parametrize("in_thread", [False, True])
 async def test_timer_heartbeats_keep_the_latest_checkpoint(in_thread: bool) -> None:
     """The auto-heartbeater's timer beats repeat the latest details the backend
