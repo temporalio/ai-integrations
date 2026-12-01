@@ -372,11 +372,19 @@ class ReturnSearchFailuresToModel(AgentMiddleware):
             )
 
 
-agent = create_deep_agent(
-    model="anthropic:claude-sonnet-4-5",
-    tools=[search_tool],
-    middleware=[ReturnSearchFailuresToModel()],
-)
+@workflow.defn
+class SearchWorkflow:
+    @workflow.run
+    async def run(self, query: str) -> str:
+        agent = create_deep_agent(
+            model="anthropic:claude-sonnet-4-5",
+            tools=[search_tool],
+            middleware=[ReturnSearchFailuresToModel()],
+        )
+        result = await agent.ainvoke(
+            {"messages": [{"role": "user", "content": query}]}
+        )
+        return str(result["messages"][-1].content)
 ```
 
 The middleware runs as workflow code, so keep it deterministic: build the
