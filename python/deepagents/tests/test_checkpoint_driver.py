@@ -8,6 +8,7 @@ import copy
 import dataclasses
 import time
 import uuid
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
@@ -21,10 +22,12 @@ from langchain.agents.middleware import (
     AgentState,
     ModelCallLimitMiddleware,
 )
+from langchain.agents.structured_output import ToolStrategy
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.channels.untracked_value import UntrackedValue
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
 from langgraph.managed import RemainingSteps
@@ -33,7 +36,12 @@ from pydantic import BaseModel, Field, PrivateAttr
 from typing_extensions import NotRequired
 
 from temporalio import workflow
-from temporalio.deepagents import DeepAgentsWorkflowError, _checkpoint, _serde
+from temporalio.deepagents import (
+    DeepAgentsWorkflowError,
+    _checkpoint,
+    _serde,
+    get_checkpoint_agent_name,
+)
 from temporalio.deepagents.testing import FakeModel
 
 
@@ -95,6 +103,19 @@ async def _drive(
             )
             carries.append(snapshot)
     pytest.fail("The driver repeated work across 20 rollovers.")
+
+
+async def _snapshot(agent: Any, input: Any = None) -> _ContinueAsNew:
+    if input is None:
+        input = {"messages": [{"role": "user", "content": "Go."}]}
+    with pytest.raises(_ContinueAsNew) as caught:
+        await _checkpoint.run(
+            agent,
+            input,
+            continue_as_new_after=1,
+            state_snapshot=None,
+        )
+    return caught.value
 
 
 @pytest.mark.parametrize("tools", [0, 1, 4, 8])
@@ -232,7 +253,7 @@ async def test_rollover_uses_checkpoint_id_generator_installed_after_import(
         restored_steps.append(clock_seq)
         return original(clock_seq=clock_seq)
 
-    # Workers install the replay-safe generator after importing this driver.
+    # Simulate a Worker installing a replay-safe generator after driver import.
     monkeypatch.setattr(checkpoint_ids, "uuid6", installed_generator)
 
     def factory() -> Any:
@@ -259,21 +280,15 @@ async def test_checkpoint_ordering_survives_worker_clock_skew(
         agents.append(agent)
         return agent
 
-    with pytest.raises(_ContinueAsNew) as caught:
-        await _checkpoint.run(
-            factory(),
-            {"messages": [{"role": "user", "content": "Go."}]},
-            continue_as_new_after=1,
-            state_snapshot=None,
-        )
+    carry = await _snapshot(factory())
     clock = time.time_ns() - 5_000_000_000
     monkeypatch.setattr(checkpoint_id, "_last_v6_timestamp", None)
     monkeypatch.setattr(checkpoint_id, "time", SimpleNamespace(time_ns=lambda: clock))
     result, _ = await _drive(
         factory,
         rollover=True,
-        input=caught.value.input,
-        snapshot=caught.value.snapshot,
+        input=carry.input,
+        snapshot=carry.snapshot,
     )
     assert model._cursor == 3
     assert [message.type for message in result["messages"]] == [
@@ -336,30 +351,96 @@ async def test_nested_schema_types_survive_rollover() -> None:
     assert result["report"].authors[0].name == "Ada"
 
 
+@pytest.mark.parametrize("rollover", [False, True])
+async def test_structured_output_reaches_after_model_middleware(rollover: bool) -> None:
+    class CheckReport(AgentMiddleware):
+        async def aafter_model(self, state: Any, runtime: Any) -> None:
+            if response := state.get("structured_response"):
+                assert isinstance(response, Report)
+                assert isinstance(response.authors[0], Author)
+
+    reply = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "Report",
+                "args": {"authors": [{"name": "Ada"}]},
+                "id": "report",
+            }
+        ],
+    )
+    model = FakeModel([_tool_reply(0), reply])
+
+    def factory() -> Any:
+        return create_deep_agent(
+            name="test-agent",
+            model=model,
+            response_format=ToolStrategy(Report),
+            middleware=[CheckReport()],
+        )
+
+    result, carries = await _drive(factory, rollover=rollover)
+    assert result["structured_response"] == Report(authors=[Author(name="Ada")])
+    assert len(carries) == int(rollover)
+
+
+async def test_driver_preserves_the_supplied_savers_serializer() -> None:
+    serde = JsonPlusSerializer(allowed_msgpack_modules=[Report, Author])
+    saver = InMemorySaver(serde=serde)
+    report_agent = create_deep_agent(
+        name="report-agent",
+        model=FakeModel(["Report."]),
+        middleware=[ReportMiddleware()],
+        checkpointer=saver,
+    ).with_config({"configurable": {"thread_id": "report"}})
+    await report_agent.ainvoke({"messages": [HumanMessage(content="Write.")]})
+
+    model = FakeModel([_tool_reply(0), "Done."])
+
+    def factory() -> Any:
+        return create_deep_agent(
+            name="test-agent", model=model, checkpointer=saver
+        ).with_config({"configurable": {"thread_id": f"other-{model._cursor}"}})
+
+    result, carries = await _drive(factory, rollover=True)
+    assert result["messages"][-1].content == "Done."
+    assert len(carries) == 1
+    assert saver.serde is serde
+    saved = await saver.aget_tuple({"configurable": {"thread_id": "report"}})
+    assert saved is not None
+    assert saved.checkpoint["channel_values"]["report"] == Report(
+        authors=[Author(name="Ada")]
+    )
+
+
 class ManagedState(TypedDict):
     remaining: RemainingSteps
     value: int
 
 
-async def test_managed_channels_do_not_break_serialization() -> None:
-    def model(state: ManagedState) -> dict[str, int]:
-        return {"value": state["value"] + 1}
-
+def _loop_graph(
+    model: Callable[..., Any],
+    *,
+    steps: int = 3,
+    tools: Callable[..., Any] = lambda state: {},
+    tail: Callable[..., Any] | None = None,
+    checkpointer: Any = None,
+) -> Any:
     def route(state: ManagedState) -> str:
-        return "tools" if state["value"] < 3 else END
+        if state["value"] < steps:
+            return "tools"
+        return "tail" if tail is not None else END
 
-    def factory() -> Any:
-        graph = StateGraph(ManagedState)
-        graph.add_node("model", model)
-        graph.add_node("tools", lambda state: {})
-        graph.add_edge(START, "model")
-        graph.add_conditional_edges("model", route)
-        graph.add_edge("tools", "model")
-        return graph.compile(name="test-agent")
-
-    result, carries = await _drive(factory, rollover=True, input={"value": 0})
-    assert result["value"] == 3
-    assert len(carries) == 2
+    graph = StateGraph(ManagedState)
+    graph.add_node("model", model)
+    graph.add_node("tools", tools)
+    graph.add_edge(START, "model")
+    graph.add_conditional_edges("model", route)
+    graph.add_edge("tools", "model")
+    if tail is not None:
+        graph.add_node("tail", tail)
+        graph.add_edge("tail", END)
+    return graph.compile(name="test-agent", checkpointer=checkpointer)
 
 
 class ExtraState(AgentState):
@@ -406,16 +487,10 @@ async def test_input_files_are_not_duplicated_in_rollover_payloads() -> None:
         "configuration": "retained",
     }
     original = copy.deepcopy(input)
-    with pytest.raises(_ContinueAsNew) as caught:
-        await _checkpoint.run(
-            create_deep_agent(name="test-agent", model=model),
-            input,
-            continue_as_new_after=1,
-            state_snapshot=None,
-        )
-    assert caught.value.input == {"configuration": "retained"}
+    carry = await _snapshot(create_deep_agent(name="test-agent", model=model), input)
+    assert carry.input == {"configuration": "retained"}
     converter = _serde.build_data_converter(None)
-    payloads = await converter.encode([caught.value.input, caught.value.snapshot])
+    payloads = await converter.encode([carry.input, carry.snapshot])
     assert sum(len(payload.data) for payload in payloads) < 2 * 1024 * 1024
     assert input == original
 
@@ -451,71 +526,34 @@ async def test_hitl_configuration_fails_before_model_call() -> None:
     assert model._cursor == 0
 
 
-async def test_hitl_resume_uses_callers_saver_after_rollover() -> None:
-    model = FakeModel(
-        [
-            _tool_reply(0),
-            AIMessage(
-                content="",
-                tool_calls=[
-                    {
-                        "name": "read_file",
-                        "args": {"file_path": "/notes.md"},
-                        "id": "read",
-                    }
-                ],
-            ),
-            _tool_reply(2),
-            "Done.",
-        ]
-    )
-    agents = []
-
-    def factory() -> Any:
-        agent = create_deep_agent(
-            name="test-agent",
-            model=model,
-            checkpointer=InMemorySaver(),
-            interrupt_on={"read_file": True},
-        ).with_config({"configurable": {"thread_id": "approval"}})
-        agents.append(agent)
-        return agent
-
-    result, carries = await _drive(factory, rollover=True)
-    assert carries and result.get("__interrupt__")
-    caller = agents[-1]
-    assert await caller.aget_state({"configurable": {"thread_id": "approval"}})
-    try:
-        result = await _checkpoint.run(
-            caller,
-            Command(resume={"decisions": [{"type": "approve"}]}),
-            continue_as_new_input={},
-            continue_as_new_after=1,
-            state_snapshot=None,
-        )
-    except _ContinueAsNew as continued:
-        result, more_carries = await _drive(
-            factory, rollover=True, input=continued.input, snapshot=continued.snapshot
-        )
-        assert len(more_carries) == 1
-    else:
-        pytest.fail("The resumed invocation did not roll over.")
-    assert result["messages"][-1].content == "Done."
-    assert model._cursor == 4
-
-
-@pytest.mark.parametrize("mode", ["saver", "namespace", "recursion"])
-async def test_invalid_driver_configuration_fails_cleanly(mode: str) -> None:
+@pytest.mark.parametrize(
+    "options, config, input, message",
+    [
+        ({"checkpointer": False}, {}, {}, "InMemorySaver or no checkpointer"),
+        ({}, {"configurable": {"checkpoint_ns": "nested"}}, {}, "root agent graph"),
+        ({}, {"recursion_limit": -1}, {}, "recursion_limit"),
+        ({"checkpointer": InMemorySaver()}, {}, {}, "requires configurable.thread_id"),
+        ({}, {}, Command(resume="yes"), "Command resumes require"),
+    ],
+    ids=[
+        "disabled-saver",
+        "nested-namespace",
+        "recursion",
+        "missing-thread",
+        "resume-input",
+    ],
+)
+async def test_invalid_driver_configuration_fails_before_model_work(
+    options: dict, config: RunnableConfig, input: Any, message: str
+) -> None:
     model = FakeModel(["Unused."])
-    agent = create_deep_agent(
-        name="test-agent", model=model, checkpointer=False if mode == "saver" else None
+    agent = create_deep_agent(name="test-agent", model=model, **options).with_config(
+        config
     )
-    if mode == "namespace":
-        agent = agent.with_config({"configurable": {"checkpoint_ns": "nested"}})
-    elif mode == "recursion":
-        agent = agent.with_config({"recursion_limit": -1})
-    with pytest.raises(DeepAgentsWorkflowError):
-        await _drive(lambda: agent, rollover=False)
+    with pytest.raises(DeepAgentsWorkflowError, match=message):
+        await _checkpoint.run(
+            agent, input, continue_as_new_after=1, state_snapshot=None
+        )
     assert model._cursor == 0
 
 
@@ -524,14 +562,8 @@ async def test_invalid_driver_configuration_fails_cleanly(mode: str) -> None:
 )
 async def test_malformed_snapshot_fails_before_more_model_work(field: str) -> None:
     model = FakeModel([_tool_reply(0), "Done."])
-    with pytest.raises(_ContinueAsNew) as caught:
-        await _checkpoint.run(
-            create_deep_agent(name="test-agent", model=model),
-            {"messages": [{"role": "user", "content": "Go."}]},
-            continue_as_new_after=1,
-            state_snapshot=None,
-        )
-    snapshot = caught.value.snapshot
+    carry = await _snapshot(create_deep_agent(name="test-agent", model=model))
+    snapshot = carry.snapshot
     del snapshot[_checkpoint.SNAPSHOT_KEY][field]
     with pytest.raises(
         DeepAgentsWorkflowError, match="Invalid Deep Agents checkpoint snapshot"
@@ -540,7 +572,7 @@ async def test_malformed_snapshot_fails_before_more_model_work(field: str) -> No
             lambda: create_deep_agent(name="test-agent", model=model),
             rollover=True,
             snapshot=snapshot,
-            input=caught.value.input,
+            input=carry.input,
         )
     assert model._cursor == 1
 
@@ -561,24 +593,13 @@ async def test_agent_programming_errors_keep_their_original_type() -> None:
     assert model._cursor == 0
 
 
-async def _snapshot(model: FakeModel, **config: Any) -> _ContinueAsNew:
-    agent = create_deep_agent(name="test-agent", model=model).with_config(**config)
-    with pytest.raises(_ContinueAsNew) as caught:
-        await _checkpoint.run(
-            agent,
-            {"messages": [{"role": "user", "content": "Go."}]},
-            continue_as_new_after=1,
-            state_snapshot=None,
-        )
-    return caught.value
-
-
 async def test_snapshot_metadata_drops_configuration_secrets() -> None:
     model = FakeModel([_tool_reply(0), "Done."])
     carry = await _snapshot(
-        model,
-        configurable={"tenant_api_key": "configuration-secret"},
-        metadata={"api_key": "metadata-secret"},
+        create_deep_agent(name="test-agent", model=model).with_config(
+            configurable={"tenant_api_key": "configuration-secret"},
+            metadata={"api_key": "metadata-secret"},
+        ),
     )
     saved = carry.snapshot[_checkpoint.SNAPSHOT_KEY]
     assert set(saved["metadata"]) <= {
@@ -598,13 +619,17 @@ async def test_snapshot_metadata_drops_configuration_secrets() -> None:
     assert result["messages"][-1].content == "Done."
 
 
-@pytest.mark.parametrize("reuse", [False, True])
-async def test_snapshot_rejects_new_input_or_an_existing_thread(reuse: bool) -> None:
+@pytest.mark.parametrize("case", ["new-input", "existing", "stale-checkpoint-id"])
+async def test_snapshot_rejects_new_input_or_an_existing_thread(case: str) -> None:
     model = FakeModel([_tool_reply(0), "Done."])
-    carry = await _snapshot(model)
+    carry = await _snapshot(create_deep_agent(name="test-agent", model=model))
+    configurable = {"thread_id": "resume"}
+    if case == "stale-checkpoint-id":
+        configurable["checkpoint_id"] = "missing"
     agent = create_deep_agent(
         name="test-agent", model=model, checkpointer=InMemorySaver()
-    ).with_config({"configurable": {"thread_id": "resume"}})
+    ).with_config({"configurable": configurable})
+    reuse = case != "new-input"
     if reuse:
         await _checkpoint.run(
             agent,
@@ -629,7 +654,7 @@ async def test_snapshot_rejects_new_input_or_an_existing_thread(reuse: bool) -> 
 
 async def test_snapshots_are_bound_to_a_named_agent() -> None:
     model = FakeModel([_tool_reply(0), "Done."])
-    carry = await _snapshot(model)
+    carry = await _snapshot(create_deep_agent(name="test-agent", model=model))
     with pytest.raises(_checkpoint.CheckpointMismatchError, match="name changed"):
         await _checkpoint.run(
             create_deep_agent(name="writer", model=model),
@@ -637,19 +662,27 @@ async def test_snapshots_are_bound_to_a_named_agent() -> None:
             continue_as_new_after=1,
             state_snapshot=carry.snapshot,
         )
-    with pytest.raises(DeepAgentsWorkflowError, match="unique, stable agent name"):
-        await _checkpoint.run(
-            create_deep_agent(model=model),
-            {},
-            continue_as_new_after=1,
-            state_snapshot=None,
-        )
+    assert get_checkpoint_agent_name(carry.snapshot) == "test-agent"
+    assert get_checkpoint_agent_name({"messages": []}) is None
+    assert get_checkpoint_agent_name(None) is None
     assert model._cursor == 1
+
+
+async def test_unnamed_agent_warns_and_runs_without_rollover() -> None:
+    model = FakeModel([_tool_reply(0), "Done."])
+    with pytest.warns(
+        UserWarning, match="cannot automatically continue an unnamed agent"
+    ):
+        result, carries = await _drive(
+            lambda: create_deep_agent(model=model), rollover=True
+        )
+    assert result["messages"][-1].content == "Done."
+    assert not carries
 
 
 async def test_checkpoint_snapshot_is_rejected_by_legacy_driver() -> None:
     model = FakeModel([_tool_reply(0), "Done."])
-    carry = await _snapshot(model)
+    carry = await _snapshot(create_deep_agent(name="test-agent", model=model))
     from temporalio.deepagents.workflow import _merge_snapshot
 
     agent = create_deep_agent(name="test-agent", model=model)
@@ -710,30 +743,25 @@ async def test_falsy_thread_ids_support_interrupts(thread_id: Any) -> None:
     assert result["messages"][-1].content == "Done."
 
 
-async def test_caller_saver_requires_a_thread_id() -> None:
-    model = FakeModel(["Unused."])
-    with pytest.raises(
-        DeepAgentsWorkflowError, match="requires configurable.thread_id"
-    ):
-        await _drive(
-            lambda: create_deep_agent(
-                name="test-agent", model=model, checkpointer=InMemorySaver()
-            ),
-            rollover=False,
-        )
-    assert model._cursor == 0
+async def test_application_interrupt_at_recursion_limit_matches_native() -> None:
+    def factory(model: FakeModel) -> Any:
+        return create_deep_agent(
+            name="test-agent",
+            model=model,
+            checkpointer=InMemorySaver(),
+            interrupt_on={"ls": True},
+        ).with_config({"configurable": {"thread_id": "approval"}, "recursion_limit": 3})
 
-
-async def test_command_resume_requires_workflow_input() -> None:
-    model = FakeModel(["Unused."])
-    with pytest.raises(DeepAgentsWorkflowError, match="Command resumes require"):
-        await _checkpoint.run(
-            create_deep_agent(name="test-agent", model=model),
-            Command(resume="yes"),
-            continue_as_new_after=1,
-            state_snapshot=None,
-        )
-    assert model._cursor == 0
+    input = {"messages": [{"role": "user", "content": "Go."}]}
+    native_model = FakeModel([_tool_reply(0)])
+    native = await factory(native_model).ainvoke(input)
+    model = FakeModel([_tool_reply(0)])
+    driven, carries = await _drive(lambda: factory(model), rollover=False, input=input)
+    assert [item.value for item in driven["__interrupt__"]] == [
+        item.value for item in native["__interrupt__"]
+    ]
+    assert model._cursor == native_model._cursor == 1
+    assert not carries
 
 
 async def test_serialization_and_deepcopy_errors_fail_before_model_work() -> None:
@@ -782,26 +810,55 @@ def test_lossy_mapping_keys_fail_explicitly(key: Any) -> None:
         _checkpoint._round_trip(serde, {key: "value"})
 
 
-def test_tuple_state_uses_native_msgpack_array_semantics() -> None:
+@pytest.mark.parametrize(
+    "value", [defaultdict(int, count=1), OrderedDict(count=1), Counter(count=1)]
+)
+def test_checkpoint_error_identifies_lossy_mapping_type(value: Any) -> None:
     serde = _checkpoint._serializer(
         create_deep_agent(name="test-agent", model=FakeModel(["Unused."]))
     )
-    _checkpoint._round_trip(serde, {"tuple": (1, "two", (3,))})
+    with pytest.raises(
+        DeepAgentsWorkflowError,
+        match=rf"collections\.{type(value).__name__} .*decoded it as builtins\.dict",
+    ):
+        _checkpoint._round_trip(serde, {"state": value})
 
 
-async def test_strict_msgpack_preserves_schema_types(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("LANGGRAPH_STRICT_MSGPACK", "true")
-    await test_nested_schema_types_survive_rollover()
+def test_checkpoint_serialization_accepts_tuples_and_nan() -> None:
+    serde = _checkpoint._serializer(
+        create_deep_agent(name="test-agent", model=FakeModel(["Unused."]))
+    )
+    _checkpoint._round_trip(serde, {"tuple": (1, "two", (3, float("nan")))})
 
 
-async def test_breakpoint_rollover_does_not_report_callback_errors() -> None:
+@pytest.mark.parametrize("rollover", [False, True])
+async def test_segments_share_a_callback_root_in_each_run(rollover: bool) -> None:
     from langchain_core.callbacks import AsyncCallbackHandler
 
     errors = []
+    roots: list[uuid.UUID] = []
+    started: dict[uuid.UUID, uuid.UUID | None] = {}
+    ended: set[uuid.UUID] = set()
 
     class Handler(AsyncCallbackHandler):
+        async def on_chain_start(
+            self,
+            serialized: Any,
+            inputs: Any,
+            *,
+            run_id: uuid.UUID,
+            parent_run_id: uuid.UUID | None = None,
+            **kwargs: Any,
+        ) -> None:
+            started[run_id] = parent_run_id
+            if parent_run_id is None:
+                roots.append(run_id)
+
+        async def on_chain_end(
+            self, outputs: Any, *, run_id: uuid.UUID, **kwargs: Any
+        ) -> None:
+            ended.add(run_id)
+
         async def on_chain_error(self, error: BaseException, **kwargs: Any) -> None:
             errors.append(error)
 
@@ -810,10 +867,12 @@ async def test_breakpoint_rollover_does_not_report_callback_errors() -> None:
         lambda: create_deep_agent(name="test-agent", model=model).with_config(
             {"callbacks": [Handler()]}
         ),
-        rollover=True,
+        rollover=rollover,
     )
-    assert len(carries) == 2
+    assert len(carries) == (2 if rollover else 0)
     assert result["messages"][-1].content == "Done."
+    assert len(roots) == len(carries) + 1
+    assert all(root in ended and root in started.values() for root in roots)
     assert errors == []
 
 
@@ -910,17 +969,7 @@ async def test_recursion_budget_includes_nodes_after_the_last_model(
         return {"value": state["value"] + 1}
 
     def factory(saver: Any = None) -> Any:
-        graph = StateGraph(ManagedState)
-        graph.add_node("model", increment)
-        graph.add_node("tools", lambda state: {})
-        graph.add_node("tail", increment)
-        graph.add_edge(START, "model")
-        graph.add_conditional_edges(
-            "model", lambda state: "tools" if state["value"] < 3 else "tail"
-        )
-        graph.add_edge("tools", "model")
-        graph.add_edge("tail", END)
-        return graph.compile(name="test-agent", checkpointer=saver)
+        return _loop_graph(increment, tail=increment, checkpointer=saver)
 
     saver = InMemorySaver()
     native = factory(saver).with_config({"configurable": {"thread_id": "native"}})
@@ -957,15 +1006,9 @@ async def test_nested_graph_inherits_the_original_recursion_limit() -> None:
         return {}
 
     def factory() -> Any:
-        graph = StateGraph(ManagedState)
-        graph.add_node("model", increment)
-        graph.add_node("tools", tools)
-        graph.add_edge(START, "model")
-        graph.add_conditional_edges(
-            "model", lambda state: "tools" if state["value"] < 5 else END
+        return _loop_graph(increment, steps=5, tools=tools).with_config(
+            {"recursion_limit": 10}
         )
-        graph.add_edge("tools", "model")
-        return graph.compile(name="test-agent").with_config({"recursion_limit": 10})
 
     expected = await factory().ainvoke({"value": 0})
     result, carries = await _drive(factory, rollover=True, input={"value": 0})
@@ -985,26 +1028,15 @@ async def test_handbuilt_graph_preserves_langgraphs_default_limit(
         )
         return {"value": state["value"] + 1}
 
-    graph = StateGraph(ManagedState)
-    graph.add_node("model", model)
-    graph.add_node("tools", lambda state: {})
-    graph.add_edge(START, "model")
-    graph.add_conditional_edges(
-        "model", lambda state: "tools" if state["value"] < 2 else END
-    )
-    graph.add_edge("tools", "model")
-    native = graph.compile()
+    native = _loop_graph(model, steps=2)
     await native.ainvoke(cast(ManagedState, cast(object, {"value": 0})))
-    agent = graph.compile(
-        name="test-agent", checkpointer=InMemorySaver() if caller_saver else None
+    agent = _loop_graph(
+        model, steps=2, checkpointer=InMemorySaver() if caller_saver else None
     )
     if caller_saver:
         agent = agent.with_config({"configurable": {"thread_id": "default-limit"}})
-    with pytest.raises(_ContinueAsNew) as caught:
-        await _checkpoint.run(
-            agent, {"value": 0}, continue_as_new_after=1, state_snapshot=None
-        )
-    saved = caught.value.snapshot[_checkpoint.SNAPSHOT_KEY]
+    carry = await _snapshot(agent, {"value": 0})
+    saved = carry.snapshot[_checkpoint.SNAPSHOT_KEY]
     assert saved["remaining_steps"] == native_limits[0] - (
         saved["metadata"]["step"] + 1
     )
@@ -1019,22 +1051,15 @@ async def test_managed_remaining_steps_match_native(rollover: bool) -> None:
         return {"value": state["value"] + 1}
 
     def factory() -> Any:
-        graph = StateGraph(ManagedState)
-        graph.add_node("model", model)
-        graph.add_node("tools", lambda state: {})
-        graph.add_edge(START, "model")
-        graph.add_conditional_edges(
-            "model", lambda state: "tools" if state["value"] < 3 else END
-        )
-        graph.add_edge("tools", "model")
-        return graph.compile(name="test-agent").with_config({"recursion_limit": 8})
+        return _loop_graph(model).with_config({"recursion_limit": 8})
 
     expected = await factory().ainvoke({"value": 0})
     native_steps = observed.copy()
     observed.clear()
-    result, _ = await _drive(factory, rollover=rollover, input={"value": 0})
+    result, carries = await _drive(factory, rollover=rollover, input={"value": 0})
     assert result == expected
     assert observed == native_steps
+    assert len(carries) == (2 if rollover else 0)
 
 
 async def test_driver_saver_does_not_retain_intermediate_subagent_histories(

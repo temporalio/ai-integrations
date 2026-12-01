@@ -260,6 +260,25 @@ def _as_message_list(input: Any) -> list[Any]:
     return [input]
 
 
+def get_checkpoint_agent_name(state_snapshot: Mapping[str, Any] | None) -> str | None:
+    """Read the agent name from a checkpoint snapshot for workflow dispatch.
+
+    Returns None for an absent snapshot or a legacy transcript snapshot.
+    """
+    from temporalio.deepagents._checkpoint import _read_checkpoint
+
+    carried = _read_checkpoint(state_snapshot)
+    if carried is None:
+        return None
+    graph = carried.get("graph")
+    name = graph.get("name") if isinstance(graph, Mapping) else None
+    if not isinstance(name, str) or not name:
+        raise DeepAgentsWorkflowError(
+            "Deep Agents checkpoint snapshot has no agent name."
+        )
+    return name
+
+
 async def run_deep_agent(
     agent: Any,
     input: Any,
@@ -269,6 +288,10 @@ async def run_deep_agent(
     continue_as_new_input: Any = _CONTINUE_INPUT_UNSET,
 ) -> Any:
     """Run a Deep Agent with checkpoint-based continue-as-new.
+
+    .. warning::
+        Continue-as-new through this function is experimental. When it
+        triggers and what the snapshot holds may change in future versions.
 
     The driver pauses a compiled agent before model steps, after all preceding
     tools have finished. When Temporal recommends continue-as-new (or history
@@ -281,14 +304,15 @@ async def run_deep_agent(
     loops own their between-turn rollover decisions. Application interrupts are
     returned to the caller; these flows require an explicit ``InMemorySaver``
     and a configured ``thread_id`` so the caller can resume. Caller-configured
-    static breakpoints disable automatic rollover. Plain agents or wrappers
+    static breakpoints disable automatic rollover. Unnamed agents and wrappers
     that do not expose a compiled graph run once. Call ``agent.ainvoke`` directly
     to omit this driver entirely.
 
     The graph must use an in-memory checkpointer or none; no external checkpoint
     I/O runs inside the workflow. The enclosing ``@workflow.run`` method must
-    accept ``(input, state_snapshot=None)``. Give the agent a stable, unique
-    ``name``. Pass ``continue_as_new_input`` when the agent input differs from
+    accept ``(input, state_snapshot=None)`` for automatic rollover. Give each
+    such agent a stable, unique ``name``. Use :func:`get_checkpoint_agent_name`
+    to route a snapshot when the workflow drives multiple agents. Pass ``continue_as_new_input`` when the agent input differs from
     the workflow input, including every ``Command`` resume. Signal and Update
     handlers run to completion without automatic rollover.
 
@@ -345,6 +369,10 @@ async def _run_deep_agent_legacy(
     state_snapshot: Mapping[str, Any] | None = None,
 ) -> Any:
     """Replay the original transcript/todo-based continuation driver.
+
+    .. warning::
+        Continue-as-new through this function is experimental. When it
+        triggers and what the snapshot holds may change in future versions.
 
     Once a completed turn leaves pending todos and history has grown past the
     limit, its messages and state files are carried into a fresh run via
@@ -415,8 +443,8 @@ async def _run_deep_agent_legacy(
                 carried = _extract_messages(input)
             else:
                 carried = _as_message_list(input)
-        # The snapshot goes through the payload converter, which would drop
-        # each message's type; carry messages in their dumpd form instead.
+        # The continued run decodes the snapshot as a dict, where a message
+        # would be a dict of its fields; carry messages in their dumpd form.
         snapshot: dict[str, Any] = {"messages": _serde.dump_carried_messages(carried)}
         files: Any = result.get("files")
         if isinstance(files, Mapping):
@@ -494,10 +522,11 @@ def create_temporal_deep_agent(
     ``model_activity_options``); use this wrapper to scope activity options
     to one agent instead of configuring them plugin-wide.
     """
-    # importlib keeps this resolution absolute: a static
-    # `import deepagents` from inside this same-named package directory
-    # is flagged as implicitly relative.
-    deepagents_mod: Any = importlib.import_module("deepagents")
+    with workflow.unsafe.imports_passed_through():
+        # importlib keeps this resolution absolute: a static
+        # `import deepagents` from inside this same-named package directory
+        # is flagged as implicitly relative.
+        deepagents_mod: Any = importlib.import_module("deepagents")
 
     from temporalio.deepagents._model import TemporalModel
 

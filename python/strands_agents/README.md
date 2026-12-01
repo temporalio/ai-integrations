@@ -1,6 +1,6 @@
 # Strands Agents
 
-> Release stage: [Public Preview](https://docs.temporal.io/develop/python/integrations/strands-agents).
+> Release stage: [Generally Available](https://docs.temporal.io/develop/python/integrations/strands-agents).
 
 This Temporal [Plugin](https://docs.temporal.io/develop/plugins-guide) allows you to run [Strands Agents](https://strandsagents.com/) inside Temporal Workflows, routing model invocations, tool calls, and MCP tool calls through Temporal Activities for durable execution, Temporal-managed retries, and timeouts.
 
@@ -123,6 +123,10 @@ A worker model that keeps the conversation server-side, such as `OpenAIResponses
 Stateful model calls run as their own activities, `strands_invoke_stateful_model` and `strands_invoke_stateful_model_streaming`. While you roll out this version, a worker running an earlier version does not register them, so it fails such a call (`NotFoundError`) and Temporal retries it until an upgraded worker takes it. Upgrade every worker on the task queue before a `retry_policy` with a low `maximum_attempts` runs out, or route upgraded workflows to upgraded workers with Worker Versioning.
 
 A run that continues as new starts with no messages when its model is stateful, so it needs the model state it carries. If that run's workers do not have this version, or its config activity runs on a worker that does not, it treats the model as stateless, ignores the carried response id and starts the model's conversation over. Keep such runs on upgraded workers, and do not roll workers back to an earlier version while they continue as new.
+
+A model call that fails with a context window overflow raises `ContextWindowOverflowException` in the workflow, so Strands reduces the conversation and calls the model again, as it does natively. Releases before 1.0 let the overflow reach the workflow as an `ActivityError`, and later builds of `main` gated the change with a patch marker, which this version no longer reads. So a run that hit an overflow before you deploy this version fails to replay on it with `[TMPRL1100]`, and a run that hits one on this version fails to replay on an earlier version. Let those runs finish on their original workers before you upgrade, or keep them there with Worker Versioning, and do not roll workers back to an earlier version while runs that hit an overflow on this version are open.
+
+When the model gives no valid structured output, or stops at its token limit, Strands raises `StructuredOutputException` or `MaxTokensReachedException` in the workflow, as it does natively, and workflow code can catch it. If one escapes the workflow's run method or a signal handler, the workflow fails with a retryable `ApplicationError` of that type, so a workflow retry policy can start another run. It doesn't fail the workflow task: the model's answers are in the history, so a retried workflow task would get the same answers and fail again. If one escapes an update handler, only the update fails: the caller gets a `WorkflowUpdateFailedError` whose cause is that `ApplicationError`, and the workflow keeps running, so its retry policy doesn't apply. This is gated by the patch `temporalio.strands_agents.agent-loop-errors-fail-workflow`, checked before an invocation's first activity; runs that started an invocation on an earlier version keep failing the workflow task, so a workflow code fix can still recover them.
 
 ## Retries
 
@@ -397,33 +401,28 @@ variable available to that worker.
 
 ## Tools
 
-Decorate non-deterministic tools with `@activity.defn`, or if you're importing tools from `strands_tools`, wrap them in a thin async function. Then, register the activity on the worker via `Worker(activities=[...])` and pass it to the agent with `workflow.activity_as_tool(activity, **options)` along with any activity options (e.g. `start_to_close_timeout`):
+Run non-deterministic tools in Activities. For an imported tool, call it from a thin async function decorated with `@activity.defn`. Register the Activity on the worker and pass it to the agent with `workflow.activity_as_tool`, along with any Activity options such as `start_to_close_timeout`.
 
 ```python
-from strands_tools import shell
+from temporalio import activity
 from temporalio.strands_agents import workflow as strands_workflow
 
 @activity.defn
 async def fetch_user(user_id: str) -> dict:
     ...
 
-@activity.defn(name="shell")
-async def shell_activity(command: str) -> dict:
-    return shell.shell(command=command, non_interactive=True)
-
 # workflow
 agent = TemporalAgent(
     start_to_close_timeout=timedelta(seconds=60),
     tools=[
         strands_workflow.activity_as_tool(fetch_user, start_to_close_timeout=timedelta(seconds=30)),
-        strands_workflow.activity_as_tool(shell_activity, start_to_close_timeout=timedelta(seconds=15)),
     ],
 )
 
 # worker
 Worker(
     ...,
-    activities=[fetch_user, shell_activity],
+    activities=[fetch_user],
     plugins=[StrandsPlugin(models=MODELS)],
 )
 ```
@@ -445,6 +444,21 @@ cancellation independently still produces a failed tool result for the agent.
 error result can fail replay on this version. Keep those runs on their original
 workers with Worker Versioning. To recover a run stuck during tool cancellation,
 reset it to before the affected tool call and run it on upgraded workers.
+
+Other tools run directly in the workflow, so they must be deterministic, like
+workflow code. Sync tools run there too, not in a separate thread as they do
+outside Temporal. They run again on every replay. Their combined work in one
+Workflow Task can trigger deadlock detection (two seconds by default), even if
+each tool takes less than two seconds. Tools from packages the plugin passes
+through the sandbox, such as `strands_tools`, are not checked by it; wrap them
+as activities as described above.
+
+**Breaking change:** a run recorded on an earlier version whose sync tool got
+an error can fail replay on this version: if the workflow then acted on what
+the tool now does, if the tool issues commands itself or takes more than two
+seconds, or if a `Swarm` agent handed off. Let runs that called a sync tool
+finish on their original workers first, or keep them there with Worker
+Versioning.
 
 ## Hooks
 
@@ -536,20 +550,20 @@ class MyWorkflow:
 
 ### Tool-body interrupts
 
-A `@strands.tool` function can raise `InterruptException(Interrupt(...))` directly. The agent stops with the interrupt, the workflow handles the resume the same way as for hooks.
+A `@strands.tool(context=True)` function can call `tool_context.interrupt(name, reason=...)`. The agent stops with the interrupt, and the workflow handles the resume the same way as for hooks. On resume, Strands runs the tool again, and the call returns the response instead of raising.
 
 ```python
 from strands import tool
-from strands.interrupt import Interrupt, InterruptException
+from strands.types.tools import ToolContext
 
-@tool
-def delete_thing(name: str) -> str:
-    raise InterruptException(
-        Interrupt(id=f"delete:{name}", name="approval", reason=f"delete {name}?")
-    )
+@tool(context=True)
+def delete_thing(name: str, tool_context: ToolContext) -> str:
+    if tool_context.interrupt("approval", reason=f"delete {name}?") != "approve":
+        return f"kept {name}"
+    return f"deleted {name}"
 ```
 
-The same works from an `activity_as_tool`-wrapped activity. The plugin's failure converter preserves the `Interrupt` payload across the activity boundary, so `AgentResult.interrupts` is populated just like the in-workflow case:
+An `activity_as_tool`-wrapped activity has no `tool_context`, so it raises `InterruptException(Interrupt(...))` instead. The plugin's failure converter preserves the `Interrupt` payload across the activity boundary, so `AgentResult.interrupts` is populated just like the in-workflow case:
 
 ```python
 from strands.interrupt import Interrupt, InterruptException
@@ -730,6 +744,12 @@ clock inside Workflows, so replay reconstructs the original elapsed time. These
 durations include Activity scheduling, retries, and waits; provider-reported
 latency and token usage still come from the recorded model response. Activities
 and ordinary Strands calls outside Workflows keep their native clocks.
+
+The inferred `timeToFirstByteMs` also uses the Workflow clock. With Strands 1.65,
+earlier plugin versions mixed wall time and Workflow time for this metric. Open
+Workflows that branched on the affected metric can fail replay after upgrading.
+Let those runs finish on their original Workers, or use Worker Versioning to
+route them there.
 
 Graph and Swarm orchestration-level `execution_time` and `execution_timeout`
 still use native wall clocks and are not replay-safe. Their agents' cycle and

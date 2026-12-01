@@ -1,7 +1,6 @@
 import asyncio
 import contextvars
 import functools
-import inspect
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -42,6 +41,7 @@ from temporalio.converter import ActivitySerializationContext
 from temporalio.exceptions import (
     ActivityError,
     ApplicationError,
+    CancelledError,
     is_cancelled_exception,
 )
 from temporalio.service import RPCError, RPCStatusCode
@@ -180,12 +180,33 @@ def _protocol_error(err: McpError) -> ApplicationError:
     )
 
 
+def _type_name(value: object) -> str:
+    kind = type(value)
+    return f"{kind.__module__}.{kind.__qualname__}"
+
+
+def _check_toolset_factory(name: str, toolset_factory: object) -> None:
+    # Fail when the Worker is built, not in every MCP Activity.
+    if not callable(toolset_factory):
+        raise TypeError(
+            f"MCP toolset factory {name!r} is {_type_name(toolset_factory)}, "
+            "not callable"
+        )
+
+
+def _validate_toolset(name: str, toolset: McpToolset) -> McpToolset:
+    if isinstance(toolset, BaseToolset):
+        return toolset
+    raise ApplicationError(  # type: ignore[reportUnreachable]
+        f"MCP toolset factory {name!r} returned {_type_name(toolset)}, "
+        "not a BaseToolset",
+        type="MCPToolsetFactoryTypeError",
+        non_retryable=True,
+    )
+
+
 class TemporalMcpToolSetProvider:
     """Provider for creating Temporal-aware MCP toolsets.
-
-    .. warning::
-        This class is experimental and may change in future versions.
-        Use with caution in production environments.
 
     Manages the creation of toolset activities and handles tool execution
     within Temporal workflows.
@@ -213,6 +234,7 @@ class TemporalMcpToolSetProvider:
                 shared between workflow runs.
         """
         super().__init__()
+        _check_toolset_factory(name, toolset_factory)
         self._name = name
         self._toolset_factory = toolset_factory
 
@@ -224,7 +246,9 @@ class TemporalMcpToolSetProvider:
             # Build a fresh toolset per call, honoring this call's
             # ``factory_argument``, and always close it so no MCP session
             # (or stdio subprocess) leaks. See issue #1663.
-            toolset = self._toolset_factory(args.factory_argument)
+            toolset = _validate_toolset(
+                self._name, self._toolset_factory(args.factory_argument)
+            )
             try:
                 tools = await toolset.get_tools()
                 return [
@@ -252,7 +276,9 @@ class TemporalMcpToolSetProvider:
         async def call_tool(
             args: _CallToolArguments,
         ) -> _CallToolResult:
-            toolset = self._toolset_factory(args.factory_argument)
+            toolset = _validate_toolset(
+                self._name, self._toolset_factory(args.factory_argument)
+            )
             try:
                 tools = await toolset.get_tools()
 
@@ -382,10 +408,6 @@ class _TemporalTool(_TemporalBaseTool):
 class TemporalMcpToolSet(BaseToolset):
     """Temporal-aware MCP toolset implementation.
 
-    .. warning::
-        This class is experimental and may change in future versions.
-        Use with caution in production environments.
-
     Executes MCP tools as Temporal activities, providing proper isolation
     and execution guarantees within workflows.
     """
@@ -510,6 +532,12 @@ def _handle_worker_failure(func: Callable) -> Callable:
     return wrapper
 
 
+_SESSION_ENDED_MESSAGE = (
+    "The stateful MCP session activity has ended, so no worker serves "
+    "this toolset's operations."
+)
+
+
 def _session_ended_failure(session: ActivityHandle) -> ApplicationError:
     cause = None if session.cancelled() else session.exception()
     if session.cancelled() or (cause is not None and is_cancelled_exception(cause)):
@@ -519,10 +547,7 @@ def _session_ended_failure(session: ActivityHandle) -> ApplicationError:
             "block."
         )
     else:
-        message = (
-            "The stateful MCP session activity has ended, so no worker serves "
-            "this toolset's operations."
-        )
+        message = _SESSION_ENDED_MESSAGE
     failure = ApplicationError(message, type="DedicatedWorkerFailure")
     failure.__cause__ = cause
     return failure
@@ -904,10 +929,6 @@ class _StatefulCallToolArguments:
 class TemporalStatefulMcpToolSetProvider:
     """Provider for a stateful, pooled MCP toolset backed by a dedicated worker.
 
-    .. warning::
-        This class is experimental and may change in future versions.
-        Use with caution in production environments.
-
     Unlike :class:`TemporalMcpToolSetProvider` (which builds and closes a fresh
     ``McpToolset`` per activity call), this provider keeps one ``McpToolset``
     open for each ``async with`` block of :class:`TemporalStatefulMcpToolSet`.
@@ -947,6 +968,7 @@ class TemporalStatefulMcpToolSetProvider:
                 shared between workflow runs.
         """
         super().__init__()
+        _check_toolset_factory(name, toolset_factory)
         self._name = name + "-stateful"
         self._toolset_factory = toolset_factory
         self._toolsets: dict[str, _RunningToolset] = {}
@@ -1038,7 +1060,10 @@ class TemporalStatefulMcpToolSetProvider:
                 # read-back. Check again, and register before the next await.
                 if server_id in self._toolsets:
                     raise _already_running_failure()
-                toolset = self._toolset_factory(args.factory_argument if args else None)
+                toolset = _validate_toolset(
+                    self._name,
+                    self._toolset_factory(args.factory_argument if args else None),
+                )
                 running = _RunningToolset(
                     toolset,
                     heartbeats,
@@ -1129,10 +1154,6 @@ class _TemporalStatefulTool(_TemporalBaseTool):
 class TemporalStatefulMcpToolSet(BaseToolset):
     """Workflow-side handle for a stateful MCP toolset.
 
-    .. warning::
-        This class is experimental and may change in future versions.
-        Use with caution in production environments.
-
     Use it as an async context manager inside a workflow so the dedicated
     ``-server-session`` worker is started on ``connect`` and torn down on
     ``cleanup``::
@@ -1211,59 +1232,31 @@ class TemporalStatefulMcpToolSet(BaseToolset):
     async def cleanup(self) -> None:
         """Cancels the dedicated session activity and awaits its teardown.
 
-        If the session activity ended on its own, raises
+        If the session activity had already failed on its own, raises
         ``ApplicationError(type="DedicatedWorkerFailure")`` with the session's
-        ``ActivityError`` as its cause, as tool calls and ``get_tools`` inside
-        the block do. If the session ended in the workflow task that runs this
-        cleanup, the SDK drops its result when it is cancelled, so the error
-        has no cause; and if a cancellation, such as a workflow cancel or an
-        ``asyncio.timeout``, is then leaving the ``async with`` block, the
-        cancellation leaves it instead.
+        ``ActivityError`` as its cause. If the task invoking cleanup is
+        cancelled during teardown, re-raises ``asyncio.CancelledError``.
         """
-        await self._cleanup(cancelling=False)
+        if not self._connect_handle:
+            return
 
-    async def _cleanup(self, *, cancelling: bool) -> None:
-        if self._connect_handle:
-            session = self._connect_handle
-            # Decide before cancelling whether the session's task ever ran: a
-            # session cancelled before it started ends cancelled, and so does
-            # one that ended on its own in this workflow task, because the SDK
-            # drops its result when it is cancelled.
-            coro = session.get_coro()
-            started = not (
-                inspect.iscoroutine(coro)
-                and inspect.getcoroutinestate(coro) == inspect.CORO_CREATED
-            )
-            current = asyncio.current_task()
-            cancels = current.cancelling() if current else 0
-            session.cancel()
-            try:
-                await session
-            except asyncio.CancelledError:
-                if not session.cancelled() or (
-                    current and current.cancelling() > cancels
-                ):
-                    # A cancellation of this coroutine itself.
-                    raise
-                if not started or cancelling:
-                    # Never ran, or a cancellation already leaving the block
-                    # wins over the result the SDK dropped.
-                    return
-                # The session ended in this workflow task, and the SDK dropped
-                # its failure when it was cancelled.
+        try:
+            self._connect_handle.cancel()
+            await asyncio.shield(self._connect_handle)
+        except ActivityError as e:
+            if not isinstance(
+                e.cause, CancelledError
+            ):  # Re-raise if the activity had already failed
                 raise ApplicationError(
-                    "The stateful MCP session activity has ended, so no worker "
-                    "serves this toolset's operations.",
-                    type="DedicatedWorkerFailure",
-                ) from None
-            except Exception as e:
-                if is_cancelled_exception(e):
-                    return
-                if isinstance(e, ActivityError):
-                    raise _session_ended_failure(session) from e
+                    _SESSION_ENDED_MESSAGE, type="DedicatedWorkerFailure"
+                ) from e
+        except asyncio.CancelledError:
+            if (
+                not self._connect_handle.cancelled()
+            ):  # Re-raise if the task that invoked cleanup is cancelled
                 raise
-            finally:
-                self._connect_handle = None
+        finally:
+            self._connect_handle = None
 
     async def close(self) -> None:
         """``BaseToolset`` teardown hook; delegates to :meth:`cleanup`."""
@@ -1281,9 +1274,7 @@ class TemporalStatefulMcpToolSet(BaseToolset):
         traceback: TracebackType | None,
     ) -> None:
         """Cleans up the toolset when exiting the context manager."""
-        await self._cleanup(
-            cancelling=exc_value is not None and is_cancelled_exception(exc_value)
-        )
+        await self.cleanup()
 
     @_handle_worker_failure
     async def get_tools(

@@ -16,7 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.opentelemetry.io/otel"
-	otelloglobal "go.opentelemetry.io/otel/log/global"
 	lognoop "go.opentelemetry.io/otel/log/noop"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
@@ -28,7 +27,7 @@ import (
 
 var (
 	unboundProxyTracerProvider = otel.GetTracerProvider()
-	unboundProxyLoggerProvider = otelloglobal.GetLoggerProvider()
+	unboundProxyLoggerProvider = otel.GetLoggerProvider()
 	unboundProxyMeterProvider  = otel.GetMeterProvider()
 )
 

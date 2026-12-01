@@ -132,20 +132,21 @@ async def test_can_defaults_to_server_suggestion(
     or generating thousands of events to reach its default threshold.
     """
     plugin = DeepAgentsPlugin()
+    task_queue = f"da-can-suggested-{uuid.uuid4()}"
     with patch.object(
         workflow.Info, "is_continue_as_new_suggested", return_value=suggested
     ) as suggestion:
         async with Worker(
             env.client,
-            task_queue="da-can-suggested",
+            task_queue=task_queue,
             workflows=[SuggestedCanWorkflow],
             plugins=[plugin],
         ):
             handle = await env.client.start_workflow(
                 SuggestedCanWorkflow.run,
                 {"messages": ["start"]},
-                id=f"da-can-suggested-{uuid.uuid4()}",
-                task_queue="da-can-suggested",
+                id=task_queue,
+                task_queue=task_queue,
             )
             result = await handle.result()
         suggestion.assert_called()
@@ -464,8 +465,9 @@ async def test_identical_op_reruns_across_continue_as_new(
 # also keeps the agent's files in graph state.
 create_deep_agent = pytest.importorskip("deepagents").create_deep_agent
 
-from langchain.agents.middleware import TodoListMiddleware
-from langchain_core.messages import AIMessage
+with workflow.unsafe.imports_passed_through():
+    from langchain.agents.middleware import TodoListMiddleware
+    from langchain_core.messages import AIMessage
 
 from temporalio.deepagents.testing import mock_model_provider
 
@@ -501,9 +503,7 @@ class RealAgentCanWorkflow:
     ) -> list[list[Any]]:
         # deepagents 0.7 leaves todos out of the default stack; add them so the
         # driver sees pending work.
-        agent = create_deep_agent(
-            name="test-agent", model="fake:model", middleware=[TodoListMiddleware()]
-        )
+        agent = create_deep_agent(model="fake:model", middleware=[TodoListMiddleware()])
         result = await run_deep_agent(
             agent,
             input,
@@ -637,9 +637,7 @@ FILES_RESPONSES: list[Any] = [
 class FilesCanWorkflow:
     @workflow.run
     async def run(self, input: dict, state_snapshot: dict | None = None) -> dict:
-        agent = create_deep_agent(
-            name="test-agent", model="fake:model", middleware=[TodoListMiddleware()]
-        )
+        agent = create_deep_agent(model="fake:model", middleware=[TodoListMiddleware()])
         result = await run_deep_agent(
             agent,
             input,

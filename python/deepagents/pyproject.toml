@@ -8,7 +8,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]   # committed copy of the repository's root LICENSE
 classifiers = [
-  "Development Status :: 3 - Alpha",   # maturity; must agree with plugin.toml (see AGENTS.md for the mapping)
+  "Development Status :: 4 - Beta",   # maturity; must agree with plugin.toml (see AGENTS.md for the mapping)
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
@@ -23,7 +23,7 @@ dependencies = [
   "langchain-core>=1.5.0,<2",
   "langgraph>=1.1.0",
   "langgraph-checkpoint>=4.0,<5",
-  "langsmith>=0.10.9,<0.15",
+  "langsmith>=0.10.9,<0.17",
   "pydantic>=2.0.0,<3",
 ]
 

@@ -242,6 +242,17 @@ The plugin automatically handles several important setup tasks:
 - Registers an activity for invoking model calls with the Temporal worker.
 - Configures OpenAI Agents SDK to run model calls as Temporal activities.
 
+OpenAI's response models can lag behind the live API, so a value that holds a model response can
+fail strict validation when it's decoded. When that happens, the plugin builds the OpenAI models in
+it without validating them, like the OpenAI SDK does with live responses. If the value holds one of
+your own Pydantic models, Pydantic validates it from the decoded JSON, and the result has to encode
+back to the same JSON. If that's not possible, decoding fails with the original validation error.
+Before 2.0.0, you got a plain `dict` instead.
+
+**Important:** if you upgrade from 1.x, Workflow code that read such a value as a `dict` fails, and
+a Signal whose argument can't be decoded is dropped. Keep runs that started on 1.x on that version
+with Worker Versioning, or let them finish first.
+
 ### File 3: Client Execution (`run_hello_world_workflow.py`)
 
 ```python
@@ -384,6 +395,15 @@ With `Runner.run_streamed`, put the `async for` loop over `result.stream_events(
 When a tool's activity fails, the `AgentsWorkflowError`'s `__cause__` is that tool's `ActivityError`.
 `RetryState.NON_RETRYABLE_FAILURE` covers an error raised with `non_retryable=True` and one whose type is in the activity retry policy's `non_retryable_error_types`.
 The `failure_error_function` of `activity_as_tool()` does not change any of this: it only formats the error returned to the model when the tool's arguments are invalid.
+
+When the model's final output doesn't match the agent's `output_type`, `Runner.run` raises `ModelBehaviorError`, as it does outside Temporal.
+`Runner.run` raises the Agents SDK's exceptions to its caller unchanged, so a `UserError` whose cause is a `ModelBehaviorError` stays a `UserError`.
+If a `ModelBehaviorError` escapes the Workflow's run method or a Signal handler, the Workflow fails with a retryable `ApplicationError` of type `ModelBehaviorError`.
+It doesn't fail the Workflow Task: the model's answer is in the History, so a retried Workflow Task would get the same answer and fail again.
+To ask the model again, catch the error around the run, or set a Workflow retry policy, which reruns the whole agent run.
+If it escapes an Update handler, only the Update fails: the caller gets a `WorkflowUpdateFailedError` whose cause is that `ApplicationError`, and the Workflow keeps running, so its retry policy doesn't apply.
+This behavior is gated by the patch `temporalio.openai_agents.model-behavior-error-fails-workflow`, checked when `Runner.run` starts.
+Runs that started an agent run on an earlier release keep failing the Workflow Task, so a Workflow code fix can still recover them.
 
 ### Calling OpenAI Agents Tools inside Temporal Workflows
 
@@ -632,7 +652,9 @@ workflow-history compatibility and can still run with MCP Python SDK v1 when
 the `mcp` extra is not installed. New integrations should use `mcp_servers` and
 `temporal_mcp_server()`, which require the `mcp` extra and MCP Python SDK v2.
 The legacy stateful path retains its dedicated per-workflow worker and
-persistent-session behavior. To require tool approval on these servers, pass
+persistent-session behavior. Both providers raise `TypeError` for a factory
+that isn't callable, so the Worker doesn't start.
+To require tool approval on these servers, pass
 `require_approval` to `stateless_mcp_server()` or `stateful_mcp_server()`;
 as with `temporal_mcp_server()`, a policy on the factory's server is rejected
 unless it never asks for approval. So are a callable `tool_filter`, a
@@ -751,6 +773,19 @@ not roll back while such runs are open. Drain the earlier version's workers
 before starting this one: while workers of both versions run, a run whose
 session gets a refusal can fail replay when it moves from one to the other.
 
+A block left before its first `await`, whether it is empty or its first
+statement raises, never starts its session activity. It completes, and an
+exception from its body leaves the block unchanged. A cancellation of the
+workflow's task requested in such a block still leaves it. Calling `cleanup()`
+before the session starts disconnects the server: operations fail as not
+connected and leaving the block does nothing more. Earlier versions raised a
+bare `CancelledError` in all of these cases. A run behaves this way once it
+records the patch marker `openai-agents-stateful-mcp-unstarted-session`, which
+it does when it leaves such a block. Histories recorded on an earlier version
+have no marker, so they still raise the `CancelledError` and replay on this
+version. A run with the marker fails replay on an earlier version, so do not
+roll back while such runs are open.
+
 ### Hosted MCP Tool
 
 For network-accessible MCP servers, you can also use `HostedMCPTool` from the OpenAI Agents SDK, which uses an MCP client hosted by OpenAI.
@@ -834,9 +869,13 @@ Pass that manifest to `SandboxRunConfig(manifest=...)`. This reads `PROD_OPENAI_
 
 ⚠️ **Pre-release** - This functionality is subject to change prior to General Availability.
 
-The sandbox integration lets `SandboxAgent` from the OpenAI Agents SDK execute inside a remote or local sandbox (Daytona, Docker, E2B, local Unix, etc.) while keeping all coordination durable in Temporal.
+The sandbox integration lets `SandboxAgent` from the OpenAI Agents SDK execute inside a sandbox, such as one hosted by Daytona, E2B or Modal, while keeping all coordination durable in Temporal.
 
-Every sandbox operation — creating a session, running commands, reading/writing files, PTY interactions — is dispatched as a Temporal activity. This means sandbox work is fully observable, retryable, and recoverable like any other activity, and sandbox session state is serialized with the workflow so it survives worker restarts.
+Every sandbox operation — creating a session, running commands, reading/writing files, PTY interactions — is dispatched as a Temporal activity. This means sandbox work is fully observable, retryable, and recoverable like any other activity, and sandbox session state is serialized with the workflow. With a hosted backend, any worker can reconnect to the sandbox from that state, so a session survives worker restarts.
+
+Register a hosted backend with `SandboxClientProvider`. The Docker and Unix-local backends run the sandbox on the worker's own machine, where other workers can't reach it, so register them with `OnHostSandboxClientProvider` instead, with one worker or several. `SandboxClientProvider` refuses them.
+
+Changing a sandbox agent's configuration (environment, folder grants, mounts) while runs that use it are paused for approval isn't supported, with either provider.
 
 ### Architecture
 
@@ -852,21 +891,26 @@ sandbox agent calls session.exec / session.read / session.write / …
 TemporalSandboxSession routes each call as a Temporal activity
 ("daytona-sandbox_session_exec", "daytona-sandbox_session_read", …)
   ↓
-SandboxClientProvider activities on the worker call the real sandbox client
+SandboxClientProvider or OnHostSandboxClientProvider activities on the worker call the real sandbox client
   ↓
 Actual sandbox backend (Daytona, Docker, local, …)
 ```
 
 ### Worker Configuration
 
-Register one or more `SandboxClientProvider` instances with the plugin. Each provider pairs a unique name with a real `BaseSandboxClient` implementation. The plugin automatically registers all required activities on the worker.
+Register one or more sandbox client providers with the plugin. Each provider pairs a unique name with a real `BaseSandboxClient` implementation. The plugin automatically registers all required activities on the worker.
 
 ```python
 import asyncio
 from datetime import timedelta
 from temporalio.client import Client
 from temporalio.worker import Worker
-from temporalio.openai_agents import OpenAIAgentsPlugin, SandboxClientProvider, ModelActivityParameters
+from temporalio.openai_agents import (
+    ModelActivityParameters,
+    OnHostSandboxClientProvider,
+    OpenAIAgentsPlugin,
+    SandboxClientProvider,
+)
 from agents.extensions.sandbox.daytona import DaytonaSandboxClient
 from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient
 
@@ -880,7 +924,9 @@ async def main():
                 ),
                 sandbox_clients=[
                     SandboxClientProvider("daytona", DaytonaSandboxClient()),
-                    SandboxClientProvider("local", UnixLocalSandboxClient()),
+                    OnHostSandboxClientProvider(
+                        "local", UnixLocalSandboxClient(), worker_name="build-box-1"
+                    ),
                 ],
             ),
         ],
@@ -930,7 +976,17 @@ class MyWorkflow:
         return result.final_output
 ```
 
-The name passed to `temporal_sandbox_client()` must exactly match the name used in `SandboxClientProvider` on the worker.
+The name passed to `temporal_sandbox_client()` must exactly match the name of the provider on the worker.
+
+### Docker and Unix-local Sandboxes
+
+`OnHostSandboxClientProvider` pins each sandbox to the worker process that created it. Any worker can create a sandbox, and every later operation on it goes to the task queue `<task queue>/<provider name>@<worker_name>`, where `<task queue>` is the queue of the worker that created it. The plugin polls that queue with an extra worker beside each of your workers, started and stopped with it, and the extra worker takes your worker's activity concurrency, rate limits and graceful shutdown timeout. `worker_name` defaults to the machine's hostname.
+
+Workers in one process can share a `worker_name`, but processes on one machine that serve the same task queue each need their own, and the old process must exit before its restart starts the new one.
+
+A run paused for approval, or continued as new, comes back to its sandbox on the worker with the same name on the same machine, even after that worker restarts: the worker rebuilds the sandbox with the backend's own `resume()`. A restart in the middle of a step still loses the sandbox, and the step's next operation fails with the non-retryable `ApplicationError` type `SandboxLost`. The plugin doesn't start a fresh sandbox in its place or clean up the containers and workspaces left behind. If a worker never comes back, its runs' operations wait on its queue; set `schedule_to_start_timeout` in the config you pass to `temporal_sandbox_client()` to bound that wait.
+
+Before any worker switches a provider to `OnHostSandboxClientProvider`, every worker running these workflows must run a plugin release that has it, so that each workflow task sends operations to the sandbox's queue. Switching a provider loses its open runs' sandboxes.
 
 ### Multiple Backends
 
