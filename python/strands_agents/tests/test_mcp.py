@@ -21,6 +21,7 @@ from strands.types.exceptions import EventLoopException
 from temporalio import activity, workflow
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.common import RetryPolicy
+from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.exceptions import ActivityError, ApplicationError, RetryState
 from temporalio.mcp import TemporalMCPClient as DurableMCPClient
 from temporalio.strands_agents import (
@@ -392,12 +393,23 @@ async def test_mcp_factory_argument_none_shares_the_connection(client: Client):
     assert events == ["open:None", "close"]
 
 
+def _nested_list(levels: int) -> Any:
+    value: Any = 1
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
 # Every JSON type, nested, with values whose JSON tells them apart from their
-# neighbours: 1 from True and 1.0, 2.5 from 2, "1" from 1.
+# neighbours: 1 from True and 1.0, 2.5 from 2, "1" from 1. The ints and the
+# nesting sit at the converter's limits (see TemporalMCPClient): "longest" holds
+# the ints of 4300 characters, and "deep" makes 199 levels with this dict.
 _JSON_ARGUMENT: dict[str, Any] = {
     "tenant": "acme",
     "ids": [1, 2.5, True, None, "1"],
     "nested": {"flags": {"beta": False}, "empty": [], "none": {}},
+    "longest": [10**4300 - 1, -(10**4299 - 1)],
+    "deep": _nested_list(198),
 }
 
 
@@ -490,6 +502,9 @@ class _Color(StrEnum):
             {"caller-\udcff": 1},
             "surrogate '\\udcff' in str key 'caller-\\udcff' in factory_argument",
         ),
+        # Not JSON, whatever the converter makes of them.
+        (float("nan"), "non-finite float nan at factory_argument"),
+        ([1.0, float("inf")], "non-finite float inf at factory_argument[1]"),
     ],
     ids=[
         "bytes",
@@ -501,6 +516,8 @@ class _Color(StrEnum):
         "surrogate",
         "nested-surrogate",
         "surrogate-key",
+        "nan",
+        "inf",
     ],
 )
 def test_mcp_factory_argument_must_be_a_json_value(argument: Any, found: str) -> None:
@@ -514,6 +531,50 @@ def test_mcp_factory_argument_must_be_a_json_value(argument: Any, found: str) ->
         ),
     ):
         TemporalMCPClient(server="echo", factory_argument=argument)
+
+
+@pytest.mark.parametrize(
+    ("carried", "refused"),
+    [
+        (10**4300 - 1, 10**4300),
+        (-(10**4299 - 1), -(10**4299)),
+        (_nested_list(199), _nested_list(200)),
+    ],
+    ids=["int", "negative-int", "depth"],
+)
+def test_mcp_factory_argument_is_refused_where_the_converter_stops(
+    carried: Any, refused: Any
+) -> None:
+    """The constructor decodes what the converter encodes, so its limits are the converter's."""
+    converter = pydantic_data_converter.payload_converter
+
+    def decodes(argument: Any) -> bool:
+        # The activity's request is an object with the argument as one field,
+        # so a dict around it nests it as deeply as the request does.
+        request = {"factory_argument": argument}
+        try:
+            [decoded] = converter.from_payloads(converter.to_payloads([request]))
+        except ValueError:
+            return False
+        return decoded == request
+
+    assert decodes(carried)
+    TemporalMCPClient(server="echo", factory_argument=carried)
+
+    # pydantic-core sets these limits; a release that raises them moves the
+    # boundary, and the constructor moves with it.
+    if decodes(refused):
+        TemporalMCPClient(server="echo", factory_argument=refused)
+        return
+    with pytest.raises(
+        TypeError,
+        match=re.escape(
+            "TemporalMCPClient 'echo' factory_argument must survive the payload "
+            "converter, which carries it to the factory, but the converter cannot "
+            "decode what it encodes: "
+        ),
+    ):
+        TemporalMCPClient(server="echo", factory_argument=refused)
 
 
 @workflow.defn

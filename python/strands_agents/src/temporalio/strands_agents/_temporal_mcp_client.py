@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
@@ -9,7 +10,9 @@ from strands.tools import ToolProvider
 from strands.tools.mcp import ToolFilters
 from strands.types.tools import AgentTool
 
+from temporalio import workflow
 from temporalio.common import Priority, RetryPolicy
+from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.exceptions import ApplicationError
 from temporalio.workflow import (
     ActivityCancellationType,
@@ -85,7 +88,13 @@ class TemporalMCPClient(ToolProvider):
     would not receive it as sent; the constructor raises ``TypeError`` for such
     a value, wherever it is nested, and for a ``str`` with a surrogate code
     point (what ``surrogateescape`` decoding leaves for an undecodable byte),
-    which the converter cannot encode at all.
+    which the converter cannot encode at all. The constructor also encodes the
+    value with the payload converter and decodes it again, as the activity
+    will, and raises ``TypeError`` when that fails or yields another value:
+    pydantic-core's JSON parser, which the plugin's converter uses, stops at
+    an ``int`` of 4300 characters, sign included, and at 200 nested levels,
+    one of them the activity's request. In a workflow the check uses the
+    worker's converter; elsewhere, the plugin's default.
 
     The activity options apply to every MCP activity. With neither
     ``start_to_close_timeout`` nor ``schedule_to_close_timeout``, a one-minute
@@ -135,6 +144,12 @@ class TemporalMCPClient(ToolProvider):
                 "value (None, str, int, float, bool, or a list or str-keyed dict "
                 "of those), which the payload converter passes to the factory as "
                 f"sent; got {found}"
+            )
+        problem = _not_decoded(factory_argument)
+        if problem is not None:
+            raise TypeError(
+                f"TemporalMCPClient {server!r} factory_argument must survive the "
+                f"payload converter, which carries it to the factory, but {problem}"
             )
         self._server = server
         self._cache_tools = cache_tools
@@ -200,7 +215,7 @@ class TemporalMCPClient(ToolProvider):
         return None
 
 
-_JSON_SCALARS: tuple[type, ...] = (int, float, bool, type(None))
+_JSON_SCALARS: tuple[type, ...] = (int, bool, type(None))
 
 
 def _not_json(value: object, path: str) -> str | None:
@@ -211,10 +226,13 @@ def _not_json(value: object, path: str) -> str | None:
     a non-``str`` key as a string, so the factory would not get those as sent.
     A ``str`` must encode as UTF-8: the converter cannot encode a surrogate
     code point, such as the one ``surrogateescape`` decoding leaves for an
-    undecodable byte, and would fail when the activity is scheduled.
+    undecodable byte, and would fail when the activity is scheduled. JSON has
+    no NaN or infinity, and ``_not_decoded`` could not compare a NaN anyway.
     """
     if type(value) is str:
         return _surrogate(value, f"str at {path}")
+    if type(value) is float:
+        return None if math.isfinite(value) else f"non-finite float {value!r} at {path}"
     kind = type(value)
     if kind in _JSON_SCALARS:
         return None
@@ -235,6 +253,44 @@ def _not_json(value: object, path: str) -> str | None:
                 return found
         return None
     return f"{kind.__name__} at {path}"
+
+
+def _not_decoded(value: object) -> str | None:
+    """Return why the payload converter cannot carry ``value``, or ``None``.
+
+    ``_not_json`` rules out what the converter would record as another value;
+    this rules out what it cannot decode in the activity, before the factory
+    runs, by decoding what it encodes: pydantic-core's JSON parser stops at an
+    int of 4300 characters, sign included, and at 200 nested levels. In a
+    workflow the converter is the worker's, which encodes the request; a
+    handle built elsewhere is checked against the plugin's default.
+    """
+    converter = (
+        workflow.payload_converter()
+        if workflow.in_workflow()
+        else pydantic_data_converter.payload_converter
+    )
+    # The activity's request is an object with the argument as one field, so
+    # a dict around it nests it as deeply as the request does.
+    request = {"factory_argument": value}
+    try:
+        [decoded] = converter.from_payloads(converter.to_payloads([request]))
+    except ValueError as err:
+        return f"the converter cannot decode what it encodes: {_reason(err)}"
+    if decoded != request:
+        return "the converter decodes it as another value"
+    return None
+
+
+def _reason(err: ValueError) -> str:
+    """Return the first message of a pydantic ``ValidationError``, else ``str(err)``."""
+    # pydantic is not a declared dependency, so its error type is duck-typed.
+    errors = getattr(err, "errors", None)
+    if callable(errors):
+        details = cast("list[Mapping[str, object]]", errors())
+        if details:
+            return str(details[0].get("msg", err))
+    return str(err)
 
 
 def _surrogate(text: str, where: str) -> str | None:
