@@ -1,9 +1,11 @@
 import asyncio
+import json
 import re
 import sys
 from collections import Counter
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -388,6 +390,109 @@ async def test_mcp_factory_argument_none_shares_the_connection(client: Client):
     # ``async with Worker`` does not.
     await asyncio.wait_for(closed.wait(), timeout=10)
     assert events == ["open:None", "close"]
+
+
+# Every JSON type, nested, with values whose JSON tells them apart from their
+# neighbours: 1 from True and 1.0, 2.5 from 2, "1" from 1.
+_JSON_ARGUMENT: dict[str, Any] = {
+    "tenant": "acme",
+    "ids": [1, 2.5, True, None, "1"],
+    "nested": {"flags": {"beta": False}, "empty": [], "none": {}},
+}
+
+
+@workflow.defn
+class MCPJSONArgumentWorkflow:
+    """Pass a nested JSON value as the handle's ``factory_argument``."""
+
+    @workflow.run
+    async def run(self, argument: Any) -> str:
+        echo = TemporalMCPClient(
+            server="echo_json",
+            cache_tools=True,
+            factory_argument=argument,
+            start_to_close_timeout=timedelta(seconds=30),
+        )
+        agent = TemporalAgent(
+            model="mock",
+            start_to_close_timeout=timedelta(seconds=30),
+            tools=[echo],
+        )
+        result = await agent.invoke_async("echo twice")
+        return str(result)
+
+
+async def test_mcp_factory_argument_round_trips_through_the_converter(
+    client: Client,
+):
+    """A JSON factory_argument reaches the factory as sent, through the plugin's converter."""
+    task_queue = f"test_mcp_factory_argument_round_trips-{uuid4()}"
+    received: list[Any] = []
+
+    def factory(argument: Any) -> MCPClient:
+        received.append(argument)
+        return MCPClient(stdio_client(_ECHO_PARAMS))
+
+    plugin = StrandsPlugin(
+        models={"mock": _echo_twice_model},
+        mcp_clients={"echo_json": factory},
+    )
+
+    async with Worker(
+        client,
+        task_queue=task_queue,
+        workflows=[MCPJSONArgumentWorkflow],
+        plugins=[plugin],
+        max_cached_workflows=0,
+    ):
+        result = await client.execute_workflow(
+            MCPJSONArgumentWorkflow.run,
+            _JSON_ARGUMENT,
+            id=f"test_mcp_factory_argument_round_trips_{uuid4()}",
+            task_queue=task_queue,
+        )
+        assert result == "Done!\n"
+
+    # A fresh client for list-tools and for each call-tool, each given the
+    # argument with its types intact. The converter sorts dict keys, so compare
+    # sorted JSON, which still tells 1 from True and 1.0, and 2.5 from 2.
+    def canonical(value: Any) -> str:
+        return json.dumps(value, sort_keys=True)
+
+    assert [canonical(value) for value in received] == [canonical(_JSON_ARGUMENT)] * 3
+
+
+class _Color(StrEnum):
+    RED = "red"
+
+
+@pytest.mark.parametrize(
+    ("argument", "found"),
+    [
+        (b"id", "bytes at factory_argument"),
+        ((1, 2), "tuple at factory_argument"),
+        ({1: "a"}, "int key 1 in factory_argument"),
+        (datetime(2026, 1, 1), "datetime at factory_argument"),
+        # Equal to "red" as a str, but the factory would not get a _Color.
+        (_Color.RED, "_Color at factory_argument"),
+        (
+            {"ids": [1, {"tenant": b"acme"}]},
+            "bytes at factory_argument['ids'][1]['tenant']",
+        ),
+    ],
+    ids=["bytes", "tuple", "int-key", "datetime", "str-enum", "nested"],
+)
+def test_mcp_factory_argument_must_be_a_json_value(argument: Any, found: str) -> None:
+    """A value the converter would record differently is refused when the handle is built."""
+    with pytest.raises(
+        TypeError,
+        match=re.escape(
+            "TemporalMCPClient 'echo' factory_argument must be a JSON value (None, "
+            "str, int, float, bool, or a list or str-keyed dict of those), which the "
+            f"payload converter passes to the factory as sent; got {found}"
+        ),
+    ):
+        TemporalMCPClient(server="echo", factory_argument=argument)
 
 
 @workflow.defn

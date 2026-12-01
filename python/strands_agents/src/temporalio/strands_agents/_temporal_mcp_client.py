@@ -77,7 +77,13 @@ class TemporalMCPClient(ToolProvider):
     factory that takes no arguments it fails the activity without a retry. The
     argument is recorded in workflow history, so it must be a stable,
     non-secret identifier, such as the id of the caller the run acts for; the
-    worker-side factory resolves it into URLs, tokens and other secrets.
+    worker-side factory resolves it into URLs, tokens and other secrets. It
+    must be a JSON value: ``None``, ``str``, ``int``, ``float``, ``bool``, or a
+    ``list`` or ``str``-keyed ``dict`` of those, exactly. It reaches the
+    activity through the payload converter, which records any other value as
+    JSON (``bytes`` as a ``str``, a ``tuple`` as a ``list``), so the factory
+    would not receive it as sent; the constructor raises ``TypeError`` for such
+    a value, wherever it is nested.
 
     The activity options apply to every MCP activity. With neither
     ``start_to_close_timeout`` nor ``schedule_to_close_timeout``, a one-minute
@@ -120,6 +126,14 @@ class TemporalMCPClient(ToolProvider):
                 "TemporalMCPClient requires the 'mcp' extra and MCP Python SDK v2; "
                 "install temporalio-strands-agents[mcp]"
             ) from err
+        found = _not_json(factory_argument, "factory_argument")
+        if found is not None:
+            raise TypeError(
+                f"TemporalMCPClient {server!r} factory_argument must be a JSON "
+                "value (None, str, int, float, bool, or a list or str-keyed dict "
+                "of those), which the payload converter passes to the factory as "
+                f"sent; got {found}"
+            )
         self._server = server
         self._cache_tools = cache_tools
         self._prefix = prefix
@@ -182,6 +196,36 @@ class TemporalMCPClient(ToolProvider):
     def remove_consumer(self, consumer_id: Any, **_kwargs: Any) -> None:
         """No-op; consumer tracking is handled by the underlying MCP client."""
         return None
+
+
+_JSON_SCALARS: tuple[type, ...] = (str, int, float, bool, type(None))
+
+
+def _not_json(value: object, path: str) -> str | None:
+    """Return where ``value`` first departs from JSON, or ``None`` if nowhere.
+
+    Exact types only: the payload converter records a subclass, such as a
+    ``StrEnum`` member, as its base value, a ``tuple`` or ``set`` as a list and
+    a non-``str`` key as a string, so the factory would not get those as sent.
+    """
+    kind = type(value)
+    if kind in _JSON_SCALARS:
+        return None
+    if kind is list:
+        for index, item in enumerate(cast("list[object]", value)):
+            found = _not_json(item, f"{path}[{index}]")
+            if found is not None:
+                return found
+        return None
+    if kind is dict:
+        for key, item in cast("dict[object, object]", value).items():
+            if type(key) is not str:
+                return f"{type(key).__name__} key {key!r} in {path}"
+            found = _not_json(item, f"{path}[{key!r}]")
+            if found is not None:
+                return found
+        return None
+    return f"{kind.__name__} at {path}"
 
 
 def _included(tool: TemporalMCPTool, filters: ToolFilters | None) -> bool:

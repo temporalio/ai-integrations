@@ -729,9 +729,14 @@ StrandsPlugin(
 )
 ```
 
-A factory may instead take one required positional parameter. `TemporalMCPClient(server=..., factory_argument=...)` passes its `factory_argument` to it, `None` when the handle sets none. A non-`None` argument creates a fresh client for every activity, closed when the activity ends, instead of sharing the worker-process connection. It is recorded in workflow history, so use only a stable, non-secret identifier, and resolve URLs, tokens and other secrets inside the worker-side factory. For example, a workflow that acts for a human caller, against an MCP server that authorizes each request with that caller's own credential, passes the caller's id; a shared connection would carry one caller's credential into another caller's run:
+A factory may instead take one required positional parameter. `TemporalMCPClient(server=..., factory_argument=...)` passes its `factory_argument` to it, `None` when the handle sets none. A non-`None` argument creates a fresh client for every activity, closed when the activity ends, instead of sharing the worker-process connection. It is recorded in workflow history, so use only a stable, non-secret identifier, and resolve URLs, tokens and other secrets inside the worker-side factory. The argument must be a JSON value: `None`, `str`, `int`, `float`, `bool`, or a `list` or `str`-keyed `dict` of those, exactly. It reaches the activity through the payload converter, which records any other value as JSON, so the factory would get `bytes` as a `str` and a `tuple` as a `list`; `TemporalMCPClient(...)` raises `TypeError` for such a value, wherever it is nested. For example, a workflow that acts for a human caller, against an MCP server that authorizes each request with that caller's own credential, passes the caller's id; a shared connection would carry one caller's credential into another caller's run. The factory's transport owns the HTTP client that carries the credential: `streamable_http_client` closes only an HTTP client it creates itself, so one passed in as `http_client=` would keep its connections open after the activity's `mcp.Client` closes. MCP Python SDK v2 uses `httpx2`, not `httpx`:
 
 ```python
+from contextlib import asynccontextmanager
+
+import httpx2
+from mcp.client.streamable_http import streamable_http_client
+
 # workflow
 @workflow.defn
 class CallerWorkflow:
@@ -746,15 +751,18 @@ class CallerWorkflow:
         return str(await agent.invoke_async(prompt))
 
 # worker
+@asynccontextmanager
+async def github_transport(token: str):
+    # The HTTP client closes with the transport, when the activity's client closes.
+    async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http_client:
+        async with streamable_http_client(
+            "https://mcp.example.com/github", http_client=http_client
+        ) as streams:
+            yield streams
+
 def github_client(caller_id: str | None) -> Client:
     # Only caller_id is in workflow history; the credential is resolved here.
-    token = credentials.token_for(caller_id)
-    return Client(
-        streamable_http_client(
-            "https://mcp.example.com/github",
-            http_client=httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}),
-        )
-    )
+    return Client(github_transport(credentials.token_for(caller_id)))
 
 Worker(..., plugins=[StrandsPlugin(mcp_clients={"github": github_client})])
 ```

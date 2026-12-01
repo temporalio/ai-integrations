@@ -61,15 +61,15 @@ class StrandsPlugin(SimplePlugin):
     entry. Each factory returns an ``mcp.Client`` (MCP Python SDK v2) and needs
     the ``mcp`` extra. A factory takes no arguments, or one required positional
     parameter, which receives the ``factory_argument`` of the workflow-side
-    ``TemporalMCPClient`` (``None`` when the handle sets none); a factory whose
-    positional parameters all have defaults is called with no arguments. The
-    worker calls a factory each time it opens a connection, so return a new
-    ``mcp.Client`` and transport from every call instead of caching one.
-    Workflow-side ``TemporalMCPClient(server="...")`` discovers tools by running
-    ``list-tools``; whether it lists once per workflow or once per agent turn is
-    controlled by its ``cache_tools`` option. Don't register the same server
-    name through ``MCPPlugin`` or ``OpenAIAgentsPlugin`` on the same worker:
-    the activity names clash.
+    ``TemporalMCPClient`` (a JSON value, ``None`` when the handle sets none); a
+    factory whose positional parameters all have defaults is called with no
+    arguments. The worker calls a factory each time it opens a connection, so
+    return a new ``mcp.Client`` and transport from every call instead of
+    caching one. Workflow-side ``TemporalMCPClient(server="...")`` discovers
+    tools by running ``list-tools``; whether it lists once per workflow or once
+    per agent turn is controlled by its ``cache_tools`` option. Don't register
+    the same server name through ``MCPPlugin`` or ``OpenAIAgentsPlugin`` on the
+    same worker: the activity names clash.
 
     ``mcp_connection_idle_timeout`` controls how long a worker-process MCP
     connection is kept open between activities before it is disconnected; the
