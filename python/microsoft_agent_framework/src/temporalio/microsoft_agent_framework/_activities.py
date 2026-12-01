@@ -365,6 +365,10 @@ class ChatClientActivities:
 
         async def consume(publish: Callable[[dict[str, Any]], None] | None) -> None:
             raw_updates: list[Any] = []
+            # Agent Framework clears ``merge_mode`` in place while building the final
+            # response; snapshot each content's original mode before finalization so
+            # the recorded Activity result keeps the same stream semantics as live.
+            pre_merge_modes: dict[int, Any] = {}
             live_recorder = _serde.StreamRecorder() if publish is not None else None
             with _classify_provider_errors(input.model):
                 response_stream = client.get_response(
@@ -372,6 +376,10 @@ class ChatClientActivities:
                 )
                 async for update in response_stream:
                     raw_updates.append(update)
+                    for content in update.contents:
+                        merge_mode = getattr(content, "merge_mode", None)
+                        if merge_mode is not None:
+                            pre_merge_modes[id(content)] = merge_mode
                     if live_recorder is not None and publish is not None:
                         serialized = live_recorder.add(update)
                         if serialized is not None:
@@ -379,7 +387,10 @@ class ChatClientActivities:
                 if isinstance(response_stream, ResponseStream):
                     await response_stream.get_final_response()
             for update in raw_updates:
-                recorder.add(update)
+                recorder.add(
+                    update,
+                    merge_modes=[pre_merge_modes.get(id(c)) for c in update.contents],
+                )
 
         if input.streaming_topic is None:
             await consume(None)

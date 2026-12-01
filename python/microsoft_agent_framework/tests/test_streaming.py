@@ -684,3 +684,26 @@ async def test_stream_record_preserves_provider_finalizer_enrichments(
         "document_title": "Spec",
         "source": "searchindex",
     }
+
+
+async def test_stream_record_preserves_merge_mode_cleared_by_finalizer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_stream = _FakeStream()
+    _install_fake_stream(monkeypatch, fake_stream)
+    fc = Content.from_function_call(
+        call_id="call_1", name="search", arguments='{"q":"docs"}'
+    )
+    fc.merge_mode = "replace"
+    updates = [ChatResponseUpdate(role="assistant", model="gpt-4o", contents=[fc])]
+    activities = ChatClientActivities(
+        {"model": lambda: _FinalizingStreamClient(updates)}
+    )
+    record = await ActivityEnvironment().run(
+        activities.invoke_model_streaming,
+        InvokeModelStreamingInput(
+            model="model", messages=_messages(), streaming_topic="events"
+        ),
+    )
+    assert record[0]["contents"][0].get("merge_mode") == "replace"
+    assert fake_stream.published[0]["contents"][0].get("merge_mode") == "replace"
