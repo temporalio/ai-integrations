@@ -3,35 +3,30 @@
 from datetime import timedelta
 from uuid import uuid4
 
+import nexusrpc.handler
 import pytest
+from agents import Agent, RunContextWrapper, Runner
+from agents.items import ToolCallOutputItem
+from agents.mcp.util import ToolFilterContext
+from mcp.types import Tool
 
-from temporalio import workflow
+from temporalio import nexus, nexusmcp, workflow
+from temporalio.client import Client
+from temporalio.mcp import MCPPlugin, NexusService
+from temporalio.openai_agents import ModelActivityParameters
+from temporalio.openai_agents.testing import (
+    AgentEnvironment,
+    ResponseBuilders,
+    TestModel,
+)
 from temporalio.openai_agents.workflow import temporal_mcp_server
-
-with workflow.unsafe.imports_passed_through():
-    import nexusrpc
-    import nexusrpc.handler
-    from agents import Agent, RunContextWrapper, Runner
-    from agents.items import ToolCallOutputItem
-    from agents.mcp.util import ToolFilterContext
-    from mcp.types import Tool
-
-    from temporalio import nexus, nexus_mcp
-    from temporalio.client import Client
-    from temporalio.mcp import MCPPlugin, NexusService
-    from temporalio.openai_agents import ModelActivityParameters
-    from temporalio.openai_agents.testing import (
-        AgentEnvironment,
-        ResponseBuilders,
-        TestModel,
-    )
-    from temporalio.testing import WorkflowEnvironment
-    from temporalio.worker import Replayer
-    from tests.helpers import new_worker
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Replayer
+from tests.helpers import new_worker
 
 
 @nexusrpc.service
-@nexus_mcp.service
+@nexusmcp.service
 class GreetingService:
     say_hello: nexusrpc.Operation[dict[str, str], str]
     hidden: nexusrpc.Operation[dict[str, str], str]
@@ -45,12 +40,12 @@ class GreetingWorkflow:
 
 
 @nexusrpc.handler.service_handler(service=GreetingService)
-@nexus_mcp.service_handler
+@nexusmcp.service_handler
 class GreetingHandler:
     def __init__(self) -> None:
         self.calls = 0
 
-    @nexus_mcp.tool(description="Greet someone")
+    @nexusmcp.tool(description="Greet someone")
     @nexus.workflow_run_operation
     async def say_hello(
         self, ctx: nexus.WorkflowRunOperationContext, input: dict[str, str]
@@ -60,7 +55,7 @@ class GreetingHandler:
             GreetingWorkflow.run, input, id=f"greet-{ctx.request_id}"
         )
 
-    @nexus_mcp.tool(description="A tool excluded by the workflow filter")
+    @nexusmcp.tool(description="A tool excluded by the workflow filter")
     @nexusrpc.handler.sync_operation
     async def hidden(
         self, _ctx: nexusrpc.handler.StartOperationContext, _input: dict[str, str]
