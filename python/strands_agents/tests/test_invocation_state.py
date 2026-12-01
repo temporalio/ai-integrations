@@ -3,40 +3,37 @@ from datetime import timedelta
 from typing import Any
 from uuid import uuid4
 
-from strands.models import Model
+from strands import tool
 from strands.types.streaming import StreamEvent
 
 from temporalio import workflow
 from temporalio.client import Client
 from temporalio.strands_agents import StrandsPlugin, TemporalAgent
 from temporalio.worker import Worker
+from tests.mock_model import MockModel
 
-# Worker-side sink: the recording model writes the invocation_state it
-# received here so the test body can inspect it after the workflow completes.
+# Worker-side sink: the recording model appends the invocation_state of each
+# call it receives so the test body can inspect them after the workflow completes.
 _RECEIVED: list[dict[str, Any]] = []
 
 
-class _RecordingModel(Model):
-    def update_config(self, **_model_config: Any) -> None:
-        return None
-
-    def get_config(self) -> dict[str, Any]:
-        return {}
-
-    def structured_output(self, *_args: Any, **_kwargs: Any) -> Any:
-        raise NotImplementedError
-
+class _RecordingModel(MockModel):
     async def stream(
         self,
-        *_args: Any,
+        *args: Any,
         invocation_state: dict[str, Any] | None = None,
-        **_kwargs: Any,
+        **kwargs: Any,
     ) -> AsyncIterable[StreamEvent]:
         _RECEIVED.append(invocation_state or {})
-        yield {"messageStart": {"role": "assistant"}}
-        yield {"contentBlockDelta": {"delta": {"text": "ok"}}}
-        yield {"contentBlockStop": {}}
-        yield {"messageStop": {"stopReason": "end_turn"}}
+        async for event in super().stream(
+            *args, invocation_state=invocation_state, **kwargs
+        ):
+            yield event
+
+
+@tool
+def echo(text: str) -> str:
+    return text
 
 
 @workflow.defn
@@ -45,6 +42,7 @@ class _InvocationStateWorkflow:
         self.agent = TemporalAgent(
             model="recording",
             start_to_close_timeout=timedelta(seconds=15),
+            tools=[echo],
         )
 
     @workflow.run
@@ -59,7 +57,13 @@ class _InvocationStateWorkflow:
 async def test_invocation_state_round_trip(client: Client):
     _RECEIVED.clear()
     task_queue = f"test_invocation_state-{uuid4()}"
-    plugin = StrandsPlugin(models={"recording": lambda: _RecordingModel()})
+    plugin = StrandsPlugin(
+        models={
+            "recording": lambda: _RecordingModel(
+                [{"name": "echo", "input": {"text": "hi"}}, "Done!"]
+            )
+        }
+    )
 
     async with Worker(
         client,
@@ -75,9 +79,17 @@ async def test_invocation_state_round_trip(client: Client):
             task_queue=task_queue,
         )
 
+    assert len(_RECEIVED) == 2, "model.stream() was not called twice"
     # The serializable key crosses the activity boundary; the non-serializable
     # one is dropped before dispatch (with a debug log).
-    assert _RECEIVED, "model.stream() was not called"
-    received = _RECEIVED[0]
-    assert received.get("user_key") == "user_value"
-    assert "non_json" not in received
+    first, after_tool_call = _RECEIVED
+    assert first.get("user_key") == "user_value"
+    assert "non_json" not in first
+
+    # Strands' tool executor adds the agent, its model, messages, system prompt
+    # and a tool config to the state before each tool call. The model call that
+    # follows already carries the messages, system prompt and tool specs as its
+    # own arguments, so the copies are not sent (and not recorded in history).
+    assert after_tool_call.get("user_key") == "user_value"
+    for key in ("agent", "model", "messages", "system_prompt", "tool_config"):
+        assert key not in after_tool_call, key

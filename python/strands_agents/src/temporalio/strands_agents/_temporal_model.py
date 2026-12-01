@@ -25,12 +25,35 @@ from ._model_activity import (
     _StreamingInvokeModelInput,
 )
 
+# Strands' tool executor sets these ``invocation_state`` entries before every
+# tool call, "for backwards compatibility" (``ToolExecutor._stream`` in
+# ``strands/tools/executors/_executor.py``): the ``agent`` and ``model``
+# objects, and the agent's ``messages``, ``system_prompt`` and a ``tool_config``
+# built from its tool specs. The last three JSON-serialize, so from the first
+# tool call on they would be recorded with every model call next to the call's
+# own messages, system prompt and tool specs, doubling the input and growing
+# with the conversation. Strands documents ``invocation_state`` as the caller's
+# state, and nothing in Strands reads the four non-``agent`` entries: they are
+# left over from early releases that passed them to module-style tools as
+# keyword arguments. A worker model gets the same values as ``stream()``
+# arguments. Delete this set once a Strands release stops setting them and the
+# dependency floor reaches it.
+_EXECUTOR_KEYS = frozenset(
+    {"agent", "model", "messages", "system_prompt", "tool_config"}
+)
 
-def _filter_serializable(state: dict[str, Any]) -> dict[str, Any]:
-    """Keep invocation_state entries that JSON-serialize; drop the rest with a debug log."""
+
+def _filter_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Return the ``invocation_state`` entries to send with a model call.
+
+    Drops the entries Strands' tool executor sets (``_EXECUTOR_KEYS``) and, with
+    a debug log, those that don't JSON-serialize.
+    """
     clean: dict[str, Any] = {}
     dropped: list[str] = []
     for key, value in state.items():
+        if key in _EXECUTOR_KEYS:
+            continue
         try:
             json.dumps(value)
         except (TypeError, ValueError):
@@ -179,7 +202,7 @@ class TemporalModel(Model):
         **kwargs: Any,
     ) -> AsyncIterable[StreamEvent]:
         """Run the model via the registered Temporal activity and yield events."""
-        clean_state = _filter_serializable(invocation_state) if invocation_state else {}
+        clean_state = _filter_state(invocation_state) if invocation_state else {}
         # A stateful model gets a copy of the agent's model state and returns the
         # updated state, through activity types that only workers with stateful
         # support register.
