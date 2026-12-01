@@ -14,6 +14,7 @@ import dataclasses
 import hashlib
 import inspect
 import math
+import operator
 import warnings
 import zlib
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -811,9 +812,9 @@ async def _run_segments(
                             if key in _METADATA_KEYS
                         },
                         "remaining_steps": budget,
-                        # LangGraph can represent its default limit as an int
-                        # subclass. The payload stores only its numeric value.
-                        "recursion_limit": int(saver.recursion_limit),
+                        # LangGraph's default limit can be an int subclass.
+                        # Preserve the integer value without calling __int__.
+                        "recursion_limit": operator.index(saver.recursion_limit),
                         "input_digest": _input_digest(carry_input),
                         "untracked": base64.b64encode(
                             _round_trip(serde, _untracked_values(graph, values, serde))
