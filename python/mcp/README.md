@@ -83,9 +83,34 @@ plugin = MCPPlugin(
 `MCPPlugin` also accepts in-process MCP servers and custom MCP v2 transports
 through the same `mcp.Client` API.
 
+## Nexus-backed tools
+
+To connect the MCP Client to a Nexus-backed MCP server, register a `NexusService` in the plugin to specify the service and endpoint to the Nexus service.
+
+```python
+from temporalio.mcp import MCPPlugin, NexusService
+
+plugin = MCPPlugin(
+    {
+        "weather": NexusService(
+            service="weather", endpoint="weather-endpoint"
+        ),
+    }
+)
+```
+
+The workflow code can use `TemporalMCPClient("weather")`, and the plugin will make Nexus calls to the registered Nexus service called `weather` at `weather-endpoint`.
+
+This plugin assumes that the Nexus service exposes a `list_tools` operation and one Nexus operation per tool.
+
+To author a Nexus-backed MCP server, Temporal provides MCP authoring helpers in [`temporalio/temporalio-nexus-mcp`](https://github.com/temporalio/nexus-connector-mcp/tree/main/python) that automatically provides the `list_tools` operation and JSON schemas for Nexus operation handlers. This enables easy conversion of an existing Nexus service into an MCP server or authoring of a new Nexus-backed MCP server, without the need to manually write `list_tools` and generate JSON schemas.
+
+Async long-running operations wait durably for completion and yield the worker during await, and workflow cancellation propagates to the Nexus operation.
+
 ## Operations and durability
 
-The proxy exposes these MCP operations, each backed by a named Activity:
+For factory registrations, the proxy exposes these MCP operations, each backed
+by a named Activity:
 
 | Workflow method | Activity suffix | Result |
 | --- | --- | --- |

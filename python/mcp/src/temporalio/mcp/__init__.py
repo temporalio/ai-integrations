@@ -5,16 +5,21 @@ Register named worker-side clients with :class:`MCPPlugin`, then construct a
 operations execute as Activities; transports and credentials remain on the
 worker.
 
+Register :class:`NexusService` to call Nexus-backed tools directly
+from the workflow through the same client API.
+
 This package is experimental and may change in future versions.
 """
 
 from typing import TYPE_CHECKING, Any
 
+from temporalio.mcp._nexus import NexusService
+
 if TYPE_CHECKING:
     from temporalio.mcp._plugin import MCPPlugin
     from temporalio.mcp._workflow import TemporalMCPClient
 
-__all__ = ["MCPPlugin", "TemporalMCPClient"]
+__all__ = ["MCPPlugin", "NexusService", "TemporalMCPClient"]
 
 
 def __getattr__(name: str) -> Any:
