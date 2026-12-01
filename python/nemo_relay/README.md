@@ -6,12 +6,25 @@ Temporal integration for [NVIDIA NeMo Relay](https://github.com/NVIDIA/NeMo-Rela
 [`temporalio-nemo-relay`](https://pypi.org/project/temporalio-nemo-relay/) and imported as
 `temporalio.nemo_relay`.
 
-NeMo Relay records and governs what happens inside an agent: model calls and tool calls go
-through its guardrails, redaction, pricing and trajectory export. Relay keeps its trace context
-in the current task, and every Temporal Activity is a new task, often in another process. So
-without this plugin each Activity starts a separate Relay trace. The plugin carries Relay's
-context in Temporal headers, and one Relay trace covers the whole Workflow run. With the OpenAI
-Agents SDK it also turns a Relay guardrail rejection into a durable wait for a human approval.
+NeMo Relay records what an agent does, every model call and tool call, and applies guardrails to
+it. On Temporal, each step of an agent runs as an Activity.
+
+## The problem
+
+Relay code inside a Workflow's Activities is not enough. Relay tracks an agent run in memory, but
+each Activity runs separately, often on another machine, without that memory. So Relay records
+every step as its own run: a five-node LangGraph agent looks like five runs, and you cannot see
+the run as a whole.
+
+The plugin tells each Activity which run it belongs to. The Workflow then shows up as one trace,
+with no change to agent code. With the OpenAI Agents SDK, a tool call that a Relay guardrail
+blocks can also wait for a person's approval instead of failing.
+
+## Who it is for
+
+Use the plugin if your agents run on Temporal and use NeMo Relay, with any agent framework.
+
+Skip it if the whole agent runs in one Activity. Relay already sees that as one run.
 
 ## What you get
 
