@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from datetime import timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agents import (
     AgentOutputSchemaBase,
@@ -35,6 +35,9 @@ from temporalio.openai_agents._temporal_worker_env_ref import (
     AllowAllWorkerEnvVars,
     _snapshot_resolvable_env_vars,
 )
+
+if TYPE_CHECKING:
+    from temporalio.mcp import NexusService
 
 __all__ = [
     "AgentEnvironment",
@@ -195,7 +198,7 @@ class AgentEnvironment:
         use_otel_instrumentation: bool = False,
         resolvable_worker_env_vars: Collection[str] | AllowAllWorkerEnvVars = (),
         *,
-        mcp_servers: Mapping[str, Callable[..., MCPServer]] | None = None,
+        mcp_servers: "Mapping[str, Callable[..., MCPServer] | NexusService] | None" = None,
         mcp_connection_idle_timeout: timedelta | None = timedelta(minutes=5),
     ) -> None:
         """Initialize the AgentEnvironment.
@@ -214,7 +217,7 @@ class AgentEnvironment:
             mcp_server_providers: Legacy MCP server providers to register with the
                 worker. Deprecated; use ``mcp_servers`` for new MCP v2
                 integrations.
-            mcp_servers: Named OpenAI MCP server factories to register with the worker.
+            mcp_servers: Named OpenAI MCP server factories or Nexus services to register with the worker.
             mcp_connection_idle_timeout: How long idle modern connections are reused.
                 None disables idle eviction, and zero disables reuse.
             register_activities: Whether to register activities during worker execution.

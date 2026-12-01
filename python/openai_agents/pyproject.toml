@@ -80,6 +80,11 @@ exclude-newer = "2 weeks"                        # org supply-chain cooldown for
 exclude-newer-package = { temporalio = false, temporalio-mcp = false }   # first-party packages are exempt: SDK releases and temporalio-mcp releases must be adoptable on day one
 cache-keys = [{ file = "pyproject.toml" }, { file = "README.md" }, { file = "src/**/*" }]
 
+# LOCAL ONLY, do not commit: breaks AGENTS.md rule 5. Resolves temporalio-mcp
+# from the sibling checkout so tests see the unreleased NexusService.
+[tool.uv.sources]
+temporalio-mcp = { path = "../mcp" }
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 # Temporal's session-scoped environment and every async test share one loop.

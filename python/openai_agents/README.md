@@ -534,6 +534,28 @@ server = temporal_mcp_server("weather")
 agent = Agent(name="weather", mcp_servers=[server])
 ```
 
+For Nexus-backed tools, replace the factory with a `NexusService` registration.
+The workflow keeps the same `temporal_mcp_server("weather")` call:
+
+```python
+from temporalio.mcp import NexusService
+from temporalio.openai_agents import OpenAIAgentsPlugin
+
+plugin = OpenAIAgentsPlugin(
+    mcp_servers={
+        "weather": NexusService(service="Weather", endpoint="weather-endpoint"),
+    }
+)
+```
+
+You can also register the name on a separate `temporalio.mcp.MCPPlugin`.
+Discovery and tool calls delegate to `NexusMCPClient` directly in the workflow,
+including async Nexus tools. The OpenAI adapter keeps tool filtering, approvals
+and guardrails in the workflow. Nexus registrations reject Activity options,
+factory arguments, request metadata, prompts and resources.
+
+Inputs and results are recorded in history and subject to its payload size limit. Keep registrations stable for in-flight runs; switching an existing name between Activities and Nexus requires a new name with a workflow patch, or Worker Deployment Versioning.
+
 Configure transport, connection, retry, and message-handling behavior on the
 worker-side OpenAI `MCPServer`. Configure workflow-facing behavior such as
 `tool_filter`, `require_approval`, `failure_error_function`,
@@ -580,7 +602,7 @@ fails replay with a nondeterminism error. Moving a resolver or guardrail there
 is a workflow change too, so guard it with `workflow.patched()` or let open runs
 finish first.
 
-Every MCP operation is a Temporal Activity. The workflow-side tool list is
+For factory registrations, every MCP operation is a Temporal Activity. The workflow-side tool list is
 cached by default; pass `cache_tools_list=False` to refresh it on every Agents
 SDK listing. A parameterless factory's connection is also reused for up to five
 idle minutes when it negotiates the modern, sessionless protocol. Set
@@ -592,7 +614,8 @@ Activity and are never shared across workflows.
 `OpenAIAgentsPlugin(mcp_servers={"x": ...})` and
 `MCPPlugin(clients={"x": ...})` both register Activities under
 `temporalio.mcp.x.*`. Do not register the same MCP server name through
-both plugins on one worker; Temporal rejects the duplicate Activity types.
+both plugins on one worker; duplicate registrations are rejected, including
+Nexus registrations.
 
 A factory that returns something other than an `agents.mcp.MCPServer` fails
 the Activity with a non-retryable `ApplicationError` of type
