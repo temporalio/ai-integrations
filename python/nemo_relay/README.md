@@ -1,0 +1,229 @@
+# Temporal NeMo Relay integration
+
+> Release stage: **Pre-release**.
+
+Temporal integration for [NVIDIA NeMo Relay](https://github.com/NVIDIA/NeMo-Relay), published as
+[`temporalio-nemo-relay`](https://pypi.org/project/temporalio-nemo-relay/) and imported as
+`temporalio.nemo_relay`.
+
+NeMo Relay records and governs what happens inside an agent: model calls and tool calls go
+through its guardrails, redaction, pricing and trajectory export. Relay keeps its trace context
+in the current task, and every Temporal Activity is a new task, often in another process. So
+without this plugin each Activity starts a separate Relay trace. The plugin carries Relay's
+context in Temporal headers, and one Relay trace covers the whole Workflow run. With the OpenAI
+Agents SDK it also turns a Relay guardrail rejection into a durable wait for a human approval.
+
+## What you get
+
+| Capability | How |
+|---|---|
+| One Relay trace per Workflow run | Every Activity rebuilds a Relay scope stack from a context rooted at the Workflow's first Run Id. Activities on any Worker, in any process and on any retry join the same trace. Child Workflows and continue-as-new join it too. |
+| Any agent framework | The context travels in Temporal headers, so it reaches an Activity whichever plugin started it. That covers [LangGraph](#langgraph) nodes and tasks, OpenAI Agents SDK model and tool calls, and Activities you start yourself. |
+| Relay-managed model calls | `relay_openai_client()` returns an `AsyncOpenAI` whose chat completion and response calls run through `nemo_relay.llm.execute`, so Relay's guardrails, request intercepts, sanitizers and pricing apply. It works with OpenAI-compatible endpoints such as NVIDIA NIM. |
+| Relay-managed tool calls | `governed_activity_as_tool(fn)` is `activity_as_tool` plus governance. The Worker runs the Activity through `nemo_relay.tools.execute`, so Relay's tool guardrails and intercepts apply. |
+| Durable approvals | A Relay rejection of a governed tool becomes a non-retryable `ApplicationError` of type `RelayGuardrailRejected`. The Workflow records a pending approval, shows it through the `tool_approvals` Query and waits for the `approve_tool` Update. No process has to stay alive while it waits. On approval the tool runs again. |
+| Relay asks Temporal | `requires_temporal_approval(predicate)` builds a Relay tool guardrail that queries the Workflow's approval ledger before it allows a call. The approval never travels in arguments or headers, so neither the model nor an Activity input can forge it. |
+
+## Install
+
+```bash
+uv add temporalio-nemo-relay
+```
+
+The package needs only `temporalio`, `nemo-relay` and `httpx2`, which is enough to carry the Relay
+context to any Activity. `governed_activity_as_tool` and `relay_openai_client` need the OpenAI
+Agents plugin:
+
+```bash
+uv add "temporalio-nemo-relay[openai-agents]"
+```
+
+## Use
+
+Add `NeMoRelayPlugin` to the Client. Workers created from that Client inherit it. Put it before
+the agent framework's plugin:
+
+```python
+from temporalio.client import Client
+from temporalio.nemo_relay import NeMoRelayPlugin
+
+client = await Client.connect(
+    "localhost:7233",
+    plugins=[NeMoRelayPlugin(plugins_toml="plugins.toml")],
+)
+```
+
+`plugins_toml` and `plugin_config` are optional. With one of them, the plugin activates Relay's
+plugin host (exporters, redaction, pricing, your own policy components) while the Worker runs.
+Without them, events still reach the subscribers your application registers.
+
+Each Activity attempt runs in a Relay scope named `RunActivity:<activity type>`, tagged with the
+Workflow Id, Run Id, Task Queue and attempt. What the Activity records with Relay nests under
+that scope. Relay derives the OpenTelemetry trace id from the root, so the trace id of a run is
+its first Run Id without the dashes.
+
+## LangGraph
+
+Temporal's LangGraph plugin runs each node as its own Activity, so every node starts a separate
+Relay trace, also when two nodes run on the same Worker. Add `NeMoRelayPlugin` before
+`LangGraphPlugin` and the run is one trace. Graph state and node code stay as they are.
+
+```bash
+uv add temporalio-nemo-relay temporalio-langgraph "nemo-relay[langgraph]"
+```
+
+```python
+from temporalio.client import Client
+from temporalio.langgraph import LangGraphPlugin
+from temporalio.nemo_relay import NeMoRelayPlugin
+
+client = await Client.connect(
+    "localhost:7233",
+    plugins=[
+        NeMoRelayPlugin(agent_activities=True, plugins_toml="plugins.toml"),
+        LangGraphPlugin(graphs={"research-agent": build_graph()}),
+    ],
+)
+```
+
+`agent_activities=True` runs every Activity attempt in a Relay `Agent` scope, the type Relay's own
+LangGraph integration gives a node. Relay's ATIF exporter then writes one trajectory per Activity,
+each with the Workflow's Run Id as its `session_id`. Pass a list of Activity types to select some.
+
+Inside a node, Relay's LangGraph integration works as its guide shows: `NemoRelayCallbackHandler`,
+`create_tool_node` and `NemoRelayMiddleware` record under the Activity's scope. Nodes with
+`execute_in="workflow"` and routing functions are not traced, because Relay never runs in Workflow
+code.
+
+[`tests/test_langgraph.py`](https://github.com/temporalio/ai-integrations/blob/main/python/nemo_relay/tests/test_langgraph.py)
+runs a three-node graph on two Task Queues: three trace ids without the plugin, one with it.
+
+## OpenAI Agents SDK
+
+Worker:
+
+```python
+import os
+from datetime import timedelta
+
+from agents import OpenAIProvider
+from temporalio.client import Client
+from temporalio.nemo_relay import NeMoRelayPlugin, relay_openai_client
+from temporalio.openai_agents import ModelActivityParameters, OpenAIAgentsPlugin
+
+client = await Client.connect(
+    "localhost:7233",
+    plugins=[
+        NeMoRelayPlugin(plugins_toml="plugins.toml"),
+        OpenAIAgentsPlugin(
+            model_params=ModelActivityParameters(start_to_close_timeout=timedelta(minutes=2)),
+            model_provider=OpenAIProvider(
+                openai_client=relay_openai_client(
+                    base_url="https://integrate.api.nvidia.com/v1",
+                    api_key=os.environ["NVIDIA_API_KEY"],
+                ),
+                use_responses=False,
+            ),
+        ),
+    ],
+)
+```
+
+Workflow:
+
+```python
+from datetime import timedelta
+
+from agents import Agent
+from temporalio.nemo_relay.workflow import governed_activity_as_tool
+from temporalio.openai_agents.workflow import activity_as_tool
+
+agent = Agent(
+    name="triage",
+    tools=[
+        activity_as_tool(get_gpu_fleet_status, start_to_close_timeout=timedelta(seconds=10)),
+        governed_activity_as_tool(
+            open_maintenance_ticket,
+            start_to_close_timeout=timedelta(seconds=10),
+            approval_timeout=timedelta(days=1),
+        ),
+    ],
+)
+```
+
+Policy, registered from a Relay plugin or with
+`nemo_relay.guardrails.register_tool_conditional_execution`:
+
+```python
+from nemo_relay import guardrails
+from temporalio.nemo_relay import requires_temporal_approval
+
+guardrails.register_tool_conditional_execution(
+    "p0_requires_human_approval",
+    10,
+    requires_temporal_approval(
+        lambda tool, args: tool == "open_maintenance_ticket" and args.get("priority") == "P0"
+    ),
+)
+```
+
+A human approves or denies with the Temporal CLI, or any Client:
+
+```bash
+temporal workflow query -w <id> --name tool_approvals
+temporal workflow update execute -w <id> --name approve_tool \
+  -i '{"tool_call_id": "...", "approved": true, "approver": "fleet-lead", "note": "fan tray confirmed"}'
+```
+
+On a denial, or when `approval_timeout` passes, the model gets a denial message as the tool's
+output. Pass `on_deny="raise"` to fail the tool call instead.
+
+## How it works
+
+- **Nothing from Relay runs in the Workflow.** `nemo_relay` is a native extension with
+  process-wide registries. Workflow code only builds a header from `workflow.info()`. All events
+  come from Activities and the Client, so replay emits nothing. A retried attempt gets a new scope
+  tagged `temporal.attempt`.
+- **The root is the first Run Id.** It stays the same across continue-as-new and Workflow
+  retries. `NeMoRelayPlugin(propagate_client_context=True)` makes `start_workflow` send the
+  caller's Relay scope instead, so the run continues the caller's trace.
+- **Workers can get the plugin one at a time.** An Activity that arrives without the header runs
+  as before.
+- **Errors keep their type.** Relay turns an exception raised inside a managed call into a
+  `RuntimeError`. The plugin raises the Activity's original exception again, so a non-retryable
+  `ApplicationError` stays non-retryable. Only a guardrail rejection becomes
+  `RelayGuardrailRejected`. For a model call the transport answers `403` with
+  `x-should-retry: false`, which the OpenAI Agents plugin maps to a non-retryable error.
+- **Tool arguments get their names.** An Activity gets positional arguments. The plugin binds them
+  to parameter names before it hands them to Relay, so a guardrail sees
+  `{"node_id": ..., "priority": ...}`.
+- **Payloads stay small.** The plugin adds two headers to an Activity: the Relay context, and for
+  a governed tool its name and call id. It adds nothing to Activity inputs or results. The
+  `tool_approvals` Query returns the arguments of each pending tool call.
+
+## Limits
+
+- Relay's redaction applies to what Relay exports. Event History keeps Activity inputs and
+  results as they are, so use a payload codec for data that must not be stored in clear text.
+- One ATIF trajectory covers one Activity, not the whole run. Relay writes a trajectory per
+  top-level `Agent` scope, and under the run's root that is an Activity.
+- The run has no scope of its own. Activity scopes are siblings under the root.
+- The transport manages `chat/completions` and `responses` calls that do not stream. Streaming
+  calls and other requests pass through to the endpoint without Relay.
+- Signals, Updates and Nexus operations do not carry the context. On the Client only
+  `start_workflow` sends the caller's context.
+- A Query needs a running Worker, so `tool_approvals` and guardrails built with
+  `requires_temporal_approval` need one polling the Workflow's Task Queue.
+
+## Documentation
+
+- NeMo Relay: https://github.com/NVIDIA/NeMo-Relay
+- Repository conventions: [`AGENTS.md`](https://github.com/temporalio/ai-integrations/blob/main/AGENTS.md)
+
+## Develop
+
+```bash
+make sync   # install (non-editable) into .venv
+make lint
+make test
+```
