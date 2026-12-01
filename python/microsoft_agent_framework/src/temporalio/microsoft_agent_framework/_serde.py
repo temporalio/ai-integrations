@@ -12,10 +12,16 @@ them and returns the model's calls without executing anything. A Pydantic
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
-from agent_framework import ChatResponse, ChatResponseUpdate, FunctionTool, Message
+from agent_framework import (
+    ChatResponse,
+    ChatResponseUpdate,
+    Content,
+    FunctionTool,
+    Message,
+)
 from pydantic import BaseModel
 
 from temporalio.microsoft_agent_framework.workflow import (
@@ -259,6 +265,18 @@ class StreamRecorder:
             and content.call_id in self._streamed_calls
             for content in update.contents
         )
+
+
+def walk_contents(contents: Iterable[Any]) -> Iterator[Content]:
+    """Yield every content in ``contents``, with the contents nested inside it."""
+    for content in contents:
+        if not isinstance(content, Content):
+            continue
+        yield content
+        for nested in (content.items, content.inputs, content.outputs):
+            if isinstance(nested, Sequence) and not isinstance(nested, (str, bytes)):
+                yield from walk_contents(nested)
+        yield from walk_contents((content.function_call, content.screenshot))
 
 
 _TEXT_CONTENT_KEYS = {"type", "text", "merge_mode", "additional_properties"}

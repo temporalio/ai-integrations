@@ -393,6 +393,56 @@ async def test_streamed_call_accepts_a_plain_async_iterator() -> None:
     assert rebuilt.text == "streamed text"
 
 
+class _ReplaceUpdatesClient:
+    """Streams updates that carry ``merge_mode="replace"``, one with a nested call."""
+
+    additional_properties: dict[str, Any] = {}
+
+    def get_response(
+        self, *args: Any, **kwargs: Any
+    ) -> ResponseStream[ChatResponseUpdate, ChatResponse[Any]]:
+        del args, kwargs
+        call = Content.from_function_call(
+            call_id="c1", name="f", arguments="{}", merge_mode="replace"
+        )
+        nested = Content.from_function_call(
+            call_id="c2", name="g", arguments="{}", merge_mode="replace"
+        )
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            yield ChatResponseUpdate(role="assistant", contents=[call])
+            yield ChatResponseUpdate(
+                role="assistant",
+                contents=[
+                    Content.from_function_approval_request(
+                        id="a1", function_call=nested
+                    )
+                ],
+            )
+
+        return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
+
+
+@pytest.mark.parametrize("topic", [None, "events"], ids=["no-topic", "with-topic"])
+async def test_streamed_record_keeps_merge_modes(
+    monkeypatch: pytest.MonkeyPatch, topic: str | None
+) -> None:
+    if topic is not None:
+        _install_fake_stream(monkeypatch, _FakeStream())
+    client: Any = _ReplaceUpdatesClient()
+    activities = ChatClientActivities({"model": lambda: client})
+    record = await ActivityEnvironment().run(
+        activities.invoke_model_streaming,
+        InvokeModelStreamingInput(
+            model="model", messages=_messages(), streaming_topic=topic
+        ),
+    )
+    # Building the response clears merge_mode on these contents in place.
+    (call,), (approval,) = (entry["contents"] for entry in record)
+    assert call["merge_mode"] == "replace"
+    assert approval["function_call"]["merge_mode"] == "replace"
+
+
 async def test_model_error_with_topic_stays_the_model_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

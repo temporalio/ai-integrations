@@ -12,7 +12,12 @@ from email.utils import parsedate_to_datetime
 from functools import wraps
 from typing import Any, TypeVar, cast
 
-from agent_framework import ChatResponseUpdate, ResponseStream, SupportsChatGetResponse
+from agent_framework import (
+    ChatResponseUpdate,
+    Content,
+    ResponseStream,
+    SupportsChatGetResponse,
+)
 
 from temporalio import activity
 from temporalio.contrib.workflow_streams import WorkflowStreamClient
@@ -365,12 +370,18 @@ class ChatClientActivities:
 
         async def consume(publish: Callable[[dict[str, Any]], None] | None) -> None:
             published = _serde.StreamRecorder()
+            modes: list[tuple[Content, Any]] = []
             with _classify_provider_errors(input.model):
                 stream = client.get_response(
                     messages, stream=True, options=options, client_kwargs=input.kwargs
                 )
                 async for update in stream:
                     updates.append(update)
+                    # Read here: the stream runs its finalizer as it ends.
+                    modes.extend(
+                        (content, content.merge_mode)
+                        for content in _serde.walk_contents(update.contents)
+                    )
                     serialized = published.add(update)
                     if serialized is not None and publish is not None:
                         publish(serialized)
@@ -382,6 +393,10 @@ class ChatClientActivities:
                 # plain async iterator has no finalizer to run.
                 if isinstance(stream, ResponseStream):
                     await stream.get_final_response()
+            # Building the response also clears ``merge_mode`` in place. The
+            # record keeps the mode each update streamed with, as the topic does.
+            for content, mode in modes:
+                content.merge_mode = mode
 
         def record() -> list[dict[str, Any]]:
             recorder = _serde.StreamRecorder()
