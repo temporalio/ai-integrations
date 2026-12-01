@@ -8,6 +8,9 @@ neither plugin has side effects during replay.
 The history was recorded with ``temporalio`` 1.37.0 and ``temporalio-openai-agents`` 2.0.0, with
 a scripted test model. The client identity was ``recorder`` and stack traces were removed, so the
 file holds no machine names or local paths.
+
+The recorded rejection carries no bound arguments, so replay also covers the workflow's fallback
+to the model's arguments.
 """
 
 from __future__ import annotations

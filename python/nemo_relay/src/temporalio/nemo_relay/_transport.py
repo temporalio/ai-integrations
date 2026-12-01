@@ -90,6 +90,9 @@ class RelayHttpxTransport(httpx2.AsyncBaseTransport):
             if k.lower() not in _CREDENTIAL_HEADERS and k.lower() not in _HOP_HEADERS
         }
         relay_request = nemo_relay.LLMRequest(safe_headers, body)
+        # What the endpoint answered: "answered" is its last success, and "failed" is an HTTP
+        # error that no success has followed. An execution intercept can call the endpoint more
+        # than once.
         upstream: dict[str, httpx2.Response] = {}
 
         async def send(req: Any) -> Any:
@@ -100,13 +103,20 @@ class RelayHttpxTransport(httpx2.AsyncBaseTransport):
                     headers[k] = str(v)
             headers["content-length"] = str(len(content))
             real = httpx2.Request(
-                request.method, request.url, headers=headers, content=content
+                request.method,
+                request.url,
+                headers=headers,
+                content=content,
+                # The client puts its timeouts here, and the inner transport reads them.
+                extensions=request.extensions,
             )
             response = await self._inner.handle_async_request(real)
             await response.aread()
-            upstream["response"] = response
-            if response.status_code >= 400:
+            if not response.is_success:
+                upstream["failed"] = response
                 raise _UpstreamStatus(f"HTTP {response.status_code}")
+            upstream.pop("failed", None)
+            upstream["answered"] = response
             return json.loads(response.content)
 
         try:
@@ -119,9 +129,13 @@ class RelayHttpxTransport(httpx2.AsyncBaseTransport):
                 response_codec=codec,
             )
         except Exception as err:
-            if "response" in upstream:
+            failed = upstream.get("failed")
+            if failed is not None:
                 # Let the OpenAI SDK apply its own status handling (and Temporal its retries).
-                return self._passthrough(upstream["response"], request)
+                # Only an HTTP error is handed on as it came. When the endpoint answered and
+                # Relay then failed, for example in an execution intercept, the error is raised
+                # instead, so an answer Relay did not finish with never reaches the caller.
+                return self._passthrough(failed, request)
             message = str(err)
             if isinstance(err, RuntimeError) and _GUARDRAIL_REJECTED_MARKER in message:
                 reason = message.split(":", 1)[1].strip() if ":" in message else message
@@ -143,7 +157,11 @@ class RelayHttpxTransport(httpx2.AsyncBaseTransport):
                     request=request,
                 )
             raise
-        return self._passthrough(upstream["response"], request, json_body=result)
+        answered = upstream.get("answered")
+        if answered is None:
+            # An execution intercept answered without calling the endpoint.
+            return httpx2.Response(200, json=result, request=request)
+        return self._passthrough(answered, request, json_body=result)
 
     @staticmethod
     def _passthrough(

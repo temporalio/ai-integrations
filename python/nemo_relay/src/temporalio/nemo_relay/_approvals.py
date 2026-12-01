@@ -24,9 +24,11 @@ APPROVE_TOOL_UPDATE = "approve_tool"
 def approval_key(tool_name: str, args: Mapping[str, Any]) -> str:
     """Return the stable key identifying one governed tool call.
 
-    Both sides compute it from the tool name plus the canonical JSON of the bound arguments, so the
-    workflow (from the model's tool-call JSON) and the Relay guardrail (from the arguments bound to
-    the activity signature) agree without exchanging any token.
+    It is the tool name plus the canonical JSON of the arguments bound to the activity's
+    parameters. The worker computes it twice from the same arguments: when a guardrail rejects the
+    call, for the workflow's ledger, and when the guardrail looks a decision up. The workflow never
+    computes it from the model's tool-call JSON, which can leave out a default or hold a value the
+    tool's schema coerces.
     """
     canonical = json.dumps(args, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(f"{tool_name}\n{canonical}".encode()).hexdigest()[:32]

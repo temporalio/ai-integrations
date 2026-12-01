@@ -207,12 +207,21 @@ output. Pass `on_deny="raise"` to fail the tool call instead.
   `ApplicationError` stays non-retryable. Only a guardrail rejection becomes
   `RelayGuardrailRejected`. For a model call the transport answers `403` with
   `x-should-retry: false`, which the OpenAI Agents plugin maps to a non-retryable error.
+- **A model answer comes back only when Relay is done with it.** An HTTP error from the endpoint
+  reaches the OpenAI SDK as it came. If Relay fails after the endpoint answered, for example in an
+  execution intercept, the call fails with that error and the answer is not returned.
 - **Tool arguments get their names.** An Activity gets positional arguments. The plugin binds them
   to parameter names before it hands them to Relay, so a guardrail sees
-  `{"node_id": ..., "priority": ...}`.
+  `{"node_id": ..., "priority": ...}`. The arguments that `*args` takes are bound to its name as a
+  list.
+- **A decision covers a tool and its arguments.** The Worker computes the approval key from the
+  tool name and the arguments the Activity got, defaults included, and sends both with the
+  rejection. A decision holds for the rest of the run, so the same call made again gets the same
+  answer without a new wait.
 - **Payloads stay small.** The plugin adds two headers to an Activity: the Relay context, and for
-  a governed tool its name and call id. It adds nothing to Activity inputs or results. The
-  `tool_approvals` Query returns the arguments of each pending tool call.
+  a governed tool its name and call id. It adds nothing to Activity inputs or results. A guardrail
+  rejection carries the tool's arguments in its failure details, and the `tool_approvals` Query
+  returns them for each pending tool call.
 
 ## Limits
 

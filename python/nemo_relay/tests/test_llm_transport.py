@@ -9,7 +9,7 @@ import httpx2
 import nemo_relay
 import openai
 import pytest
-from nemo_relay import guardrails
+from nemo_relay import guardrails, intercepts
 from openai import AsyncOpenAI
 
 from temporalio.nemo_relay import RelayHttpxTransport
@@ -35,18 +35,40 @@ def _completion(model: str, text: str) -> dict[str, Any]:
     }
 
 
-def _client(seen: list[httpx2.Request]) -> AsyncOpenAI:
+def _client(
+    seen: list[httpx2.Request],
+    *,
+    status: int = 200,
+    headers: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> AsyncOpenAI:
     def upstream(request: httpx2.Request) -> httpx2.Response:
         seen.append(request)
         body = json.loads(request.content)
+        if status != 200:
+            error = {"error": {"message": "upstream refused", "type": "upstream"}}
+            return httpx2.Response(status, headers=headers, json=error)
         return httpx2.Response(200, json=_completion(body["model"], "OK"))
 
     transport = RelayHttpxTransport(httpx2.MockTransport(upstream))
+    http_client = (
+        httpx2.AsyncClient(transport=transport)
+        if timeout is None
+        else httpx2.AsyncClient(transport=transport, timeout=timeout)
+    )
     return AsyncOpenAI(
         base_url="http://nim.test/v1",
         api_key="test-key",
         max_retries=0,
-        http_client=httpx2.AsyncClient(transport=transport),
+        http_client=http_client,
+    )
+
+
+async def _chat(client: AsyncOpenAI, **options: Any) -> Any:
+    return await client.chat.completions.create(
+        model="nvidia/test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        **options,
     )
 
 
@@ -97,6 +119,60 @@ async def test_llm_guardrail_rejection_becomes_non_retryable_status() -> None:
     assert seen == []  # never reached the model
     assert err.value.response.headers["x-should-retry"] == "false"
     assert "prompt violates policy" in str(err.value)
+
+
+async def test_upstream_http_error_keeps_its_status_and_headers() -> None:
+    seen: list[httpx2.Request] = []
+    client = _client(seen, status=429, headers={"retry-after": "7"})
+    with pytest.raises(openai.RateLimitError) as err:
+        await _chat(client)
+    assert len(seen) == 1
+    assert err.value.response.headers["retry-after"] == "7"
+    assert "upstream refused" in str(err.value)
+
+
+async def test_failure_after_the_endpoint_answered_does_not_return_the_answer() -> None:
+    seen: list[httpx2.Request] = []
+    client = _client(seen)
+
+    async def refuse_answer(name: str, request: Any, context: Any, next_call: Any):  # pyright: ignore[reportUnusedParameter]
+        await next_call(request)
+        raise ValueError("the answer violates policy")
+
+    intercepts.register_llm_execution("test-refuse-answer", 1, refuse_answer)
+    try:
+        # The endpoint answered 200 with "OK". Relay did not finish with that answer, so the
+        # caller must get the error, not the answer.
+        with pytest.raises(ValueError, match="the answer violates policy"):
+            await _chat(client)
+    finally:
+        intercepts.deregister_llm_execution("test-refuse-answer")
+    assert len(seen) == 1
+
+
+async def test_an_intercept_can_answer_without_the_endpoint() -> None:
+    seen: list[httpx2.Request] = []
+    client = _client(seen)
+
+    async def cached(name: str, request: Any, context: Any, next_call: Any):  # pyright: ignore[reportUnusedParameter]
+        return _completion("nvidia/test-model", "cached")
+
+    intercepts.register_llm_execution("test-cached-answer", 1, cached)
+    try:
+        response = await _chat(client)
+    finally:
+        intercepts.deregister_llm_execution("test-cached-answer")
+    assert response.choices[0].message.content == "cached"
+    assert seen == []
+
+
+async def test_timeouts_reach_the_inner_transport() -> None:
+    seen: list[httpx2.Request] = []
+    client = _client(seen, timeout=7.0)
+    await _chat(client)
+    await _chat(client, timeout=3.0)
+    # Without these the inner transport waits on the endpoint with no limit.
+    assert [request.extensions["timeout"]["read"] for request in seen] == [7.0, 3.0]
 
 
 async def test_streaming_and_non_chat_requests_pass_through(

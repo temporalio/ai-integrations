@@ -70,17 +70,21 @@ def _install_handlers(state: GovernanceState) -> None:
     workflow.set_update_handler(APPROVE_TOOL_UPDATE, handler, validator=validator)
 
 
-def _rejection_reason(err: ActivityError) -> str | None:
+def _rejection(err: ActivityError) -> dict[str, Any] | None:
+    """Return the details of a Relay guardrail rejection, or None for any other failure."""
     cause = err.cause
     if (
         not isinstance(cause, ApplicationError)
         or cause.type != RELAY_GUARDRAIL_REJECTED
     ):
         return None
+    details: dict[str, Any] = {}
     for detail in cause.details:
-        if isinstance(detail, dict) and detail.get("reason"):
-            return str(detail["reason"])
-    return cause.message
+        if isinstance(detail, dict):
+            details.update(detail)
+    if not details.get("reason"):
+        details["reason"] = cause.message
+    return details
 
 
 def governed_activity_as_tool(
@@ -125,17 +129,37 @@ def governed_activity_as_tool(
         state = governance_state()
         state.tools_by_activity[activity_name] = tool_name
         _install_handlers(state)
-        args = json.loads(input_json) if input_json else {}
-        key = approval_key(tool_name, args)
         tool_call_id = str(workflow.uuid4())
 
-        state.next_start[activity_name] = NextStart(tool_name, tool_call_id, "initial")
+        async def attempt(kind: Literal["initial", "post_approval"]) -> Any:
+            record = NextStart(tool_name, tool_call_id, kind)
+            state.next_start[activity_name] = record
+            try:
+                # The base tool also answers arguments that are not valid, so they are not
+                # parsed here first.
+                return await original_invoke(ctx, input_json)
+            finally:
+                # For arguments that are not valid the base tool starts no activity. Without
+                # this, the next start of the activity would take the record.
+                if state.next_start.get(activity_name) is record:
+                    del state.next_start[activity_name]
+
         try:
-            return await original_invoke(ctx, input_json)
+            return await attempt("initial")
         except ActivityError as err:
-            reason = _rejection_reason(err)
-            if reason is None:
+            rejection = _rejection(err)
+            if rejection is None:
                 raise
+
+        reason = str(rejection["reason"])
+        # The guardrail looks the decision up under the key of the arguments it saw, so the
+        # ledger uses the worker's key and arguments, not the model's JSON.
+        args = rejection.get("args")
+        key = rejection.get("approval_key")
+        if not isinstance(args, dict) or not isinstance(key, str):
+            # A worker whose version of the plugin does not send them.
+            args = json.loads(input_json) if input_json else {}
+            key = approval_key(tool_name, args)
 
         workflow.logger.info(
             "NeMo Relay rejected %s (%s); waiting for human approval", tool_name, reason
@@ -153,7 +177,6 @@ def governed_activity_as_tool(
                 lambda: key in state.ledger.decisions, timeout=approval_timeout
             )
         except asyncio.TimeoutError:
-            state.ledger.pending.pop(tool_call_id, None)
             state.ledger.decisions[key] = ToolApprovalDecision(
                 tool_call_id=tool_call_id,
                 approved=False,
@@ -161,13 +184,14 @@ def governed_activity_as_tool(
                 note=f"no decision within {approval_timeout}",
                 decided_at=workflow.now(),
             )
+        finally:
+            # A decision for another call with the same arguments ends this wait too, and so
+            # does cancellation. An entry left behind would still accept an update.
+            state.ledger.pending.pop(tool_call_id, None)
         decision = state.ledger.decisions[key]
 
         if decision.approved:
-            state.next_start[activity_name] = NextStart(
-                tool_name, tool_call_id, "post_approval"
-            )
-            return await original_invoke(ctx, input_json)
+            return await attempt("post_approval")
 
         message = f"Tool call denied by {decision.approver}: {decision.note or reason}"
         if on_deny == "raise":

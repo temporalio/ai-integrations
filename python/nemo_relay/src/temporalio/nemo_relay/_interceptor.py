@@ -28,6 +28,7 @@ import temporalio.worker
 import temporalio.workflow
 from temporalio.exceptions import ApplicationError
 from temporalio.nemo_relay import _governance
+from temporalio.nemo_relay._approvals import approval_key
 from temporalio.nemo_relay._context import (
     context_from_headers,
     propagation_context,
@@ -267,19 +268,28 @@ def _jsonable(value: Any) -> Any:
 
 
 def bind_activity_args(fn: Any, args: Sequence[Any]) -> dict[str, Any]:
-    """Bind positional activity arguments to parameter names (this is what guardrails see)."""
+    """Bind positional activity arguments to parameter names (this is what guardrails see).
+
+    The arguments that ``*args`` takes are bound to its name as a list, the shape the tool's
+    schema gives them, so a guardrail can check them by name.
+    """
     try:
-        params = [
-            p
-            for p in inspect.signature(fn).parameters.values()
-            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-        ]
+        params = list(inspect.signature(fn).parameters.values())
     except (TypeError, ValueError):  # pragma: no cover - builtins etc.
         params = []
-    bound: dict[str, Any] = {}
-    for i, value in enumerate(args):
-        name = params[i].name if i < len(params) else f"arg{i}"
-        bound[name] = _jsonable(value)
+    named = [
+        p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+    ]
+    variadic = next((p for p in params if p.kind is p.VAR_POSITIONAL), None)
+    bound: dict[str, Any] = {
+        param.name: _jsonable(value) for param, value in zip(named, args)
+    }
+    rest = args[len(named) :]
+    if variadic is not None:
+        bound[variadic.name] = [_jsonable(value) for value in rest]
+    else:
+        for offset, value in enumerate(rest):
+            bound[f"arg{len(named) + offset}"] = _jsonable(value)
     return bound
 
 
@@ -391,6 +401,11 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
                         "tool_call_id": tool_call_id,
                         "attempt_kind": attempt_kind,
                         "reason": reason,
+                        # The workflow keys the approval on these, the arguments the guardrail
+                        # saw. The model's JSON can differ from them: a default it left out, a
+                        # value the tool's schema coerced.
+                        "args": args,
+                        "approval_key": approval_key(tool_name, args),
                     },
                     type=RELAY_GUARDRAIL_REJECTED,
                     non_retryable=True,
