@@ -42,6 +42,7 @@ with workflow.unsafe.imports_passed_through():
         ToolStrategy,
     )
     from langchain_core.messages import AIMessage, ToolMessage
+    from langchain_core.runnables.config import ensure_config
     from langgraph.runtime import get_runtime
 
 if TYPE_CHECKING:
@@ -140,7 +141,7 @@ class _PerCallApprovalMiddleware(HumanInTheLoopMiddleware):
     def __init__(self, scope: _ApprovalScope, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._scope = scope
-        self._when_by_call: dict[tuple[str, str, str], bool] = {}
+        self._when_by_run: dict[tuple[str, str], dict[tuple[str, str, str], bool]] = {}
         self._structured_output_names: set[str] = set()
         scope._uninstalled.add(self)
 
@@ -154,7 +155,11 @@ class _PerCallApprovalMiddleware(HumanInTheLoopMiddleware):
 
     def _snapshot_conditions(self, state: Any, runtime: Any) -> None:
         """Evaluate `when` against the model result before later state changes."""
-        self._when_by_call.clear()
+        key = self._run_key(ensure_config(), runtime)
+        snapshot: dict[tuple[str, str, str], bool] = {}
+        # Replace only this graph run's model turn: another run can be paused
+        # at its tool node while this one enters after_model.
+        self._when_by_run[key] = snapshot
         messages = state.get("messages") or ()
         last_ai = next(
             (m for m in reversed(messages) if isinstance(m, AIMessage)), None
@@ -164,9 +169,22 @@ class _PerCallApprovalMiddleware(HumanInTheLoopMiddleware):
         for call in getattr(last_ai, "tool_calls", None) or ():
             config = self.interrupt_on.get(call["name"])
             if config is not None:
-                self._when_by_call[self._call_key(call)] = self._should_interrupt(
+                snapshot[self._call_key(call)] = self._should_interrupt(
                     call, config, state, runtime
                 )
+
+    @staticmethod
+    def _run_key(config: Any, runtime: Any) -> tuple[str, str]:
+        """Identify one graph run across its model and tool nodes."""
+        thread_id = (config or {}).get("configurable", {}).get("thread_id")
+        if thread_id is not None:
+            return ("thread", str(thread_id))
+        # An agent without a checkpointer has no thread_id. LangGraph gives
+        # each run its own channel set, shared by its model and tool nodes.
+        reader = (config or {}).get("configurable", {}).get("__pregel_read")
+        if reader is not None and len(reader.args) > 1:
+            return ("channels", str(id(reader.args[1])))
+        return ("runtime", str(id(runtime)))
 
     @staticmethod
     def _original_call(request: Any) -> Any:
@@ -188,11 +206,14 @@ class _PerCallApprovalMiddleware(HumanInTheLoopMiddleware):
         if config is None:
             return None
         call = self._original_call(request)
-        should_interrupt = self._when_by_call.get(self._call_key(call))
-        if should_interrupt is None:
-            should_interrupt = self._should_interrupt(
-                call, config, request.state, _graph_runtime(request)
-            )
+        run_key = self._run_key(
+            getattr(request.runtime, "config", None), _graph_runtime(request)
+        )
+        # A missing model-step snapshot must require approval. Evaluating
+        # `when` here would reintroduce the later-state bypass.
+        should_interrupt = self._when_by_run.get(run_key, {}).get(
+            self._call_key(call), True
+        )
         if not should_interrupt:
             return None
         return config

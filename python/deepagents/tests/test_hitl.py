@@ -1051,11 +1051,14 @@ async def test_when_uses_native_request_and_original_model_action() -> None:
     )
     original = {"name": "publish_note", "args": {"note": "original"}, "id": "c-1"}
     changed = {"name": "publish_note", "args": {"note": "changed"}, "id": "c-1"}
+    state = {"messages": [AIMessage(content="", tool_calls=[original])]}
+    graph_runtime = Runtime()
+    middleware.after_model(state, graph_runtime)
     request = SimpleNamespace(
         tool_call=changed,
         tool=object(),
-        state={"messages": [AIMessage(content="", tool_calls=[original])]},
-        runtime=Runtime(),
+        state=state,
+        runtime=graph_runtime,
     )
     assert middleware._config_for(request) is not None
     assert seen[0].tool_call["args"] == original["args"]
@@ -1108,11 +1111,77 @@ def test_when_uses_model_step_state_before_tool_step_changes() -> None:
         "messages": [AIMessage(content="", tool_calls=[call])],
         "approval_needed": True,
     }
-    middleware.after_model(state, Runtime())
+    graph_runtime = Runtime()
+    middleware.after_model(state, graph_runtime)
     request = SimpleNamespace(
         tool_call=call,
         state={**state, "approval_needed": False},
-        runtime=None,
+        runtime=graph_runtime,
+    )
+    assert middleware._config_for(request) is not None
+
+
+def test_when_snapshots_are_isolated_for_interleaved_graph_runs() -> None:
+    from types import SimpleNamespace
+
+    from langgraph.runtime import Runtime
+
+    from temporalio.deepagents._approvals import (
+        _ApprovalScope,
+        _PerCallApprovalMiddleware,
+    )
+
+    middleware = _PerCallApprovalMiddleware(
+        _ApprovalScope(_never),
+        interrupt_on={
+            "publish_note": {
+                "allowed_decisions": ["approve"],
+                "when": lambda req: req.state["approval_needed"],
+            }
+        },
+    )
+    call = {"name": "publish_note", "args": {"note": "x"}, "id": "p-1"}
+    run_a, run_b = Runtime(), Runtime()
+    state_a = {
+        "messages": [AIMessage(content="", tool_calls=[call])],
+        "approval_needed": True,
+    }
+    state_b = {
+        "messages": [AIMessage(content="", tool_calls=[call])],
+        "approval_needed": False,
+    }
+    middleware.after_model(state_a, run_a)
+    middleware.after_model(state_b, run_b)
+    request_a = SimpleNamespace(tool_call=call, state=state_a, runtime=run_a)
+    request_b = SimpleNamespace(tool_call=call, state=state_b, runtime=run_b)
+    assert middleware._config_for(request_a) is not None
+    assert middleware._config_for(request_b) is None
+
+
+def test_guarded_call_without_model_snapshot_requires_approval() -> None:
+    from types import SimpleNamespace
+
+    from langgraph.runtime import Runtime
+
+    from temporalio.deepagents._approvals import (
+        _ApprovalScope,
+        _PerCallApprovalMiddleware,
+    )
+
+    middleware = _PerCallApprovalMiddleware(
+        _ApprovalScope(_never),
+        interrupt_on={
+            "publish_note": {
+                "allowed_decisions": ["approve"],
+                "when": lambda req: False,
+            }
+        },
+    )
+    call = {"name": "publish_note", "args": {"note": "x"}, "id": "p-1"}
+    request = SimpleNamespace(
+        tool_call=call,
+        state={"messages": [AIMessage(content="", tool_calls=[call])]},
+        runtime=Runtime(),
     )
     assert middleware._config_for(request) is not None
 
