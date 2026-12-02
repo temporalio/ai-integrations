@@ -44,9 +44,11 @@ This package depends on the deterministic ADK `platform` seams
 (`WithTimeProvider`, `WithUUIDProvider`, `WithTaskRunner`), `tool/toolutils.PackTool`,
 and the `model.NewLLM` registry lookup from upstream `google.golang.org/adk/v2`
 (the registry itself stays application-owned; this package never registers into it).
-The minimum supported ADK version is v2.6.0. This package requires Go 1.26.10+
-so the latest-dependency checks can also run ADK v2.7.0. The replay-safe telemetry
-gate composes `workflow.IsReadOnly`.
+This package requires Go 1.26.10+ and supports ADK v2.6.0 through v2.8.x.
+Nightly checks use the latest v2.8 patch because v2.9.0 added a required
+`Capabilities` method to `model.LLM`. [ADK interface change](https://github.com/google/adk-go/pull/2492)
+
+The replay-safe telemetry gate composes `workflow.IsReadOnly`.
 
 ADK's agent loop runs in your Workflow, so an ADK release can change what a
 History replays into. Treat an ADK upgrade as a Workflow code change: let open
