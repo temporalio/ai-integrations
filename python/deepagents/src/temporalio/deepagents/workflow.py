@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import dataclasses
+import hashlib
 import importlib
 import json
 import warnings
@@ -38,7 +39,7 @@ _CONTINUE_INPUT_UNSET = object()
 
 # Patch id for naming overlapping model Activities by the call they answer (see
 # _model_activity_id). Runs recorded before it use the SDK's sequence ids.
-_CALL_IDENTITY_PATCH = "deepagents.parallel-model-call-ids"
+_CALL_IDENTITY_PATCH = "deepagents.parallel-model-call-lanes"
 
 
 @dataclasses.dataclass
@@ -238,7 +239,14 @@ def _model_activity_id(
         state.named = workflow.patched(_CALL_IDENTITY_PATCH)
     if not state.named:
         return None
-    return f"deepagents.model:{lane}:{position}"
+    activity_id = f"deepagents.model:{lane}:{position}"
+    if len(activity_id.encode("utf-8")) > 200:
+        # Tool-call ids are provider-supplied; a deep path can exceed the
+        # server's Activity id limit. Hash only the lane, keeping the ordinal
+        # readable and the result stable across replay and Workflow Reset.
+        lane = hashlib.sha256(lane.encode("utf-8")).hexdigest()[:32]
+        activity_id = f"deepagents.model:{lane}:{position}"
+    return activity_id
 
 
 async def call_model(

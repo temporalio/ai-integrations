@@ -13,6 +13,8 @@ model call went through an activity.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import uuid
 from pathlib import Path
@@ -155,7 +157,7 @@ _LANES_SUBAGENTS = {"customers": ("b", "b"), "identical": ("b", "b")}
 REPLAY_MAJOR = 0
 _HISTORIES = Path(__file__).parent / "histories" / f"{REPLAY_MAJOR}.x"
 _LANES_HISTORY = _HISTORIES / "parallel_subagents_sequence_ids.json"
-_PATCH_ID = "deepagents.parallel-model-call-ids"
+_PATCH_ID = "deepagents.parallel-model-call-lanes"
 
 
 def _lanes_provider(task_text: str = "different") -> Any:
@@ -432,7 +434,7 @@ async def test_sequential_model_calls_keep_sequence_ids(
 
 @pytest.mark.asyncio
 async def test_sequence_id_history_still_replays() -> None:
-    """A history recorded before ``deepagents.parallel-model-call-ids`` replays.
+    """A history recorded before ``deepagents.parallel-model-call-lanes`` replays.
 
     Fixture provenance: ``ParallelLanesWorkflow`` run on a local dev server with
     ai-integrations ``main`` at 63d7aec, whose model Activities all have
@@ -845,3 +847,24 @@ def test_model_activity_id_names_overlapping_calls_by_lane_position(
     # A run recorded before the patch keeps sequence ids.
     state = da_workflow._ModelDispatches(in_flight=1, named=False)
     assert da_workflow._model_activity_id(state, {}) is None
+
+
+def test_deep_lane_activity_id_is_bounded_and_stable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from temporalio.deepagents import workflow as da_workflow
+
+    lane = json.dumps(["agent", *["provider-call-id-" * 8] * 4], separators=(",", ":"))
+    monkeypatch.setattr(da_workflow, "_call_lane", lambda: lane)
+    state = da_workflow._ModelDispatches(in_flight=1, named=True)
+    expected = f"deepagents.model:{hashlib.sha256(lane.encode()).hexdigest()[:32]}:1"
+    activity_id = da_workflow._model_activity_id(state, {})
+    assert activity_id == expected
+    assert activity_id is not None
+    assert len(activity_id.encode("utf-8")) <= 200
+    assert (
+        da_workflow._model_activity_id(
+            da_workflow._ModelDispatches(in_flight=1, named=True), {}
+        )
+        == expected
+    )
