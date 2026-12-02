@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextvars
 import importlib
 import inspect
+import json
 from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
 from functools import wraps
@@ -126,18 +127,46 @@ class _PerCallApprovalMiddleware(HumanInTheLoopMiddleware):
     # hooks only refuse a guarded structured-output call (see _refuse_...).
     def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
         """Refuse a guarded structured-output call: it never reaches a tool call."""
+        self._snapshot_conditions(state, runtime)
         _refuse_guarded_structured_output(self, state, runtime)
         return None
 
     async def aafter_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
         """Refuse a guarded structured-output call: it never reaches a tool call."""
+        self._snapshot_conditions(state, runtime)
         _refuse_guarded_structured_output(self, state, runtime)
         return None
 
     def __init__(self, scope: _ApprovalScope, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._scope = scope
+        self._when_by_call: dict[tuple[str, str, str], bool] = {}
+        self._structured_output_names: set[str] = set()
         scope._uninstalled.add(self)
+
+    @staticmethod
+    def _call_key(call: Mapping[str, Any]) -> tuple[str, str, str]:
+        return (
+            call.get("id") or "",
+            call["name"],
+            json.dumps(call.get("args"), sort_keys=True, default=str),
+        )
+
+    def _snapshot_conditions(self, state: Any, runtime: Any) -> None:
+        """Evaluate `when` against the model result before later state changes."""
+        self._when_by_call.clear()
+        messages = state.get("messages") or ()
+        last_ai = next(
+            (m for m in reversed(messages) if isinstance(m, AIMessage)), None
+        )
+        if last_ai is None:
+            return
+        for call in getattr(last_ai, "tool_calls", None) or ():
+            config = self.interrupt_on.get(call["name"])
+            if config is not None:
+                self._when_by_call[self._call_key(call)] = self._should_interrupt(
+                    call, config, state, runtime
+                )
 
     @staticmethod
     def _original_call(request: Any) -> Any:
@@ -145,7 +174,10 @@ class _PerCallApprovalMiddleware(HumanInTheLoopMiddleware):
         for message in reversed(request.state.get("messages", ())):
             if isinstance(message, AIMessage):
                 for call in message.tool_calls:
-                    if call.get("id") == request.tool_call.get("id"):
+                    if (call.get("id"), call.get("name")) == (
+                        request.tool_call.get("id"),
+                        request.tool_call.get("name"),
+                    ):
                         return call
                 break
         return request.tool_call
@@ -155,9 +187,13 @@ class _PerCallApprovalMiddleware(HumanInTheLoopMiddleware):
         config = self.interrupt_on.get(self._original_call(request)["name"])
         if config is None:
             return None
-        if not self._should_interrupt(
-            self._original_call(request), config, request.state, _graph_runtime(request)
-        ):
+        call = self._original_call(request)
+        should_interrupt = self._when_by_call.get(self._call_key(call))
+        if should_interrupt is None:
+            should_interrupt = self._should_interrupt(
+                call, config, request.state, _graph_runtime(request)
+            )
+        if not should_interrupt:
             return None
         return config
 
@@ -295,6 +331,8 @@ def _refuse_guarded_structured_output(
     }
     for call in getattr(messages[last_ai], "tool_calls", None) or ():
         if (call.get("id"), call.get("name")) not in answered:
+            continue
+        if call["name"] not in middleware._structured_output_names:
             continue
         config = middleware.interrupt_on.get(call["name"])
         if config is not None and middleware._should_interrupt(
@@ -476,6 +514,9 @@ def _install_create_agent_guard(
                 raise ValueError("approval_handler found more than one approval gate")
             if gates:
                 gate = gates[0]
+                gate._structured_output_names = _structured_output_tool_names(
+                    kwargs.get("response_format")
+                )
                 # This is the first tool wrapper, including ahead of the
                 # filesystem wrapper and profile-provided retry middleware.
                 # Invalid decisions then cannot become retry tool messages.

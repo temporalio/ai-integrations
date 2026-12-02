@@ -908,6 +908,7 @@ async def test_guarded_structured_output_chosen_at_run_time_is_refused() -> None
     middleware = _PerCallApprovalMiddleware(
         _ApprovalScope(_never), interrupt_on={"Answer": True}
     )
+    middleware._structured_output_names = {"Answer"}
     call = {"name": "Answer", "args": {"text": "hi"}, "id": "a-1"}
     state: dict[str, Any] = {
         # LangChain answers the structured-output call with a tool message in
@@ -941,6 +942,7 @@ async def test_guarded_tool_next_to_unguarded_structured_output_is_not_refused()
     middleware = _PerCallApprovalMiddleware(
         _ApprovalScope(_never), interrupt_on={"publish_note": True}
     )
+    middleware._structured_output_names = {"Answer"}
     answer = {"name": "Answer", "args": {"text": "hi"}, "id": "a-1"}
     publish = {"name": "publish_note", "args": {"note": "x"}, "id": "p-1"}
     state: dict[str, Any] = {
@@ -955,6 +957,7 @@ async def test_guarded_tool_next_to_unguarded_structured_output_is_not_refused()
     guarded_answer = _PerCallApprovalMiddleware(
         _ApprovalScope(_never), interrupt_on={"Answer": True, "publish_note": True}
     )
+    guarded_answer._structured_output_names = {"Answer"}
     with pytest.raises(ValueError, match="structured-output tool 'Answer'"):
         await guarded_answer.aafter_model(state, None)
 
@@ -969,6 +972,7 @@ def test_guarded_structured_output_is_refused_on_the_sync_path_too() -> None:
     middleware = _PerCallApprovalMiddleware(
         _ApprovalScope(_never), interrupt_on={"Answer": True}
     )
+    middleware._structured_output_names = {"Answer"}
     call = {"name": "Answer", "args": {"text": "hi"}, "id": "a-1"}
     state: dict[str, Any] = {
         "messages": [
@@ -981,6 +985,27 @@ def test_guarded_structured_output_is_refused_on_the_sync_path_too() -> None:
         middleware.after_model(state, None)
     unanswered = {"messages": state["messages"][:1], "structured_response": None}
     assert middleware.after_model(unanswered, None) is None
+
+
+@pytest.mark.asyncio
+async def test_ordinary_tool_message_is_not_structured_output() -> None:
+    """A model middleware may add an ordinary tool result in the model step."""
+    from temporalio.deepagents._approvals import (
+        _ApprovalScope,
+        _PerCallApprovalMiddleware,
+    )
+
+    middleware = _PerCallApprovalMiddleware(
+        _ApprovalScope(_never), interrupt_on={"publish_note": True}
+    )
+    call = {"name": "publish_note", "args": {"note": "x"}, "id": "p-1"}
+    state = {
+        "messages": [
+            AIMessage(content="", tool_calls=[call]),
+            ToolMessage(content="done", tool_call_id="p-1", name="publish_note"),
+        ]
+    }
+    assert await middleware.aafter_model(state, None) is None
 
 
 class _ExecutingMiddleware(AgentMiddleware):
@@ -1035,6 +1060,61 @@ async def test_when_uses_native_request_and_original_model_action() -> None:
     assert middleware._config_for(request) is not None
     assert seen[0].tool_call["args"] == original["args"]
     assert seen[0].tool is None
+
+
+def test_original_call_matches_name_when_model_reuses_an_id() -> None:
+    from types import SimpleNamespace
+
+    from temporalio.deepagents._approvals import (
+        _ApprovalScope,
+        _PerCallApprovalMiddleware,
+    )
+
+    middleware = _PerCallApprovalMiddleware(
+        _ApprovalScope(_never), interrupt_on={"publish_note": True}
+    )
+    other = {"name": "read_note", "args": {}, "id": "same"}
+    publish = {"name": "publish_note", "args": {"note": "x"}, "id": "same"}
+    request = SimpleNamespace(
+        tool_call=publish,
+        state={"messages": [AIMessage(content="", tool_calls=[other, publish])]},
+        runtime=None,
+    )
+    assert middleware._original_call(request)["name"] == "publish_note"
+    assert middleware._config_for(request) is not None
+
+
+def test_when_uses_model_step_state_before_tool_step_changes() -> None:
+    from types import SimpleNamespace
+
+    from langgraph.runtime import Runtime
+
+    from temporalio.deepagents._approvals import (
+        _ApprovalScope,
+        _PerCallApprovalMiddleware,
+    )
+
+    middleware = _PerCallApprovalMiddleware(
+        _ApprovalScope(_never),
+        interrupt_on={
+            "publish_note": {
+                "allowed_decisions": ["approve"],
+                "when": lambda req: req.state["approval_needed"],
+            }
+        },
+    )
+    call = {"name": "publish_note", "args": {"note": "x"}, "id": "p-1"}
+    state = {
+        "messages": [AIMessage(content="", tool_calls=[call])],
+        "approval_needed": True,
+    }
+    middleware.after_model(state, Runtime())
+    request = SimpleNamespace(
+        tool_call=call,
+        state={**state, "approval_needed": False},
+        runtime=None,
+    )
+    assert middleware._config_for(request) is not None
 
 
 def test_profile_tool_wrapper_cannot_bypass_approval(monkeypatch: Any) -> None:
@@ -1376,6 +1456,7 @@ async def test_guarded_structured_output_that_fails_validation_is_refused() -> N
     middleware = _PerCallApprovalMiddleware(
         _ApprovalScope(_never), interrupt_on={"Answer": True}
     )
+    middleware._structured_output_names = {"Answer"}
     call = {"name": "Answer", "args": {"wrong": 1}, "id": "a-1"}
     state: dict[str, Any] = {
         "messages": [
