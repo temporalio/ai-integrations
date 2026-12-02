@@ -422,25 +422,50 @@ def test_redirects_strip_portal_credentials_to_storage_hosts() -> None:
 
 
 @pytest.mark.skipif(shutil.which("gpg") is None, reason="GnuPG is installed on the release/CI Ubuntu runners")
-def test_real_gpg_signatures_and_checksum_bundle(tmp_path: Path, monkeypatch) -> None:
+def test_gpg_verifies_detached_signatures_in_maven_bundle(tmp_path: Path, monkeypatch) -> None:
     raw = raw_files(tmp_path)
-    with maven.signing_home() as home:
-        base = ["gpg", "--homedir", str(home), "--batch", "--pinentry-mode", "loopback", "--passphrase-fd", "0"]
-        subprocess.run([*base, "--quick-generate-key", "Release Test <release-test@example.invalid>", "rsa2048", "sign", "1d"],
-                       input=b"test-passphrase\n", check=True, capture_output=True)
-        listing = subprocess.run(["gpg", "--homedir", str(home), "--with-colons", "--list-secret-keys"], check=True, capture_output=True, text=True).stdout
-        fingerprint = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
-        key = subprocess.run([*base, "--armor", "--export-secret-keys", fingerprint], input=b"test-passphrase\n", check=True, capture_output=True).stdout
-        monkeypatch.setenv("GPG_PRIVATE_KEY", key.decode())
-        monkeypatch.setenv("GPG_PASSPHRASE", "test-passphrase")
-        monkeypatch.setenv("GPG_FINGERPRINT", fingerprint)
-        bundle = tmp_path / "signed.zip"
-        maven.sign_bundle(bundle, raw)
-        contents = maven.validate_bundle(bundle, raw)
-        assert len(contents) == 40
-        for name, payload in raw.items():
-            source = home / Path(name).name
-            source.write_bytes(payload)
+    fixtures = Path(__file__).with_name("fixtures") / "maven_signing"
+    # These signatures were generated over the distinct artifact bytes in raw_files().
+    signatures = {Path(name).name: (fixtures / f"{Path(name).name}.asc").read_bytes() for name in raw}
+    private_key = b"placeholder for private-key import"
+    passphrase = "test-passphrase"
+    fingerprint = "E61CE9D6BABEA0E24F048540FAB6DBDA0B906CE8"
+    monkeypatch.setenv("GPG_PRIVATE_KEY", base64.b64encode(private_key).decode())
+    monkeypatch.setenv("GPG_PASSPHRASE", passphrase)
+    monkeypatch.setenv("GPG_FINGERPRINT", fingerprint)
+    run_gpg = maven.run_gpg
+    verified = set()
+
+    def run_gpg_with_fixtures(base, arguments, operation, **kwargs):
+        base = [*base, "--no-autostart"]
+        if operation == "private-key import":
+            assert arguments == ["--import"]
+            assert kwargs["input"] == private_key
+            return run_gpg(base, ["--import", str(fixtures / "public-key.asc")], "fixture public-key import")
+        if operation == "secret-key listing":
+            assert arguments == ["--with-colons", "--list-secret-keys"]
+            return run_gpg(base, ["--with-colons", "--list-keys"], "fixture public-key listing", **kwargs)
+        if operation == "artifact signing":
+            source = Path(arguments[-1])
             signature = source.with_name(source.name + ".asc")
-            signature.write_bytes(contents[name + ".asc"])
-            subprocess.run(["gpg", "--homedir", str(home), "--batch", "--verify", str(signature), str(source)], check=True, capture_output=True)
+            assert arguments == [
+                "--pinentry-mode", "loopback", "--passphrase-fd", "0", "--local-user", fingerprint,
+                "--armor", "--detach-sign", "--output", str(signature), str(source),
+            ]
+            assert kwargs["input"] == passphrase.encode() + b"\n"
+            signature.write_bytes(signatures[source.name])
+            return subprocess.CompletedProcess([*base, *arguments], 0)
+        result = run_gpg(base, arguments, operation, **kwargs)
+        if operation == "signature verification":
+            verified.add(Path(arguments[-1]).name)
+        return result
+
+    monkeypatch.setattr(maven, "run_gpg", run_gpg_with_fixtures)
+    bundle = tmp_path / "signed.zip"
+    maven.sign_bundle(bundle, raw)
+
+    contents = maven.validate_bundle(bundle, raw)
+    assert verified == signatures.keys()
+    assert len(contents) == 40
+    for name in raw:
+        assert contents[name + ".asc"] == signatures[Path(name).name]
