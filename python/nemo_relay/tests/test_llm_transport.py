@@ -166,6 +166,103 @@ async def test_an_intercept_can_answer_without_the_endpoint() -> None:
     assert seen == []
 
 
+def _add_policy_message(_name: str, request: Any, annotated: Any) -> Any:
+    annotated.messages = [
+        *annotated.messages,
+        {"role": "user", "content": "answer in one word"},
+    ]
+    return nemo_relay.LLMRequestInterceptOutcome(request, annotated)
+
+
+async def test_a_request_intercept_can_rewrite_the_normalized_request() -> None:
+    seen: list[httpx2.Request] = []
+    client = _client(seen)
+    intercepts.register_llm_request("test-rewrite", 1, False, _add_policy_message)
+    try:
+        await _chat(client, temperature=0.2)
+    finally:
+        intercepts.deregister_llm_request("test-rewrite")
+    body = json.loads(seen[0].content)
+    assert [m["content"] for m in body["messages"]] == ["hi", "answer in one word"]
+    # What the intercept did not touch goes out as the caller sent it.
+    assert body["model"] == "nvidia/test-model" and body["temperature"] == 0.2
+
+
+def _strip_user(_name: str, request: Any, annotated: Any) -> Any:
+    headers = {k: v for k, v in request.headers.items() if k != "x-user"}
+    headers["x-policy"] = "applied"
+    return nemo_relay.LLMRequestInterceptOutcome(
+        nemo_relay.LLMRequest(headers, request.content), annotated
+    )
+
+
+async def test_a_header_that_a_request_intercept_removes_stays_out() -> None:
+    seen: list[httpx2.Request] = []
+    client = _client(seen)
+    await _chat(client, extra_headers={"x-user": "alice"})
+    intercepts.register_llm_request("test-strip", 1, False, _strip_user)
+    try:
+        await _chat(client, extra_headers={"x-user": "alice"})
+    finally:
+        intercepts.deregister_llm_request("test-strip")
+    plain, stripped = seen
+    assert plain.headers["x-user"] == "alice"
+    assert "x-user" not in stripped.headers
+    assert stripped.headers["x-policy"] == "applied"
+    # Relay never saw the credential, and it still goes out.
+    assert stripped.headers["authorization"] == "Bearer test-key"
+
+
+def _http(seen: list[httpx2.Request]) -> httpx2.AsyncClient:
+    """Return an httpx client on the transport, in front of an endpoint that answers."""
+
+    def upstream(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request)
+        if request.url.path.endswith("/responses"):
+            answer = {"id": "resp_2", "object": "response", "model": "m", "output": []}
+            return httpx2.Response(200, json=answer)
+        return httpx2.Response(200, json=_completion("m", "OK"))
+
+    return httpx2.AsyncClient(
+        transport=RelayHttpxTransport(httpx2.MockTransport(upstream)),
+        base_url="http://nim.test/v1",
+    )
+
+
+async def _answer_null(_name: str, request: Any, _context: Any, next_call: Any) -> None:
+    await next_call(request)
+
+
+async def test_a_null_answer_from_an_intercept_is_what_the_caller_gets() -> None:
+    seen: list[httpx2.Request] = []
+    chat = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    intercepts.register_llm_execution("test-null-answer", 1, _answer_null)
+    try:
+        async with _http(seen) as http:
+            response = await http.post("/chat/completions", json=chat)
+    finally:
+        intercepts.deregister_llm_execution("test-null-answer")
+    # The endpoint answered "OK". The intercept replaced that answer, and null is the
+    # replacement, not a sign to hand the endpoint's answer on.
+    assert len(seen) == 1
+    assert response.status_code == 200 and response.json() is None
+
+
+async def test_a_body_the_codec_cannot_read_still_reaches_the_endpoint(
+    relay_events: RelayEvents,
+) -> None:
+    seen: list[httpx2.Request] = []
+    # The Responses API takes a request with no input. Relay's codec does not.
+    body = {"model": "m", "previous_response_id": "resp_1"}
+    async with _http(seen) as http:
+        response = await http.post("/responses", json=body)
+    assert response.status_code == 200 and response.json()["id"] == "resp_2"
+    assert [json.loads(request.content) for request in seen] == [body]
+    # It is a Relay-managed call all the same.
+    await relay_events.flush()
+    assert len(relay_events.where(category="llm", scope_category="start")) == 1
+
+
 async def test_timeouts_reach_the_inner_transport() -> None:
     seen: list[httpx2.Request] = []
     client = _client(seen, timeout=7.0)

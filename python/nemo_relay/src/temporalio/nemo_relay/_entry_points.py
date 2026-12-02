@@ -6,6 +6,10 @@ the same function, and the interceptor runs it through NeMo Relay.
 a worker that has the activity but not the plugin cannot run a governed call: it fails the task
 as not registered, and Temporal retries it until a worker with the plugin takes it.
 
+A dynamic activity is the exception. It takes every type that its worker does not have by name,
+so a worker without the plugin that has one must not poll the task queue of a governed tool, or
+its dynamic activity must refuse the types that start with :data:`GOVERNED_ACTIVITY_PREFIX`.
+
 Workflow-side code uses this module, so it never imports ``nemo_relay``.
 """
 

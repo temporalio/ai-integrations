@@ -9,19 +9,19 @@ import contextlib
 import json
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable, Generator, Iterator
+from collections.abc import AsyncGenerator, Callable, Generator, Iterator, Sequence
 from datetime import timedelta
 from typing import Any, Literal
 
 import nemo_relay
 import pytest
 from agents import Agent, ModelResponse, Runner, Usage
-from nemo_relay import guardrails, intercepts
+from nemo_relay import guardrails, intercepts, subscribers
 from openai.types.responses import ResponseFunctionToolCall
 
 from temporalio import activity, workflow
 from temporalio.client import Client, WorkflowFailureError, WorkflowHandle
-from temporalio.common import RetryPolicy
+from temporalio.common import RawValue, RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.nemo_relay import (
     APPROVE_TOOL_UPDATE,
@@ -126,7 +126,29 @@ def scan_node(node_id: str) -> str:
     return f"scanned {node_id}"
 
 
-SLOW_ACTIVITIES = (probe_node, scan_node)
+@activity.defn
+async def resume_scan(node_id: str) -> str:
+    """Scan a node in two attempts (test double). The first says how far it got, then fails."""
+    if activity.info().attempt == 1:
+        activity.heartbeat("checkpoint-1")
+        # Long enough for the plugin's timer to heartbeat after that.
+        await asyncio.sleep(1.3)
+        raise RuntimeError("lost the node")
+    return f"resumed {node_id} from {list(activity.info().heartbeat_details)}"
+
+
+SLOW_ACTIVITIES = (probe_node, scan_node, resume_scan)
+
+
+@activity.defn(dynamic=True)
+async def anything_else(args: Sequence[RawValue]) -> str:
+    """Take every activity type its worker has no name for (test double)."""
+    activity_type = activity.info().activity_type
+    # What the README asks of a dynamic activity on a worker without the plugin.
+    if activity_type.startswith("nemo_relay.governed."):
+        raise ApplicationError(f"{activity_type} needs a worker with NeMoRelayPlugin")
+    UNGOVERNED_CALLS.append({"activity_type": activity_type, "args": len(args)})
+    return "handled by the dynamic activity"
 
 
 def _agent(
@@ -186,7 +208,7 @@ class DenialsRaiseWorkflow:
 
 @workflow.defn
 class SlowToolsWorkflow:
-    """Runs an agent whose tools take longer than their heartbeat timeout."""
+    """Runs an agent whose tools have a heartbeat timeout of one second."""
 
     @workflow.run
     async def run(self, prompt: str) -> str:
@@ -199,7 +221,7 @@ class SlowToolsWorkflow:
                     start_to_close_timeout=timedelta(seconds=30),
                     heartbeat_timeout=timedelta(seconds=1),
                 )
-                for fn in SLOW_ACTIVITIES
+                for fn in (*SLOW_ACTIVITIES, open_ticket)
             ],
         )
         result = await Runner.run(agent, prompt)
@@ -1049,6 +1071,65 @@ async def test_a_governed_tool_heartbeats_while_it_runs(
     assert SLOW_ATTEMPTS == [(tool, 1)]
 
 
+async def test_the_plugins_heartbeats_keep_the_details_of_the_activitys_own(
+    client: Client,
+) -> None:
+    model = TestModel.returning_responses(
+        [
+            ResponseBuilders.tool_call(
+                json.dumps({"node_id": "dgx-03"}), "resume_scan"
+            ),
+            ResponseBuilders.output_message("Scanned dgx-03."),
+        ]
+    )
+    async with _started(client, model, SlowToolsWorkflow.run) as handle:
+        assert await handle.result() == "Scanned dgx-03."
+    # A retry starts from the details of the last heartbeat. The timer's heartbeats came
+    # after the activity's own, and they repeated its details.
+    resumed = b"resumed dgx-03 from ['checkpoint-1']"
+    assert resumed in (await _model_inputs(handle))[1]
+
+
+@contextlib.contextmanager
+def _slow_export(
+    matches: Callable[[dict[str, Any]], bool], seconds: float
+) -> Generator[None]:
+    """Register a Relay subscriber that is slow once, at the first event that matches."""
+    slept: list[bool] = []
+
+    def export(event: Any) -> None:
+        if not slept and matches(event.to_dict()):
+            slept.append(True)
+            time.sleep(seconds)
+
+    name = f"test-slow-export-{uuid.uuid4()}"
+    subscribers.register(name, export)
+    try:
+        yield
+    finally:
+        subscribers.deregister(name)
+
+
+def _is_tool_end(event: dict[str, Any]) -> bool:
+    return event.get("category") == "tool" and event.get("scope_category") == "end"
+
+
+async def test_a_slow_export_does_not_make_temporal_run_the_tool_again(
+    client: Client,
+) -> None:
+    TICKET_CALLS.clear()
+    # The activity waits for Relay to export its events before it completes. Here that takes
+    # longer than the tool's heartbeat timeout, once.
+    with _slow_export(_is_tool_end, SLOW_SECONDS):
+        async with _started(
+            client, _ticket_then("Opened TCK-1."), SlowToolsWorkflow.run
+        ) as handle:
+            assert await handle.result() == "Opened TCK-1."
+    # The ticket was open when the wait began. Had the heartbeats stopped there, Temporal
+    # would have timed the attempt out and opened a second ticket.
+    assert TICKET_CALLS == [P0_ARGS]
+
+
 async def _failed_attempt(handle: WorkflowHandle[Any, Any]) -> tuple[str, str]:
     """Wait for an activity attempt to fail. Return the activity type and the failure."""
     for _ in range(200):
@@ -1060,9 +1141,21 @@ async def _failed_attempt(handle: WorkflowHandle[Any, Any]) -> tuple[str, str]:
     raise AssertionError("no activity attempt failed")
 
 
+@pytest.mark.parametrize(
+    ("before_rollout_activities", "refusal"),
+    [
+        ([open_ticket_without_relay], "is not registered on this worker"),
+        # A dynamic activity takes every type, so it has to refuse the governed ones itself.
+        (
+            [open_ticket_without_relay, anything_else],
+            "needs a worker with NeMoRelayPlugin",
+        ),
+    ],
+    ids=["named-activity", "dynamic-activity-that-refuses"],
+)
 @pytest.mark.usefixtures("p0_guardrail")
 async def test_a_worker_without_the_plugin_cannot_run_a_governed_call(
-    client: Client,
+    client: Client, before_rollout_activities: list[Any], refusal: str
 ) -> None:
     UNGOVERNED_CALLS.clear()
     plugged = _client_with_plugins(client, _ticket_then("Opened TCK-1 for dgx-03."))
@@ -1087,12 +1180,12 @@ async def test_a_worker_without_the_plugin_cannot_run_a_governed_call(
         async with Worker(
             before_rollout,
             task_queue=tools_task_queue,
-            activities=[open_ticket_without_relay],
+            activities=before_rollout_activities,
             max_concurrent_activity_task_polls=1,
         ):
             activity_type, failure = await _failed_attempt(handle)
             assert activity_type == GOVERNED_OPEN_TICKET
-            assert "is not registered on this worker" in failure
+            assert refusal in failure
             assert UNGOVERNED_CALLS == []
             # A worker with the plugin joins. The two poll the task queue together, and
             # Temporal retries the task until that worker takes it.

@@ -127,7 +127,9 @@ def governed_activity_as_tool(
 
     The tool call is scheduled on the activity's governed entry point, the activity type
     ``nemo_relay.governed.<activity name>``. Only a worker that has the plugin registers that type
-    (see :mod:`._entry_points`), so no worker runs the call without NeMo Relay's guardrails.
+    (see :mod:`._entry_points`), so a worker that has only the activity cannot run the call
+    without NeMo Relay's guardrails. A worker without the plugin that has a dynamic activity
+    still can: keep it off the tool's task queue, which ``task_queue`` sets.
 
     When a guardrail built with :func:`~._policy.requires_temporal_approval` rejects the tool
     call, the workflow records a :class:`~._approvals.PendingToolApproval`, exposes it through

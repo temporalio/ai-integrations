@@ -222,8 +222,9 @@ Otherwise a person is asked about a call that is rejected after the approval.
   runs the same function through Relay. A governed tool call is scheduled on that type. A Worker
   that has the Activity but not the plugin fails the task as not registered, and Temporal retries
   it until a Worker with the plugin takes it. So during a rollout the call waits. It does not run
-  without its guardrails. The Worker that runs the Workflow needs the plugin too: without it the
-  tool starts no Activity and the Workflow Task fails.
+  without its guardrails, unless that Worker has a dynamic Activity (see [Limits](#limits)). The
+  Worker that runs the Workflow needs the plugin too: without it the tool starts no Activity and
+  the Workflow Task fails.
 - **Errors keep their type.** Relay turns an exception raised inside a managed call into a
   `RuntimeError`. The plugin raises the Activity's original exception again, so a non-retryable
   `ApplicationError` stays non-retryable. Only a guardrail rejection becomes
@@ -233,6 +234,10 @@ Otherwise a person is asked about a call that is rejected after the approval.
 - **A model answer comes back only when Relay is done with it.** An HTTP error from the endpoint
   reaches the OpenAI SDK as it came. If Relay fails after the endpoint answered, for example in an
   execution intercept, the call fails with that error and the answer is not returned.
+- **Relay's intercepts change a model call.** A request intercept gets the normalized request and
+  can rewrite it. A header that it removes does not reach the endpoint. Relay never sees the
+  credential headers, and they always go out. The caller gets the result Relay returns, also when
+  an execution intercept replaced the endpoint's answer.
 - **Tool arguments get their names.** An Activity gets positional arguments. The plugin binds them
   to parameter names before it hands them to Relay, so a guardrail sees
   `{"node_id": ..., "priority": ...}`. The arguments that `*args` takes are bound to its name as a
@@ -244,7 +249,10 @@ Otherwise a person is asked about a call that is rejected after the approval.
   non-retryable `ApplicationError` of type `RelayRewriteUnsupported`. An execution intercept can
   answer for the tool or change its result, and the Activity returns what Relay returns.
 - **A governed tool heartbeats on a timer.** When the tool has a `heartbeat_timeout`, the plugin
-  sends a heartbeat at half of it while the guardrails, Relay's intercepts and the Activity run.
+  sends a heartbeat at half of it while the guardrails, Relay's intercepts and the Activity run,
+  and during the flush of Relay's events that ends every Activity. For any other Activity with a
+  `heartbeat_timeout` the plugin heartbeats during that flush only. Its heartbeats repeat the
+  details of the Activity's own last heartbeat, so a retry still finds them.
 - **A decision covers one tool call.** The Workflow records it under the tool call's id, and the
   guardrail allows only that call, the retries of its Activity included. The same call made again
   waits for its own decision, whether the first one was approved or denied.
@@ -266,7 +274,9 @@ Otherwise a person is asked about a call that is rejected after the approval.
   top-level `Agent` scope, and under the run's root that is an Activity.
 - The run has no scope of its own. Activity scopes are siblings under the root.
 - The transport manages `chat/completions` and `responses` calls that do not stream. Streaming
-  calls and other requests pass through to the endpoint without Relay.
+  calls and other requests pass through to the endpoint without Relay. A request body that
+  Relay's codec cannot read, such as a Responses request with no `input`, goes through Relay
+  without the normalized request.
 - Signals, Updates and Nexus operations do not carry the context. On the Client only
   `start_workflow` sends the caller's context.
 - A Query needs a running Worker, so `tool_approvals` and guardrails built with
@@ -279,6 +289,12 @@ Otherwise a person is asked about a call that is rejected after the approval.
   first attempt, before anyone is asked.
 - A governed entry point exists for the Activities a Worker has when `NeMoRelayPlugin` configures
   it. An Activity that a later plugin adds has none, and neither does a dynamic Activity.
+- A dynamic Activity takes every Activity type that its Worker does not have by name, the
+  governed ones too. A Worker without the plugin that has a dynamic Activity would run a governed
+  tool call in it, with no guardrail. Keep such a Worker off the Task Queue of a governed tool:
+  `governed_activity_as_tool(fn, task_queue=...)` puts the tool on a Task Queue of its own, which
+  only Workers with the plugin should poll. Or make the dynamic Activity refuse the types that
+  start with `nemo_relay.governed.`.
 - Relay has one plugin host in a process. A second `NeMoRelayPlugin` with a Relay configuration
   of its own cannot run a Worker in the same process while the first one's host is active: Relay
   refuses the second activation, and that Worker's `run()` raises. To own the host yourself,

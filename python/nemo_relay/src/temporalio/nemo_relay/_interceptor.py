@@ -17,6 +17,7 @@ framework: any activity gets the context, whichever plugin started it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import inspect
 import json
@@ -410,6 +411,30 @@ def unbind_activity_args(
     return [*rebuilt, *rest]
 
 
+class _ActivityOutbound(temporalio.worker.ActivityOutboundInterceptor):
+    """Keeps the details of the activity's last heartbeat for the plugin's own heartbeats.
+
+    A retry of an activity starts from the details of its last heartbeat. A heartbeat from the
+    plugin's timer with no details would take them away.
+    """
+
+    def __init__(self, next: temporalio.worker.ActivityOutboundInterceptor) -> None:
+        super().__init__(next)
+        self._details: Sequence[Any] | None = None
+
+    def heartbeat(self, *details: Any) -> None:
+        self._details = details
+        super().heartbeat(*details)
+
+    def beat(self) -> None:
+        """Send a heartbeat with the details the activity last recorded."""
+        details = self._details
+        if details is None:
+            # The activity has sent none in this attempt, so the last attempt's still count.
+            details = temporalio.activity.info().heartbeat_details
+        super().heartbeat(*details)
+
+
 class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
     def __init__(
         self,
@@ -418,19 +443,23 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
     ) -> None:
         super().__init__(next)
         self._config = config
-        self._outbound: temporalio.worker.ActivityOutboundInterceptor | None = None
+        self._outbound: _ActivityOutbound | None = None
 
     def init(self, outbound: temporalio.worker.ActivityOutboundInterceptor) -> None:
-        self._outbound = outbound
-        super().init(outbound)
+        self._outbound = _ActivityOutbound(outbound)
+        super().init(self._outbound)
 
     @contextmanager
-    def _heartbeating(self) -> Generator[None]:
+    def _heartbeating(self, *, now: bool = False) -> Generator[None]:
         """Heartbeat at half the activity's heartbeat timeout while the block runs.
 
-        The guardrails, the approval lookup and Relay's intercepts run before the activity's own
-        code, which cannot heartbeat for them. The beats come from a timer, so a slow tool is
-        not mistaken for a lost worker.
+        The plugin's own work takes time that the activity's code cannot heartbeat for: the
+        guardrails, the approval lookup and Relay's intercepts before it, and the flush after
+        it. The beats come from a timer, so slow work is not mistaken for a lost worker.
+
+        Args:
+            now: Also heartbeat at once. The activity's own last heartbeat can be almost a
+                whole timeout old.
         """
         timeout = temporalio.activity.info().heartbeat_timeout
         outbound = self._outbound
@@ -443,8 +472,10 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
                 await asyncio.sleep(interval)
                 # Not temporalio.activity.heartbeat: while a sync activity runs on its
                 # executor, that call waits for this event loop.
-                outbound.heartbeat()
+                outbound.beat()
 
+        if now:
+            outbound.beat()
         task = asyncio.create_task(beat(timeout.total_seconds() / 2))
         try:
             yield
@@ -489,17 +520,28 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
             )
             else nemo_relay.ScopeType.Function
         )
-        try:
-            with nemo_relay.use_scope_stack(stack):
-                with scope.scope(
-                    f"RunActivity:{info.activity_type}", scope_type, metadata=metadata
-                ):
-                    if tool is None:
-                        return await super().execute_activity(input)
-                    return await self._execute_governed_tool(input, tool)
-        finally:
-            if self._config._flush_on_activity_end:
-                await subscribers.flush_async()
+        # A governed tool heartbeats on a timer for the whole attempt. Any other activity
+        # heartbeats for itself, so for it the timer covers only the flush at the end. A slow
+        # exporter must not let the heartbeat timeout pass after the activity's work is done:
+        # Temporal would run that work again.
+        with contextlib.ExitStack() as heartbeats:
+            if governed:
+                heartbeats.enter_context(self._heartbeating())
+            try:
+                with nemo_relay.use_scope_stack(stack):
+                    with scope.scope(
+                        f"RunActivity:{info.activity_type}",
+                        scope_type,
+                        metadata=metadata,
+                    ):
+                        if tool is None:
+                            return await super().execute_activity(input)
+                        return await self._execute_governed_tool(input, tool)
+            finally:
+                if self._config._flush_on_activity_end:
+                    if not governed:
+                        heartbeats.enter_context(self._heartbeating(now=True))
+                    await subscribers.flush_async()
 
     async def _execute_governed_tool(
         self, input: temporalio.worker.ExecuteActivityInput, tool: dict[str, Any]
@@ -549,7 +591,7 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
 
         # An approval covers one tool call, so a guardrail built with requires_temporal_approval
         # has to know which call it is asked about. It records on the call that it rejected it.
-        with self._heartbeating(), governed_call(tool_call_id, attempt_kind) as call:
+        with governed_call(tool_call_id, attempt_kind) as call:
             try:
                 outcome = await tools.execute(
                     tool_name,

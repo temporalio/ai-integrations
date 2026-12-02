@@ -84,7 +84,8 @@ class NeMoRelayPlugin(SimplePlugin):
 
     For each activity of the worker it also registers the activity type that a governed tool call
     is scheduled on, ``nemo_relay.governed.<activity name>`` (see :mod:`._entry_points`). A worker
-    that does not have the plugin does not have that type, so it cannot run a governed call.
+    that does not have the plugin does not have that type, so it cannot run a governed call,
+    unless it has a dynamic activity, which takes every type.
 
     Compose it after any OpenTelemetry plugin and before the agent framework's plugin
     (``OpenAIAgentsPlugin``, ``LangGraphPlugin``)::

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from datetime import timedelta
 from typing import Any
 
 import nemo_relay
 import pytest
-from nemo_relay import scope
+from nemo_relay import scope, subscribers
 
 from temporalio import activity, workflow
 from temporalio.client import Client
@@ -29,6 +30,27 @@ async def relay_context() -> dict[str, Any]:
         "traceparent": ctx.traceparent,
         "tracestate": ctx.tracestate,
     }
+
+
+ATTEMPTS: list[int] = []
+
+
+@activity.defn
+async def count_attempt() -> int:
+    """Record the attempt (test double). It sends no heartbeat."""
+    ATTEMPTS.append(activity.info().attempt)
+    return activity.info().attempt
+
+
+@workflow.defn
+class HeartbeatTimeoutWorkflow:
+    @workflow.run
+    async def run(self) -> int:
+        return await workflow.execute_activity(
+            count_attempt,
+            start_to_close_timeout=timedelta(seconds=30),
+            heartbeat_timeout=timedelta(seconds=1),
+        )
 
 
 @workflow.defn
@@ -223,6 +245,45 @@ async def test_the_callers_w3c_trace_reaches_every_activity(client: Client) -> N
     assert {step["root"] for step in steps} == {inherited.root_uuid}
     assert {step["traceparent"].split("-")[1] for step in steps} == {trace_id}
     assert {step["tracestate"] for step in steps} == {"vendor=value"}
+
+
+async def test_a_slow_export_does_not_time_out_an_activity_that_is_done(
+    client: Client,
+) -> None:
+    ATTEMPTS.clear()
+    slept: list[bool] = []
+
+    def export(event: Any) -> None:
+        fields = event.to_dict()
+        if (
+            not slept
+            and fields.get("name") == "RunActivity:count_attempt"
+            and fields.get("scope_category") == "end"
+        ):
+            slept.append(True)
+            time.sleep(2.5)
+
+    plugged = _plugged(client)
+    task_queue = f"ctx-{uuid.uuid4()}"
+    name = f"test-slow-export-{uuid.uuid4()}"
+    subscribers.register(name, export)
+    try:
+        async with Worker(
+            plugged,
+            task_queue=task_queue,
+            workflows=[HeartbeatTimeoutWorkflow],
+            activities=[count_attempt],
+        ):
+            result = await plugged.execute_workflow(
+                HeartbeatTimeoutWorkflow.run,
+                id=f"wf-{uuid.uuid4()}",
+                task_queue=task_queue,
+            )
+    finally:
+        subscribers.deregister(name)
+    # The activity was done when the plugin began to wait for Relay's export, which took
+    # longer than the heartbeat timeout. The plugin heartbeats during that wait.
+    assert result == 1 and ATTEMPTS == [1]
 
 
 async def test_activities_without_header_are_untouched(client: Client) -> None:

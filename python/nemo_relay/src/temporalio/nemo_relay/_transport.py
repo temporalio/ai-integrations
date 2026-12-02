@@ -32,6 +32,9 @@ _HOP_HEADERS = frozenset(
     {"content-length", "content-encoding", "transfer-encoding", "connection"}
 )
 _GUARDRAIL_REJECTED_MARKER = "guardrail rejected"
+_ENDPOINT_BODY: Any = object()
+"""Stands for the body the endpoint sent, where a response is handed on as it came. It cannot
+be ``None``: that is a result an intercept can return."""
 
 
 class _UpstreamStatus(Exception):
@@ -90,6 +93,14 @@ class RelayHttpxTransport(httpx2.AsyncBaseTransport):
             if k.lower() not in _CREDENTIAL_HEADERS and k.lower() not in _HOP_HEADERS
         }
         relay_request = nemo_relay.LLMRequest(safe_headers, body)
+        # With the codec a request intercept gets the normalized request and can rewrite it.
+        # The endpoint can accept a body that the codec does not read, such as a Responses
+        # request with no input. Such a body goes through Relay in its raw form only.
+        request_codec: Any | None = codec
+        try:
+            codec.decode(relay_request)
+        except Exception:
+            request_codec = None
         # What the endpoint answered: "answered" is its last success, and "failed" is an HTTP
         # error that no success has followed. An execution intercept can call the endpoint more
         # than once.
@@ -97,10 +108,16 @@ class RelayHttpxTransport(httpx2.AsyncBaseTransport):
 
         async def send(req: Any) -> Any:
             content = json.dumps(req.content).encode()
-            headers = dict(request.headers)
+            # Relay never sees the credentials, so they come from the caller's request. Every
+            # other header is Relay's to edit, and one that an intercept removed stays out.
+            headers = {
+                k.lower(): v
+                for k, v in request.headers.items()
+                if k.lower() in _CREDENTIAL_HEADERS
+            }
             for k, v in req.headers.items():
                 if k.lower() not in _HOP_HEADERS:
-                    headers[k] = str(v)
+                    headers[k.lower()] = str(v)
             headers["content-length"] = str(len(content))
             real = httpx2.Request(
                 request.method,
@@ -125,7 +142,7 @@ class RelayHttpxTransport(httpx2.AsyncBaseTransport):
                 relay_request,
                 send,
                 model_name=model,
-                codec=None,
+                codec=request_codec,
                 response_codec=codec,
             )
         except Exception as err:
@@ -160,28 +177,41 @@ class RelayHttpxTransport(httpx2.AsyncBaseTransport):
         answered = upstream.get("answered")
         if answered is None:
             # An execution intercept answered without calling the endpoint.
-            return httpx2.Response(200, json=result, request=request)
+            return self._json_response(200, {}, result, request)
         return self._passthrough(answered, request, json_body=result)
+
+    @staticmethod
+    def _json_response(
+        status_code: int, headers: dict[str, str], body: Any, request: httpx2.Request
+    ) -> httpx2.Response:
+        # Encoded here because httpx2 takes json=None for no body, and null is a result that
+        # an intercept can return.
+        return httpx2.Response(
+            status_code,
+            headers={**headers, "content-type": "application/json"},
+            content=json.dumps(body).encode(),
+            request=request,
+        )
 
     @staticmethod
     def _passthrough(
         response: httpx2.Response,
         request: httpx2.Request,
         *,
-        json_body: Any | None = None,
+        json_body: Any = _ENDPOINT_BODY,
     ) -> httpx2.Response:
         headers = {
             k: v for k, v in response.headers.items() if k.lower() not in _HOP_HEADERS
         }
-        if json_body is None:
+        if json_body is _ENDPOINT_BODY:
             return httpx2.Response(
                 response.status_code,
                 headers=headers,
                 content=response.content,
                 request=request,
             )
-        return httpx2.Response(
-            response.status_code, headers=headers, json=json_body, request=request
+        return RelayHttpxTransport._json_response(
+            response.status_code, headers, json_body, request
         )
 
 
