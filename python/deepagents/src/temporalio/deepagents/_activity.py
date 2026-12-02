@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import copy
 import dataclasses
 import functools
 import importlib
@@ -216,11 +217,15 @@ def _auto_heartbeater(fn: Callable) -> Callable:
             # attempt's) and repeat them on every timer beat.
             context = activity._Context.current()  # pyright: ignore[reportPrivateUsage]
             send = context.heartbeat
-            latest: list[tuple[Any, ...]] = [tuple(activity.info().heartbeat_details)]
+            # A caller may mutate a progress object after reporting it. Keep
+            # the last reported value, not references to live backend state.
+            latest: list[tuple[Any, ...]] = [
+                copy.deepcopy(tuple(activity.info().heartbeat_details))
+            ]
             if send is not None:
 
                 def record(*details: Any) -> None:
-                    latest[0] = details
+                    latest[0] = copy.deepcopy(details)
                     send(*details)
 
                 token = activity._Context.set(  # pyright: ignore[reportPrivateUsage]
@@ -316,7 +321,10 @@ async def _call_backend(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) ->
             heartbeat = context.heartbeat
 
             def heartbeat_from_thread(*details: Any) -> None:
-                loop.call_soon_threadsafe(heartbeat, *details)
+                # The backend can mutate progress before the loop handles this
+                # callback, so freeze it on the reporting thread as well.
+                snapshot = copy.deepcopy(details)
+                loop.call_soon_threadsafe(heartbeat, *snapshot)
 
             activity._Context.set(  # pyright: ignore[reportPrivateUsage]
                 dataclasses.replace(context, heartbeat=heartbeat_from_thread)

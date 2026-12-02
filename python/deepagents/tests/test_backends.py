@@ -541,6 +541,48 @@ async def test_timer_heartbeats_keep_the_previous_attempts_checkpoint() -> None:
     assert beats and set(beats) == {("checkpoint 1",)}, beats
 
 
+@pytest.mark.parametrize("in_thread", [False, True])
+async def test_timer_heartbeats_snapshot_mutable_checkpoint(in_thread: bool) -> None:
+    """A later in-place edit is not a new application heartbeat."""
+    from temporalio.converter import DataConverter
+
+    progress = {"finished": [1]}
+
+    class MutableCheckpointBackend:
+        def read(self, file_path: str) -> str:
+            activity.heartbeat(progress)
+            progress["finished"].append(2)
+            time.sleep(0.5)
+            return file_path
+
+        async def aread(self, file_path: str) -> str:
+            activity.heartbeat(progress)
+            progress["finished"].append(2)
+            await asyncio.sleep(0.5)
+            return file_path
+
+    ref = f"mutable-checkpoint-{uuid.uuid4()}"
+    register_backend(ref, MutableCheckpointBackend())
+    env = _heartbeat_env(timedelta(seconds=0.1))
+    converter = DataConverter.default.payload_converter
+    beats: list[bytes] = []
+
+    def record(*details: Any) -> None:
+        if details:
+            beats.append(converter.to_payloads(details)[0].data)
+
+    env.on_heartbeat = record
+    await env.run(
+        DeepAgentActivities(backend_ops_in_thread=in_thread).backend_op,
+        BackendOpInput(
+            backend_ref=ref, op="read" if in_thread else "aread", args=["notes.txt"]
+        ),
+    )
+    assert len(beats) >= 3, beats
+    expected = converter.to_payloads(({"finished": [1]},))[0].data
+    assert all(beat == expected for beat in beats), beats
+
+
 TEXT_FILE = ("/notes.txt", b"hello\n")
 # A PNG header: not valid UTF-8, so it cannot ride as text either.
 BINARY_FILE = ("/image.png", b"\x89PNG\r\n\x1a\n")
