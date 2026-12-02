@@ -674,11 +674,9 @@ func adkArtifactEvent(ec *a2asrv.ExecutorContext, id a2a.ArtifactID, partial boo
 // HTTP status, so InvokeModel classifies the failure per Temporal's retry
 // contract.
 type errorModel struct {
-	name string
+	*googleadk.FakeModel
 	code int
 }
-
-func (m *errorModel) Name() string { return m.name }
 
 func (m *errorModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
@@ -694,7 +692,7 @@ func TestModelErrorClassification(t *testing.T) {
 	env, _ := newEnv(t, &s, googleadk.Config{
 		Models: map[string]googleadk.ModelFactory{
 			"broken-model": func(context.Context, string) (model.LLM, error) {
-				return &errorModel{name: "broken-model", code: 400}, nil
+				return &errorModel{FakeModel: googleadk.NewFakeModel().WithName("broken-model"), code: 400}, nil
 			},
 		},
 	})

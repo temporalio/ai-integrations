@@ -40,7 +40,7 @@ import (
 // declarations) crosses the wire, this proves the MCP tool's full parameter
 // schema reached the model via ListMcpTools.
 type recordingModel struct {
-	inner *googleadk.FakeModel
+	*googleadk.FakeModel
 
 	mu     sync.Mutex
 	models []string
@@ -48,10 +48,8 @@ type recordingModel struct {
 }
 
 func newRecordingModel(name string, responses ...*model.LLMResponse) *recordingModel {
-	return &recordingModel{inner: googleadk.NewFakeModel(responses...).WithName(name)}
+	return &recordingModel{FakeModel: googleadk.NewFakeModel(responses...).WithName(name)}
 }
-
-func (m *recordingModel) Name() string { return m.inner.Name() }
 
 func (m *recordingModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	m.mu.Lock()
@@ -64,7 +62,7 @@ func (m *recordingModel) GenerateContent(ctx context.Context, req *model.LLMRequ
 		}
 	}
 	m.mu.Unlock()
-	return m.inner.GenerateContent(ctx, req, stream)
+	return m.FakeModel.GenerateContent(ctx, req, stream)
 }
 
 // requestModels returns the LLMRequest.Model of each request received.
@@ -198,14 +196,12 @@ func TestMcpToolCallRoundTrip(t *testing.T) {
 // ruleModel answers each request with the response its rule picks from the
 // request, so concurrent runs that share it each get their own script.
 type ruleModel struct {
-	name string
+	*googleadk.FakeModel
 	rule func(req *model.LLMRequest) *model.LLMResponse
 
 	mu    sync.Mutex
 	decls [][]string
 }
-
-func (m *ruleModel) Name() string { return m.name }
 
 func (m *ruleModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	names := declaredNames(req)
@@ -410,7 +406,7 @@ func TestMcpListsAtTheSamePointInEveryStep(t *testing.T) {
 		}},
 	} {
 		t.Run(fmt.Sprintf("filterSleeps=%v", tc.filterSleeps), func(t *testing.T) {
-			m := &ruleModel{name: "fake-model", rule: func(req *model.LLMRequest) *model.LLMResponse {
+			m := &ruleModel{FakeModel: googleadk.NewFakeModel().WithName("fake-model"), rule: func(req *model.LLMRequest) *model.LLMResponse {
 				if lastUserText(req) == "search" && !lastIsFunctionResponse(req) {
 					return googleadk.FunctionCallResponse("c1", "search", map[string]any{"query": "temporal"})
 				}
@@ -550,7 +546,7 @@ func TestMcpDroppedToolIsNeitherDeclaredNorCalled(t *testing.T) {
 				}).
 			AddTool("fetch", "fetch a page", searchSchema(),
 				func(map[string]any) (map[string]any, error) { return map[string]any{}, nil })
-		m := &ruleModel{name: "fake-model", rule: func(req *model.LLMRequest) *model.LLMResponse {
+		m := &ruleModel{FakeModel: googleadk.NewFakeModel().WithName("fake-model"), rule: func(req *model.LLMRequest) *model.LLMResponse {
 			if n := functionResponses(req); n < 2 {
 				return googleadk.FunctionCallResponse(fmt.Sprintf("c%d", n+1), "search", map[string]any{"query": "temporal"})
 			}
@@ -606,7 +602,7 @@ func TestMcpDroppedToolIsNeitherDeclaredNorCalled(t *testing.T) {
 				}
 				ts = h
 			}
-			m := &ruleModel{name: "fake-model", rule: func(req *model.LLMRequest) *model.LLMResponse {
+			m := &ruleModel{FakeModel: googleadk.NewFakeModel().WithName("fake-model"), rule: func(req *model.LLMRequest) *model.LLMResponse {
 				switch functionResponses(req) {
 				case 0:
 					return googleadk.FunctionCallResponse("c1", "search", map[string]any{"query": "temporal"})
@@ -698,7 +694,7 @@ func TestMcpWrappedToolsetListsOnEveryToolsCall(t *testing.T) {
 					}).
 				AddTool("fetch", "fetch a page", searchSchema(),
 					func(map[string]any) (map[string]any, error) { return map[string]any{}, nil })
-			m := &ruleModel{name: "fake-model", rule: func(req *model.LLMRequest) *model.LLMResponse {
+			m := &ruleModel{FakeModel: googleadk.NewFakeModel().WithName("fake-model"), rule: func(req *model.LLMRequest) *model.LLMResponse {
 				wrappedToolsLog.add(fmt.Sprintf("model %v", declaredNames(req)))
 				if n := functionResponses(req); n < 2 {
 					return googleadk.FunctionCallResponse(fmt.Sprintf("c%d", n+1), "search", map[string]any{"query": "temporal"})
@@ -790,7 +786,7 @@ func sharedProxyWorkflow(ctx workflow.Context, secondName string) error {
 func TestMcpSameNamedAgentsKeepTheirOwnListings(t *testing.T) {
 	for _, secondName := range []string{"assistant", "other"} {
 		t.Run(secondName, func(t *testing.T) {
-			m := &ruleModel{name: "fake-model", rule: func(*model.LLMRequest) *model.LLMResponse {
+			m := &ruleModel{FakeModel: googleadk.NewFakeModel().WithName("fake-model"), rule: func(*model.LLMRequest) *model.LLMResponse {
 				return googleadk.TextResponse("done")
 			}}
 			server := googleadk.NewFakeMCPServer("search-server").AddTool("search", "search the web", searchSchema(),
@@ -897,13 +893,13 @@ func TestMcpParallelInvocationsKeepTheirOwnListings(t *testing.T) {
 	for _, sharedInvocation := range []bool{false, true} {
 		for _, sequential := range []bool{false, true} {
 			t.Run(fmt.Sprintf("sharedInvocation=%v/sequential=%v", sharedInvocation, sequential), func(t *testing.T) {
-				root := &ruleModel{name: "root-model", rule: func(req *model.LLMRequest) *model.LLMResponse {
+				root := &ruleModel{FakeModel: googleadk.NewFakeModel().WithName("root-model"), rule: func(req *model.LLMRequest) *model.LLMResponse {
 					if functionResponses(req) == 0 {
 						return reproFnCalls("helper", "helper")
 					}
 					return googleadk.TextResponse("root done")
 				}}
-				helper := &ruleModel{name: "helper-model", rule: func(req *model.LLMRequest) *model.LLMResponse {
+				helper := &ruleModel{FakeModel: googleadk.NewFakeModel().WithName("helper-model"), rule: func(req *model.LLMRequest) *model.LLMResponse {
 					if lastIsFunctionResponse(req) {
 						return googleadk.TextResponse("helper done")
 					}

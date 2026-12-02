@@ -44,10 +44,9 @@ This package depends on the deterministic ADK `platform` seams
 (`WithTimeProvider`, `WithUUIDProvider`, `WithTaskRunner`), `tool/toolutils.PackTool`,
 and the `model.NewLLM` registry lookup from upstream `google.golang.org/adk/v2`
 (the registry itself stays application-owned; this package never registers into it).
-This package requires Go 1.26.10+ and supports ADK v2.6.0 through v2.8.x.
-Nightly checks use the latest v2.8 patch because v2.9.0 added a required
-`Capabilities` method to `model.LLM`. [ADK interface change](https://github.com/google/adk-go/pull/2492)
-
+The minimum supported ADK version is v2.6.0. ADK v2.9 is also supported. When
+building with ADK v2.9, custom `model.LLM` implementations must provide
+`Capabilities() model.Capabilities`. This package requires Go 1.26.10+.
 The replay-safe telemetry gate composes `workflow.IsReadOnly`.
 
 ADK's agent loop runs in your Workflow, so an ADK release can change what a
@@ -189,6 +188,14 @@ Register each factory under a name its provider accepts. ADK copies the
 send that name to the provider, not the name they were built with. So a
 factory registered as `"fast"` that builds a `gemini-3.8-flash` model asks the
 Gemini API for a model named `fast`.
+
+When an agent configures both an output schema and tools, `NewModel` defaults
+to ADK's `set_model_response` tool for Gemini model names and a native output
+schema for other names. With ADK v2.9+, set `WithNativeOutputSchemaAndTools`
+to match the model registered on the Worker, for example a Vertex AI model
+that accepts schemas and tools together. Earlier ADK versions select the
+strategy from the model name. Let open runs finish or use Worker Versioning
+before changing this option.
 
 ## What you get
 

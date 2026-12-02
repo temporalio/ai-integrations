@@ -62,7 +62,7 @@ func noteWriter(started chan<- struct{}, release <-chan struct{}) googleadk.MCPF
 // note, then answers. The model keeps no state, so any Worker can serve any
 // step of a run.
 func noteWriterConfig(started chan<- struct{}, release <-chan struct{}) googleadk.Config {
-	m := &ruleModel{name: "fake-model", rule: func(req *model.LLMRequest) *model.LLMResponse {
+	m := &ruleModel{FakeModel: googleadk.NewFakeModel().WithName("fake-model"), rule: func(req *model.LLMRequest) *model.LLMResponse {
 		if lastIsFunctionResponse(req) {
 			return googleadk.TextResponse("done")
 		}

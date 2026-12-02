@@ -273,6 +273,7 @@ type agentBuild struct {
 	ctxOpts        []googleadk.ContextOption
 	modelName      string
 	modelOpts      []googleadk.ModelOption
+	outputSchema   *genai.Schema
 	streamingTopic string
 	sse            bool
 	sequentialRoot bool
@@ -330,6 +331,7 @@ func runAgent(ctx workflow.Context, b agentBuild) (runResult, error) {
 			Description:          "root assistant",
 			Model:                googleadk.NewModel(b.modelName, b.modelOpts...),
 			Instruction:          "be helpful",
+			OutputSchema:         b.outputSchema,
 			Tools:                b.tools,
 			Toolsets:             b.toolsets,
 			SubAgents:            b.subAgents,

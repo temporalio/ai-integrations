@@ -41,8 +41,9 @@ func StreamServer(ctx workflow.Context) error {
 // a real model inside the workflow. Set it as your agent's Model; the real
 // model.LLM is reconstructed worker-side by a ModelFactory (see Config.Models /
 // NewActivities) keyed by the model name. Only the model name crosses into the
-// workflow — credentials never leave the worker.
+// workflow — credentials never leave the worker. Construct it with NewModel.
 type TemporalModel struct {
+	modelCapabilityDelegate
 	name                   string
 	activityOptions        workflow.ActivityOptions
 	summaryFn              func(*model.LLMRequest) string
@@ -52,6 +53,20 @@ type TemporalModel struct {
 
 // ModelOption customizes a TemporalModel.
 type ModelOption func(*TemporalModel)
+
+// WithNativeOutputSchemaAndTools tells ADK v2.9+ whether the Worker model
+// accepts a native output schema and tools in the same request. If false, ADK
+// uses its structured-response tool when the agent configures both. Earlier
+// versions of ADK select the strategy from the model name. Keep the value
+// stable for in-flight Workflows.
+func WithNativeOutputSchemaAndTools(supported bool) ModelOption {
+	return func(m *TemporalModel) {
+		m.modelCapabilityDelegate = toolSchemaDelegate
+		if supported {
+			m.modelCapabilityDelegate = nativeSchemaDelegate
+		}
+	}
+}
 
 // WithModelActivityOptions sets the base Activity options for the InvokeModel
 // Activity (StartToCloseTimeout, RetryPolicy, TaskQueue, ...). A zero
@@ -87,8 +102,12 @@ func WithStreaming(topic string, batchInterval time.Duration) ModelOption {
 // ModelFactory registered in NewActivities, by the application-owned ADK model
 // registry (model.Register), or — for gemini-* names neither of those knows —
 // by a built-in zero-config Gemini fallback.
+//
+// When an agent configures tools and an output schema, the default strategy
+// uses ADK's response tool for Gemini model names and a native schema for other
+// names.
 func NewModel(name string, opts ...ModelOption) *TemporalModel {
-	m := &TemporalModel{name: name}
+	m := &TemporalModel{name: name, modelCapabilityDelegate: defaultCapabilityDelegate(name)}
 	for _, o := range opts {
 		o(m)
 	}
