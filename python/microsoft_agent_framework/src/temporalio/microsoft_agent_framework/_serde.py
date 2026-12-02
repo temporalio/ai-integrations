@@ -12,7 +12,15 @@ them and returns the model's calls without executing anything. A Pydantic
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import contextmanager
 from typing import Any
 
 from agent_framework import (
@@ -277,6 +285,33 @@ def walk_contents(contents: Iterable[Any]) -> Iterator[Content]:
             if isinstance(nested, Sequence) and not isinstance(nested, (str, bytes)):
                 yield from walk_contents(nested)
         yield from walk_contents((content.function_call, content.screenshot))
+
+
+def merge_modes(update: ChatResponseUpdate) -> list[tuple[Content, Any]]:
+    """Return each content of ``update``, nested ones included, with its ``merge_mode``."""
+    return [(content, content.merge_mode) for content in walk_contents(update.contents)]
+
+
+@contextmanager
+def streamed_merge_modes(
+    modes: list[tuple[Content, Any]],
+) -> Generator[None, None, None]:
+    """Give each content the ``merge_mode`` in ``modes`` for the length of the block.
+
+    The framework shares contents between an update and the response it
+    finalizes, so the modes the finalizer left are put back on exit. The block
+    must not await: nothing else may see the contents meanwhile.
+    """
+    finalized: list[tuple[Content, Any]] = [
+        (content, content.merge_mode) for content, _ in modes
+    ]
+    for content, mode in modes:
+        content.merge_mode = mode
+    try:
+        yield
+    finally:
+        for content, mode in finalized:
+            content.merge_mode = mode
 
 
 _TEXT_CONTENT_KEYS = {"type", "text", "merge_mode", "additional_properties"}

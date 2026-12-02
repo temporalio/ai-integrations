@@ -366,47 +366,47 @@ class ChatClientActivities:
         client = self._client(input.model)
         messages = _serde.load_messages(input.messages)
         options = _serde.load_options(input.options, self._hosted_mcp_headers)
-        updates: list[ChatResponseUpdate] = []
 
-        async def consume(publish: Callable[[dict[str, Any]], None] | None) -> None:
-            published = _serde.StreamRecorder()
-            modes: list[tuple[Content, Any]] = []
+        async def consume(
+            publish: Callable[[dict[str, Any]], None] | None,
+        ) -> list[dict[str, Any]]:
+            recorder = _serde.StreamRecorder()
             with _classify_provider_errors(input.model):
                 stream = client.get_response(
                     messages, stream=True, options=options, client_kwargs=input.kwargs
                 )
+                # A client may return a plain async iterator. It has no finalizer
+                # to wait for, and it may reuse one update object across yields,
+                # so each update is recorded as it arrives.
+                finalized = isinstance(stream, ResponseStream)
+                held: list[tuple[ChatResponseUpdate, list[tuple[Content, Any]]]] = []
                 async for update in stream:
-                    updates.append(update)
-                    # Read here: the stream runs its finalizer as it ends.
-                    modes.extend(
-                        (content, content.merge_mode)
-                        for content in _serde.walk_contents(update.contents)
-                    )
-                    serialized = published.add(update)
+                    if finalized:
+                        # Read here: the stream runs its finalizer as it ends.
+                        held.append((update, _serde.merge_modes(update)))
+                        if publish is None:
+                            continue
+                    serialized = recorder.add(update)
                     if serialized is not None and publish is not None:
                         publish(serialized)
+                if not finalized:
+                    return recorder.updates
                 # The provider client's finalizer completes the updates in
                 # place (the OpenAI Responses client adds MCP search and Azure
                 # AI Search citation metadata and pairs completed computer
                 # calls). The workflow can only rebuild the response from the
-                # record, so the record is taken after it. A client that returns a
-                # plain async iterator has no finalizer to run.
-                if isinstance(stream, ResponseStream):
-                    await stream.get_final_response()
+                # record, so the record is taken after it.
+                await stream.get_final_response()
             # Building the response also clears ``merge_mode`` in place. The
             # record keeps the mode each update streamed with, as the topic does.
-            for content, mode in modes:
-                content.merge_mode = mode
-
-        def record() -> list[dict[str, Any]]:
-            recorder = _serde.StreamRecorder()
-            for update in updates:
-                recorder.add(update)
-            return recorder.updates
+            record = _serde.StreamRecorder()
+            for update, modes in held:
+                with _serde.streamed_merge_modes(modes):
+                    record.add(update)
+            return record.updates
 
         if input.streaming_topic is None:
-            await consume(None)
-            return record()
+            return await consume(None)
 
         # A batch goes out on the interval or at 256 updates, whichever comes
         # first, so a burst of token deltas stays under the payload limit.
@@ -421,7 +421,7 @@ class ChatClientActivities:
         # had. A model error, or the Activity's cancellation, stays the error.
         await stream.__aenter__()
         try:
-            await consume(topic.publish)
+            record = await consume(topic.publish)
         except BaseException:
             with suppress(Exception):
                 await stream.__aexit__(None, None, None)
@@ -432,4 +432,4 @@ class ChatClientActivities:
             raise _stream_publish_error(
                 err, input.model, input.streaming_topic
             ) from err
-        return record()
+        return record

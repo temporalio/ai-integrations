@@ -33,7 +33,11 @@ from temporalio.microsoft_agent_framework._activities import (
     ChatClientActivities,
     InvokeModelStreamingInput,
 )
-from temporalio.microsoft_agent_framework._serde import load_update
+from temporalio.microsoft_agent_framework._serde import (
+    StreamRecorder,
+    load_update,
+    walk_contents,
+)
 from temporalio.microsoft_agent_framework.testing import (
     FakeChatClient,
     fake_chat_client,
@@ -441,6 +445,98 @@ async def test_streamed_record_keeps_merge_modes(
     (call,), (approval,) = (entry["contents"] for entry in record)
     assert call["merge_mode"] == "replace"
     assert approval["function_call"]["merge_mode"] == "replace"
+
+
+class _ReusedUpdateClient:
+    """Returns a plain async iterator that reuses one update across its yields."""
+
+    additional_properties: dict[str, Any] = {}
+
+    def get_response(
+        self, *args: Any, **kwargs: Any
+    ) -> AsyncIterator[ChatResponseUpdate]:
+        del args, kwargs
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            content = Content.from_text("")
+            update = ChatResponseUpdate(role="assistant", contents=[content])
+            for text in ("hello ", "world"):
+                content.text = text
+                yield update
+
+        return updates()
+
+
+@pytest.mark.parametrize("topic", [None, "events"], ids=["no-topic", "with-topic"])
+async def test_streamed_record_reads_a_reused_update_at_each_yield(
+    monkeypatch: pytest.MonkeyPatch, topic: str | None
+) -> None:
+    fake = _FakeStream()
+    if topic is not None:
+        _install_fake_stream(monkeypatch, fake)
+    client: Any = _ReusedUpdateClient()
+    activities = ChatClientActivities({"model": lambda: client})
+    record = await ActivityEnvironment().run(
+        activities.invoke_model_streaming,
+        InvokeModelStreamingInput(
+            model="model", messages=_messages(), streaming_topic=topic
+        ),
+    )
+    rebuilt = ChatResponse.from_updates([load_update(entry) for entry in record])
+    assert rebuilt.text == "hello world"
+    if topic is not None:
+        assert [item["contents"][0]["text"] for item in fake.published] == [
+            "hello ",
+            "world",
+        ]
+
+
+class _RetainedStreamClient(_ReplaceUpdatesClient):
+    """Keeps the stream it returned, whose final response shares the updates' contents."""
+
+    def __init__(self) -> None:
+        self.stream: ResponseStream[ChatResponseUpdate, ChatResponse[Any]] | None = None
+
+    def get_response(
+        self, *args: Any, **kwargs: Any
+    ) -> ResponseStream[ChatResponseUpdate, ChatResponse[Any]]:
+        self.stream = super().get_response(*args, **kwargs)
+        return self.stream
+
+
+async def test_streamed_record_leaves_the_final_response_alone() -> None:
+    client: Any = _RetainedStreamClient()
+    activities = ChatClientActivities({"model": lambda: client})
+    record = await ActivityEnvironment().run(
+        activities.invoke_model_streaming,
+        InvokeModelStreamingInput(model="model", messages=_messages()),
+    )
+    assert record[0]["contents"][0]["merge_mode"] == "replace"
+    native = await _ReplaceUpdatesClient().get_response().get_final_response()
+    retained = await client.stream.get_final_response()
+    assert [
+        content.merge_mode for content in walk_contents(retained.messages[0].contents)
+    ] == [content.merge_mode for content in walk_contents(native.messages[0].contents)]
+
+
+async def test_streamed_call_without_a_topic_records_each_update_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    added: list[ChatResponseUpdate] = []
+    add = StreamRecorder.add
+
+    def counting(self: StreamRecorder, update: ChatResponseUpdate) -> Any:
+        added.append(update)
+        return add(self, update)
+
+    monkeypatch.setattr(StreamRecorder, "add", counting)
+    client: Any = _ReplaceUpdatesClient()
+    activities = ChatClientActivities({"model": lambda: client})
+    await ActivityEnvironment().run(
+        activities.invoke_model_streaming,
+        InvokeModelStreamingInput(model="model", messages=_messages()),
+    )
+    assert len(added) == 2
 
 
 async def test_model_error_with_topic_stays_the_model_error(
