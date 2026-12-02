@@ -262,11 +262,12 @@ def _install_locked() -> None:
         # working after the last worker uninstalls the patch.
         state = _current_state.get()
         if workflow.in_workflow():
-            # A task spawned by the constructor inherits the context before
-            # execute_workflow sets it, but may run after construction ends.
-            # The instance runtime retains the state for that task too.
+            # Construction must prefer this instance's runtime: a new run can
+            # inherit the previous run's context. A task spawned by this
+            # constructor may run after construction, before execute_workflow
+            # sets its context; then a missing context uses the same runtime.
             runtime = workflow._Runtime.current()
-            if state is None:
+            if runtime.workflow_instance() is None or state is None:
                 state = getattr(runtime, _RUNTIME_STATE_ATTR, None)
         if isinstance(state, _InstanceState) and workflow.in_workflow():
             return _workflow_uuid6(state, node, clock_seq)
