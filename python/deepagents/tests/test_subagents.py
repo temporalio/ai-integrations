@@ -26,6 +26,10 @@ pytest.importorskip("deepagents")
 pytest.importorskip("langchain_core")
 
 from temporalio import workflow  # noqa: E402
+from temporalio.api.common.v1 import WorkflowExecution  # noqa: E402
+from temporalio.api.workflowservice.v1 import (
+    ResetWorkflowExecutionRequest,  # noqa: E402
+)
 from temporalio.client import WorkflowHistory  # noqa: E402
 from temporalio.worker import Replayer, Worker  # noqa: E402
 from temporalio.workflow import NondeterminismError  # noqa: E402
@@ -45,6 +49,7 @@ with workflow.unsafe.imports_passed_through():
 
     from temporalio.deepagents import DeepAgentsPlugin
     from temporalio.deepagents.testing import FakeModel, mock_model_provider
+    from tests.helpers.deepagents_tools import ask_expert, current_time
 
 INVOKE_MODEL = "deepagents.invoke_model"
 
@@ -134,17 +139,19 @@ _LANES_TASK_TEXT = {
     # Large enough that Deep Agents' filesystem middleware evicts each task
     # prompt to a file named with ``uuid4`` and puts that path in the message.
     "oversized": ("Ask lane a. " * 25000, "Ask lane b. " * 25000),
+    # Both tasks go to one sub-agent with the same text: only the tool call
+    # that started each one tells them apart.
+    "identical": ("Ask a lane.", "Ask a lane."),
     # Both tasks go to one sub-agent and differ only in a UUID the caller
-    # supplies, which must stay part of the identity.
+    # supplies.
     "customers": (
         "Look up customer 11111111-1111-4111-8111-111111111111.",
         "Look up customer 22222222-2222-4222-8222-222222222222.",
     ),
 }
 # The sub-agents the two tasks go to, when not lanes a and b.
-_LANES_SUBAGENTS = {"customers": ("b", "b")}
-# Replay is promised within a major, so this 0.x history has to replay until
-# Deep Agents 1.0.
+_LANES_SUBAGENTS = {"customers": ("b", "b"), "identical": ("b", "b")}
+# Replay is promised within a major, so this 0.x history stays in that scope.
 REPLAY_MAJOR = 0
 _HISTORIES = Path(__file__).parent / "histories" / f"{REPLAY_MAJOR}.x"
 _LANES_HISTORY = _HISTORIES / "parallel_subagents_sequence_ids.json"
@@ -280,15 +287,16 @@ async def _model_ids_and_markers(handle: Any) -> tuple[list[str], list[str]]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("task_text", ["different", "same", "oversized", "customers"])
+@pytest.mark.parametrize(
+    "task_text", ["different", "same", "identical", "oversized", "customers"]
+)
 async def test_reordered_parallel_subagents_fail_replay(
     env: WorkflowEnvironment, task_text: str
 ) -> None:
-    """Overlapping calls are named by content, so a reorder fails replay.
+    """Overlapping calls are named by their stable lane, so a reorder fails replay.
 
-    Except ``oversized``: Deep Agents offloads those prompts to randomly named
-    files, so the calls keep sequence ids (they replay, but a reorder is not
-    detected).
+    Large prompts may be offloaded to randomly named files; lane ids remain
+    stable because they do not include prompt or file content.
     """
     async with Worker(
         env.client,
@@ -301,30 +309,29 @@ async def test_reordered_parallel_subagents_fail_replay(
             id=f"da-parallel-lanes-{uuid.uuid4()}",
             task_queue=f"da-parallel-lanes-{task_text}",
         )
-        answer_a = "B-answer" if task_text == "customers" else "A-answer"
+        answer_a = "B-answer" if task_text in ("customers", "identical") else "A-answer"
         assert await handle.result() == [f"task-a={answer_a}", "task-b=B-answer"]
         history = await handle.fetch_history()
     await _replay(ParallelLanesWorkflow, history)
-    if task_text != "oversized":
-        with pytest.raises(NondeterminismError, match="Activity id"):
-            await _replay(ReorderedParallelLanesWorkflow, history)
+    with pytest.raises(NondeterminismError, match="Activity id"):
+        await _replay(ReorderedParallelLanesWorkflow, history)
 
     ids, markers = await _model_ids_and_markers(handle)
     # The overlap recorded the patch marker (so the sequential test's check
     # for its absence can see one).
     assert [m for m in markers if _PATCH_ID in m]
     # The second of the two overlapping lane calls is named; sequential calls
-    # are not, nor is a call whose transcript holds offloaded content.
+    # are not.
     assert [i.startswith("deepagents.model:") for i in ids] == [
         False,
         False,
-        task_text != "oversized",
+        True,
         False,
     ]
 
 
 @pytest.mark.asyncio
-async def test_parallel_call_identity_is_scoped_to_workflow_run(
+async def test_parallel_call_lane_identity_is_replay_stable_across_runs(
     env: WorkflowEnvironment,
 ) -> None:
     histories = []
@@ -347,9 +354,59 @@ async def test_parallel_call_identity_is_scoped_to_workflow_run(
             named_ids.append([i for i in ids if i.startswith("deepagents.model:")])
 
     assert len(named_ids[0]) == len(named_ids[1]) == 1
-    assert named_ids[0] != named_ids[1]
+    assert named_ids[0] == named_ids[1]
     for history in histories:
         await _replay(ParallelLanesWorkflow, history)
+
+
+@pytest.mark.asyncio
+async def test_parallel_call_lane_identity_survives_workflow_reset(
+    env: WorkflowEnvironment,
+) -> None:
+    workflow_id = f"da-parallel-reset-{uuid.uuid4()}"
+    task_queue = "da-parallel-reset"
+    async with Worker(
+        env.client,
+        task_queue=task_queue,
+        workflows=[ParallelLanesWorkflow],
+        plugins=[DeepAgentsPlugin(model_provider=_lanes_provider())],
+    ):
+        handle = await env.client.start_workflow(
+            ParallelLanesWorkflow.run, id=workflow_id, task_queue=task_queue
+        )
+        assert await handle.result() == ["task-a=A-answer", "task-b=B-answer"]
+        original_ids, _ = await _model_ids_and_markers(handle)
+        history = await handle.fetch_history()
+
+    first_task = next(
+        event.event_id
+        for event in history.events
+        if event.HasField("workflow_task_completed_event_attributes")
+    )
+    reset = await env.client.workflow_service.reset_workflow_execution(
+        ResetWorkflowExecutionRequest(
+            namespace=env.client.namespace,
+            workflow_execution=WorkflowExecution(workflow_id=workflow_id),
+            reason="Verify replay-stable model lanes",
+            workflow_task_finish_event_id=first_task,
+            request_id=str(uuid.uuid4()),
+        )
+    )
+    async with Worker(
+        env.client,
+        task_queue=task_queue,
+        workflows=[ParallelLanesWorkflow],
+        plugins=[DeepAgentsPlugin(model_provider=_lanes_provider())],
+    ):
+        reset_handle = env.client.get_workflow_handle(workflow_id, run_id=reset.run_id)
+        assert await reset_handle.result() == ["task-a=A-answer", "task-b=B-answer"]
+        reset_ids, _ = await _model_ids_and_markers(reset_handle)
+        reset_history = await reset_handle.fetch_history()
+
+    assert [i for i in original_ids if i.startswith("deepagents.model:")] == [
+        i for i in reset_ids if i.startswith("deepagents.model:")
+    ]
+    await _replay(ParallelLanesWorkflow, reset_history)
 
 
 @pytest.mark.asyncio
@@ -439,8 +496,154 @@ def _summarized_lanes_provider() -> Any:
     return provider
 
 
+# ---------------------------------------------------------------------------
+# Lanes whose transcripts do not replay identically, or cannot be told apart
+# ---------------------------------------------------------------------------
+
+
+class _ReadBackOrder(AgentMiddleware):
+    """Orders the lanes' first model calls after they read their history back.
+
+    Lane ``first`` makes that call first; the other lane waits for it to start,
+    so its own call overlaps it whichever lane's Activities finished first.
+    Decided from the model's own tool calls, which replay from history.
+    """
+
+    def __init__(self, lane: str, first: str, started: dict[str, bool]) -> None:
+        super().__init__()
+        self.lane, self.first, self.started = lane, first, started
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        if _read_back(request.messages) and not self.started.get(self.lane):
+            if self.lane != self.first:
+                await workflow.wait_condition(
+                    lambda: bool(self.started.get(self.first))
+                )
+            self.started[self.lane] = True
+        return await handler(request)
+
+
+def _read_back(messages: list[Any]) -> bool:
+    return any(
+        call.get("name") == "read_file"
+        and "conversation_history" in str(call.get("args"))
+        for m in messages
+        if m.type == "ai"
+        for call in getattr(m, "tool_calls", None) or []
+    )
+
+
+async def _run_summarized_lanes(first: str) -> list[str]:
+    started: dict[str, bool] = {}
+
+    def lane(name: str) -> dict[str, Any]:
+        return {
+            "name": name,
+            "description": f"Lane {name}.",
+            "system_prompt": "Answer.",
+            "model": f"fake:{name}",
+            "middleware": [
+                SummarizationMiddleware(
+                    "fake:summarizer",
+                    backend=StateBackend(),
+                    trigger=("messages", 8),
+                    keep=("messages", 2),
+                ),
+                _ReadBackOrder(name, first, started),
+            ],
+        }
+
+    agent = create_deep_agent(model="fake:main", subagents=[lane("a"), lane("b")])
+    result = await agent.ainvoke(
+        {"messages": [{"role": "user", "content": "Ask both lanes."}]}
+    )
+    return sorted(
+        f"{m.tool_call_id}={m.content}" for m in result["messages"] if m.type == "tool"
+    )
+
+
+@workflow.defn(name="SummarizedLanesReadBackWorkflow")
+class SummarizedLanesReadBackWorkflow:
+    @workflow.run
+    async def run(self) -> list[str]:
+        return await _run_summarized_lanes(first="a")
+
+
+@pytest.mark.asyncio
+async def test_lanes_stay_named_after_reading_summarized_history(
+    env: WorkflowEnvironment,
+) -> None:
+    """A lane that read its summarized history back still names its calls.
+
+    What that read returns differs on replay (the middleware writes the file
+    under a new name, with a new ``## Summarized at`` heading); the names do
+    not depend on it, so the run replays and a later reorder is still caught.
+    """
+    async with Worker(
+        env.client,
+        task_queue="da-summarized-read-back",
+        workflows=[SummarizedLanesReadBackWorkflow],
+        plugins=[DeepAgentsPlugin(model_provider=_summarized_lanes_provider())],
+    ):
+        handle = await env.client.start_workflow(
+            SummarizedLanesReadBackWorkflow.run,
+            id=f"da-summarized-read-back-{uuid.uuid4()}",
+            task_queue="da-summarized-read-back",
+        )
+        assert await handle.result() == [
+            "task-a=fake:a-answer",
+            "task-b=fake:b-answer",
+        ]
+        history = await handle.fetch_history()
+
+    # Lane b's call after its read-back waits for lane a's to start, so it
+    # overlaps it and is named.
+    named_inputs = [
+        b"".join(
+            p.data for p in e.activity_task_scheduled_event_attributes.input.payloads
+        )
+        for e in history.events
+        if e.HasField("activity_task_scheduled_event_attributes")
+        and e.activity_task_scheduled_event_attributes.activity_id.startswith(
+            'deepagents.model:["b","task-b"]'
+        )
+    ]
+    assert [data for data in named_inputs if b"## Summarized at" in data]
+    await Replayer(
+        workflows=[SummarizedLanesReadBackWorkflow],
+        plugins=[DeepAgentsPlugin(model_provider=_summarized_lanes_provider())],
+    ).replay_workflow(history)
+
+
+def _clock_lanes_provider() -> Any:
+    def ask_clock(call_id: str) -> AIMessage:
+        return AIMessage(
+            content="",
+            tool_calls=[{"name": "current_time", "id": call_id, "args": {}}],
+        )
+
+    return _scripted_provider(
+        {
+            "fake:main": [_lanes_tasks("Ask lane a.", "Ask lane b."), "Both answered."],
+            "fake:a": [ask_clock("clock-a"), "A-answer"],
+            "fake:b": [ask_clock("clock-b"), "B-answer"],
+        }
+    )
+
+
+def _scripted_provider(scripts: dict[str, list[Any]]) -> Any:
+    cursors: dict[str, int] = {}
+
+    def provider(name: str) -> FakeModel:
+        i = cursors.get(name, 0)
+        cursors[name] = i + 1
+        return FakeModel([scripts[name][i % len(scripts[name])]])
+
+    return provider
+
+
 @workflow.defn
-class SummarizedLanesWorkflow:
+class ClockLanesWorkflow:
     @workflow.run
     async def run(self) -> list[str]:
         def lane(name: str) -> dict[str, Any]:
@@ -449,14 +652,7 @@ class SummarizedLanesWorkflow:
                 "description": f"Lane {name}.",
                 "system_prompt": "Answer.",
                 "model": f"fake:{name}",
-                "middleware": [
-                    SummarizationMiddleware(
-                        "fake:summarizer",
-                        backend=StateBackend(),
-                        trigger=("messages", 8),
-                        keep=("messages", 2),
-                    )
-                ],
+                "tools": [current_time],
             }
 
         agent = create_deep_agent(model="fake:main", subagents=[lane("a"), lane("b")])
@@ -471,255 +667,181 @@ class SummarizedLanesWorkflow:
 
 
 @pytest.mark.asyncio
-async def test_parallel_subagents_reading_summarized_history_replay(
+async def test_parallel_subagents_with_a_clock_tool_replay(
     env: WorkflowEnvironment,
 ) -> None:
+    """Tool results that read differently on replay do not fail an unchanged run.
+
+    Each lane asks a tool for the time, and the lanes' calls after that overlap.
+    With no workflow cache every workflow task replays the run so far, so the
+    run only completes if its own replays pass.
+    """
     async with Worker(
         env.client,
-        task_queue="da-summarized-lanes",
-        workflows=[SummarizedLanesWorkflow],
-        plugins=[DeepAgentsPlugin(model_provider=_summarized_lanes_provider())],
+        task_queue="da-clock-lanes",
+        workflows=[ClockLanesWorkflow],
+        plugins=[DeepAgentsPlugin(model_provider=_clock_lanes_provider())],
+        max_cached_workflows=0,
     ):
         handle = await env.client.start_workflow(
-            SummarizedLanesWorkflow.run,
-            id=f"da-summarized-lanes-{uuid.uuid4()}",
-            task_queue="da-summarized-lanes",
+            ClockLanesWorkflow.run,
+            id=f"da-clock-lanes-{uuid.uuid4()}",
+            task_queue="da-clock-lanes",
         )
-        assert await handle.result() == [
-            "task-a=fake:a-answer",
-            "task-b=fake:b-answer",
-        ]
+        assert await handle.result() == ["task-a=A-answer", "task-b=B-answer"]
         history = await handle.fetch_history()
-
-    # The lanes' calls overlapped, so some were named; none of the named ones
-    # carried the summarized history a lane read back, which reads differently
-    # on replay.
-    named_inputs = [
-        b"".join(
-            p.data for p in e.activity_task_scheduled_event_attributes.input.payloads
-        )
-        for e in history.events
-        if e.HasField("activity_task_scheduled_event_attributes")
-        and e.activity_task_scheduled_event_attributes.activity_type.name
-        == INVOKE_MODEL
-        and e.activity_task_scheduled_event_attributes.activity_id.startswith(
-            "deepagents.model:"
-        )
-    ]
-    assert named_inputs
-    assert not [data for data in named_inputs if b"## Summarized at" in data]
+    ids, _ = await _model_ids_and_markers(handle)
+    assert [i for i in ids if i.startswith("deepagents.model:")]
     await Replayer(
-        workflows=[SummarizedLanesWorkflow],
-        plugins=[DeepAgentsPlugin(model_provider=_summarized_lanes_provider())],
+        workflows=[ClockLanesWorkflow],
+        plugins=[DeepAgentsPlugin(model_provider=_clock_lanes_provider())],
     ).replay_workflow(history)
 
 
-# ---------------------------------------------------------------------------
-# The call identity itself
-# ---------------------------------------------------------------------------
+class _ExpertCallsWait(AgentMiddleware):
+    """Lane a: when ``wait``, tool call e1 runs only once e2's has started."""
+
+    def __init__(self, wait: bool) -> None:
+        super().__init__()
+        self.wait = wait
+        self.e2_started = False
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        if request.tool_call["id"] == "e2":
+            self.e2_started = True
+        if self.wait and request.tool_call["id"] == "e1":
+            await workflow.wait_condition(lambda: self.e2_started)
+        return await handler(request)
 
 
-def _identity(messages: list[Any]) -> str | None:
-    from temporalio.deepagents._model import TemporalModel
-
-    return TemporalModel._call_identity(messages, run_key=b"test-workflow\0test-run")
-
-
-def _turn(result: str, *, ids: bool = False) -> list[Any]:
-    from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
-
-    call = {"name": "ls", "args": {"path": "/"}, "id": "tc-1"}
-    return [
-        SystemMessage(content="You help."),
-        HumanMessage(content="List files.", id="h-1" if ids else None),
-        AIMessage(content="", tool_calls=[call], id="a-1" if ids else None),
-        ToolMessage(content=result, tool_call_id="tc-1"),
-        AIMessage(content="", tool_calls=[{**call, "id": "tc-2"}]),
-        ToolMessage(content="same last step", tool_call_id="tc-2"),
-    ]
-
-
-def test_call_identity_covers_the_whole_transcript() -> None:
-    """Two calls that differ only before their latest step are told apart."""
-    assert _identity(_turn("one")) != _identity(_turn("two"))
+def _expert_provider() -> Any:
+    same_question = {"name": "ask_expert", "args": {"question": "Same?"}}
+    return _scripted_provider(
+        {
+            "fake:main": [_lanes_tasks("Ask lane a.", "Ask lane b."), "Both answered."],
+            "fake:a": [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {**same_question, "id": "e1"},
+                        {**same_question, "id": "e2"},
+                    ],
+                ),
+                "A-answer",
+            ],
+            "fake:b": ["B-answer"],
+            "fake:expert": ["E-first", "E-second"],
+        }
+    )
 
 
-def test_call_identity_changes_with_run_key() -> None:
-    from temporalio.deepagents._model import TemporalModel
-
-    messages = _turn("one")
-    first = TemporalModel._call_identity(messages, run_key=b"workflow\0run-one")
-    second = TemporalModel._call_identity(messages, run_key=b"workflow\0run-two")
-    assert first is not None and second is not None
-    assert first != second
-
-
-def test_call_identity_ignores_message_ids_and_system_prompt() -> None:
-    """Message ids (uuid4, not replay-stable) and system prompts are left out."""
-    from langchain_core.messages import SystemMessage
-
-    edited = [SystemMessage(content="Edited prompt."), *_turn("one")[1:]]
-    assert _identity(_turn("one")) == _identity(_turn("one", ids=True))
-    assert _identity(_turn("one")) == _identity(edited)
-
-
-def test_call_identity_keeps_uuids_in_request_data() -> None:
-    """A UUID the caller supplies counts toward the identity."""
-    from langchain_core.messages import HumanMessage
-
-    def lookup(customer: str) -> list[Any]:
-        call = {"name": "lookup", "args": {"customer": customer}, "id": "tc-1"}
-        return [
-            HumanMessage(content=f"Look up customer {customer}."),
-            AIMessage(content="", tool_calls=[call]),
-        ]
-
-    first = "11111111-1111-4111-8111-111111111111"
-    second = "22222222-2222-4222-8222-222222222222"
-    assert _identity(lookup(first)) is not None
-    assert _identity(lookup(first)) != _identity(lookup(second))
-
-
-def test_call_identity_kept_when_nothing_is_generated() -> None:
-    """Scoped searches and listings are not generated content."""
-    from langchain_core.messages import HumanMessage, ToolMessage
-
-    def search(call: dict[str, Any]) -> list[Any]:
-        return [
-            HumanMessage(content="Find it."),
-            AIMessage(content="", tool_calls=[{**call, "id": "tc-1"}]),
-            ToolMessage(content="/work/a.txt:1:needle", tool_call_id="tc-1"),
-        ]
-
-    scoped = {"name": "grep", "args": {"pattern": "needle", "path": "/work"}}
-    listing = {"name": "ls", "args": {"path": "/"}}
-    assert _identity(search(scoped)) is not None
-    assert _identity(search(listing)) is not None
-    assert _identity(_turn("one")) != _identity(_turn("two"))
-
-
-def _generated_transcripts() -> dict[str, list[Any]]:
-    """One transcript per kind of content offloading middleware generates."""
-    from langchain_core.messages import HumanMessage, ToolMessage
-
-    def with_call(call: dict[str, Any], result: str) -> list[Any]:
-        return [
-            HumanMessage(content="Find it."),
-            AIMessage(content="", tool_calls=[{**call, "id": "tc-1"}]),
-            ToolMessage(content=result, tool_call_id="tc-1"),
-        ]
-
-    path = "/conversation_history/11111111-1111-4111-8111-111111111111.md"
-    session = "/conversation_history/session_" + "0" * 32 + ".md"
-    return {
-        "evicted human message": [
-            HumanMessage(
-                content=f"Ask lane a. ... saved to {path}",
-                additional_kwargs={"lc_evicted_to": path},
-            )
-        ],
-        "evicted preview without the kwarg": [
-            HumanMessage(content=f"Ask lane a. ... saved to {path}")
-        ],
-        "evicted tool result": with_call(
-            {"name": "ls", "args": {"path": "/"}},
-            "Tool result too large, saved at /large_tool_results/unknown-0123abcd",
-        ),
-        "summary message": [
-            HumanMessage(
-                content="Here is a summary of the conversation to date:\n\n...",
-                additional_kwargs={"lc_source": "summarization"},
-            )
-        ],
-        "read of summarized history": with_call(
-            {"name": "read_file", "args": {"file_path": session}},
-            "## Summarized at 2026-11-03T13:19:49+00:00",
-        ),
-        "read of an offloaded tool result": with_call(
-            {"name": "read_file", "args": {"file_path": "/large_tool_results/tc-0"}},
-            "the full result",
-        ),
-        "grep without a path": with_call(
+async def _run_expert_lanes(reorder: bool) -> list[str]:
+    agent = create_deep_agent(
+        model="fake:main",
+        subagents=[
             {
-                "name": "grep",
-                "args": {"pattern": "Summarized", "output_mode": "content"},
+                "name": "a",
+                "description": "Lane a.",
+                "system_prompt": "Answer.",
+                "model": "fake:a",
+                "tools": [ask_expert],
+                "middleware": [_ExpertCallsWait(reorder)],
             },
-            "/conversation_history/session_x.md:3:## Summarized at 2026-11-03",
-        ),
-        "grep over the root": with_call(
-            {"name": "grep", "args": {"pattern": "x", "path": "/"}}, "..."
-        ),
-        "glob without a path": with_call(
-            {"name": "glob", "args": {"pattern": "**/*.md"}}, "..."
-        ),
-        # LangChain's summarizer flattens earlier calls and results into one
-        # human message without structured tool calls.
-        "summary that flattened an earlier read": [
-            HumanMessage(content="Find it."),
-            HumanMessage(
-                content="Here is a summary of the conversation to date:\n\n"
-                "Called read_file ... ## Summarized at 2026-11-03T13:19:49+00:00",
-                additional_kwargs={"lc_source": "summarization"},
-            ),
+            {
+                "name": "b",
+                "description": "Lane b.",
+                "system_prompt": "Answer.",
+                "model": "fake:b",
+            },
         ],
-    }
+    )
+    result = await agent.ainvoke({"messages": [{"role": "user", "content": "Go."}]})
+    return [str(m.content) for m in result["messages"] if m.type == "tool"]
 
 
-@pytest.mark.parametrize("kind", list(_generated_transcripts()))
-def test_call_identity_falls_back_for_generated_content(kind: str) -> None:
-    """A transcript holding middleware-generated content keeps its sequence id.
+@workflow.defn(name="ExpertLanesWorkflow")
+class ExpertLanesWorkflow:
+    @workflow.run
+    async def run(self) -> list[str]:
+        return await _run_expert_lanes(reorder=False)
 
-    On replay the middleware writes offloaded files under new names and
-    summaries with a new ``## Summarized at`` heading, so such a transcript
-    hashes differently and unchanged workflow code would fail replay.
+
+@workflow.defn(name="ExpertLanesWorkflow")
+class ReorderedExpertLanesWorkflow:
+    @workflow.run
+    async def run(self) -> list[str]:
+        return await _run_expert_lanes(reorder=True)
+
+
+@pytest.mark.asyncio
+async def test_reordered_tool_calls_inside_a_subagent_fail_replay(
+    env: WorkflowEnvironment,
+) -> None:
+    """Two identical tool calls inside one sub-agent, each calling the model.
+
+    Their model calls are told apart by the tool call each runs under, nested
+    in the ``task`` call that started the sub-agent.
     """
-    transcript = _generated_transcripts()[kind]
-    assert _identity(transcript) is None
-    # Earlier in a longer transcript, it still counts.
-    assert _identity([*transcript, *_turn("one")[1:]]) is None
+    async with Worker(
+        env.client,
+        task_queue="da-expert-lanes",
+        workflows=[ExpertLanesWorkflow],
+        plugins=[DeepAgentsPlugin(model_provider=_expert_provider())],
+    ):
+        handle = await env.client.start_workflow(
+            ExpertLanesWorkflow.run,
+            id=f"da-expert-lanes-{uuid.uuid4()}",
+            task_queue="da-expert-lanes",
+        )
+        await handle.result()
+        history = await handle.fetch_history()
+    ids, _ = await _model_ids_and_markers(handle)
+    assert 'deepagents.model:["a","task-a","e2"]:1' in ids, ids
+
+    def replayer(cls: type) -> Replayer:
+        plugin = DeepAgentsPlugin(model_provider=_expert_provider())
+        return Replayer(workflows=[cls], plugins=[plugin])
+
+    await replayer(ExpertLanesWorkflow).replay_workflow(history)
+    with pytest.raises(NondeterminismError, match="Activity id"):
+        await replayer(ReorderedExpertLanesWorkflow).replay_workflow(history)
 
 
-def test_call_identity_falls_back_when_the_transcript_is_not_stable() -> None:
-    """A value dumpd can only repr, or JSON cannot hold, keeps the sequence id."""
-
-    class Opaque:
-        pass
-
-    with_repr = [
-        *_turn("one"),
-        AIMessage(content="x", additional_kwargs={"o": Opaque()}),
-    ]
-    mixed_keys = [
-        *_turn("one"),
-        AIMessage(content="x", additional_kwargs={1: "a", "b": 2}),
-    ]
-    assert _identity(_turn("one")) is not None
-    assert _identity(with_repr) is None
-    assert _identity(mixed_keys) is None
+# ---------------------------------------------------------------------------
+# Lanes and names
+# ---------------------------------------------------------------------------
 
 
-def test_call_identity_falls_back_when_dumping_fails(
+def test_tool_call_scope_nests_and_resets() -> None:
+    from temporalio.deepagents.workflow import _TOOL_CALL_PATH, tool_call_scope
+
+    with tool_call_scope("task-a"):
+        with tool_call_scope(None):
+            assert _TOOL_CALL_PATH.get() == ("task-a",)
+        with tool_call_scope("e1"):
+            assert _TOOL_CALL_PATH.get() == ("task-a", "e1")
+        assert _TOOL_CALL_PATH.get() == ("task-a",)
+    assert _TOOL_CALL_PATH.get() == ()
+
+
+def test_model_activity_id_names_overlapping_calls_by_lane_position(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from temporalio.deepagents import _serde
+    from temporalio.deepagents import workflow as da_workflow
 
-    def broken(_obj: Any) -> Any:
-        raise RecursionError("too deep")
+    lane = ["a"]
+    monkeypatch.setattr(da_workflow, "_call_lane", lambda: lane[0])
+    state = da_workflow._ModelDispatches(named=True)
 
-    monkeypatch.setattr(_serde, "dump_object", broken)
-    assert _identity(_turn("one")) is None
-
-
-def test_caller_activity_id_is_kept() -> None:
-    """A caller that sets ``activity_id`` keeps it; the identity is not asked."""
-    from temporalio.deepagents.workflow import _model_activity_id, _ModelDispatches
-
-    state = _ModelDispatches(in_flight=1, named=True)
-
-    def never() -> str:
-        raise AssertionError("identity computed for a caller-set activity_id")
-
-    assert _model_activity_id(state, never, {"activity_id": "mine"}) is None
-    assert _model_activity_id(state, lambda: "x", {}) == "x"
-    assert _model_activity_id(state, lambda: "x", {}) == "x#2"
-    assert _model_activity_id(state, lambda: None, {}) is None
+    # Not overlapping: the sequence id, but the call still counts on its lane.
+    assert da_workflow._model_activity_id(state, {}) is None
+    state.in_flight = 1
+    assert da_workflow._model_activity_id(state, {}) == "deepagents.model:a:2"
+    lane[0] = "b"
+    assert da_workflow._model_activity_id(state, {}) == "deepagents.model:b:1"
+    # A caller-set activity_id is kept and does not count.
+    assert da_workflow._model_activity_id(state, {"activity_id": "mine"}) is None
+    assert da_workflow._model_activity_id(state, {}) == "deepagents.model:b:2"
+    # A run recorded before the patch keeps sequence ids.
+    state = da_workflow._ModelDispatches(in_flight=1, named=False)
+    assert da_workflow._model_activity_id(state, {}) is None

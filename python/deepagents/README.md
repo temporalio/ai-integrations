@@ -860,22 +860,23 @@ stops. If you would rather be explicit, use `create_temporal_deep_agent` or
 pass `TemporalModel("provider:name")` yourself.
 
 A model call made while another model call of the same run is in flight (for
-example two sub-agents running in parallel) gets an Activity id named after the
-call it answers: the agent or sub-agent and the messages it has so far (minus
-their ids, which do not replay identically). A call whose transcript holds
-content that Deep Agents' middleware generates keeps the SDK's sequence id
-instead, because on replay that content differs: an offload pointer or preview,
-a summary message, the output of a tool call that read from
-`/conversation_history/` or `/large_tool_results/`, or a `grep` or `glob`
-without a path. Such a call is not checked for a swap. Activity
-inputs are not compared on replay, but Activity ids are, so a change that makes
-parallel sub-agents schedule their model calls in a different order (a library
-upgrade, an `await` added in middleware) fails replay with a nondeterminism
-error instead of handing each sub-agent the other's recorded answer. Ship such a
-change with Worker Versioning. Sequential model calls keep the SDK's sequence
-ids, and so do the calls already in the history of a run started before this
-behavior. Calls with the same agent and the same messages are named by order, so
-a swap between two of them is not caught.
+example two sub-agents running in parallel) gets an Activity id named after its
+lane: the agent or sub-agent making it, the ids of the tool calls it runs under
+(the `task` call that started a sub-agent, say), and its position among that
+lane's model calls. Tool call ids come from recorded model responses, so the
+name does not depend on what a tool returns or on files and timestamps that
+middleware writes, which can differ on replay. Activity inputs are not compared
+on replay, but Activity ids are, so a change that makes parallel sub-agents
+schedule their model calls in a different order (a library upgrade, an `await`
+added in middleware) fails replay with a nondeterminism error instead of
+handing each sub-agent the other's recorded answer. Ship such a change with
+Worker Versioning. Sequential model calls keep the SDK's sequence ids, and so
+do the calls already in the history of a run started before this behavior.
+Agents that run side by side outside any tool call (two `ainvoke` calls in one
+`asyncio.gather`) are told apart by name; give them different names with
+`create_deep_agent(name=...)`. Two indistinguishable calls on the same lane can
+still exchange results without detection; lane ids deliberately contain no
+transcript bytes to avoid exposing request or tool-result content in history.
 
 Each plugin instance registers five Activities: `deepagents.invoke_model`,
 `deepagents.invoke_model_streaming`, `deepagents.invoke_tool`,
