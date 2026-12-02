@@ -176,12 +176,18 @@ class _PerCallApprovalMiddleware(HumanInTheLoopMiddleware):
     @staticmethod
     def _run_key(config: Any, runtime: Any) -> tuple[str, str]:
         """Identify one graph run across its model and tool nodes."""
-        thread_id = (config or {}).get("configurable", {}).get("thread_id")
+        configurable = (config or {}).get("configurable", {})
+        thread_id = configurable.get("thread_id")
         if thread_id is not None:
-            return ("thread", str(thread_id))
+            return (
+                "thread",
+                json.dumps(
+                    [str(thread_id), str(configurable.get("checkpoint_ns", ""))]
+                ),
+            )
         # An agent without a checkpointer has no thread_id. LangGraph gives
         # each run its own channel set, shared by its model and tool nodes.
-        reader = (config or {}).get("configurable", {}).get("__pregel_read")
+        reader = configurable.get("__pregel_read")
         if reader is not None and len(reader.args) > 1:
             return ("channels", str(id(reader.args[1])))
         return ("runtime", str(id(runtime)))
