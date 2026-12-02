@@ -27,6 +27,7 @@ passes through, so the object the workflow reads is the same one the plugin set.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import importlib
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
@@ -316,7 +317,9 @@ class TemporalModel(BaseChatModel):
         return f"invoke_model[{self.model}]"
 
     @staticmethod
-    def _call_identity(messages: Sequence[BaseMessage]) -> str | None:
+    def _call_identity(
+        messages: Sequence[BaseMessage], *, run_key: bytes | None = None
+    ) -> str | None:
         """A replay-stable name for this call: which agent loop, and its transcript.
 
         Built from the agent's name in the run config (``lc_agent_name``,
@@ -324,6 +327,10 @@ class TemporalModel(BaseChatModel):
         messages of the request in ``dumpd`` form minus their ids. System
         prompts, tool schemas and the model name are left out, so editing them
         does not fail the replay of open runs.
+
+        The digest is scoped to the workflow execution's ID and run ID. Those
+        values are replay-stable, while the same transcript in another run gets
+        a different Activity ID.
 
         Returns None, and the call keeps its sequence id, when the identity
         cannot be built (a value JSON cannot hold, one ``dumpd`` could only
@@ -338,6 +345,9 @@ class TemporalModel(BaseChatModel):
         # The identity only adds a check, and the sequence id is always a safe
         # answer, so any failure to build it keeps the sequence id.
         try:
+            if run_key is None:
+                info = workflow.info()
+                run_key = f"{info.workflow_id}\0{info.run_id}".encode()
             metadata = ensure_config().get("metadata") or {}
             agent = str(metadata.get("lc_agent_name") or "")
             history = [m for m in messages if m.type != "system"]
@@ -351,7 +361,7 @@ class TemporalModel(BaseChatModel):
             )
         except Exception:
             return None
-        digest = hashlib.sha256(canonical.encode()).hexdigest()[:16]
+        digest = hmac.new(run_key, canonical.encode(), hashlib.sha256).hexdigest()[:16]
         turn = sum(1 for m in history if m.type == "ai")
         return f"deepagents.model:{digest}:{turn}"
 

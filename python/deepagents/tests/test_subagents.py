@@ -324,6 +324,35 @@ async def test_reordered_parallel_subagents_fail_replay(
 
 
 @pytest.mark.asyncio
+async def test_parallel_call_identity_is_scoped_to_workflow_run(
+    env: WorkflowEnvironment,
+) -> None:
+    histories = []
+    named_ids = []
+    async with Worker(
+        env.client,
+        task_queue="da-parallel-run-scoped-ids",
+        workflows=[ParallelLanesWorkflow],
+        plugins=[DeepAgentsPlugin(model_provider=_lanes_provider())],
+    ):
+        for _ in range(2):
+            handle = await env.client.start_workflow(
+                ParallelLanesWorkflow.run,
+                id=f"da-parallel-run-scoped-ids-{uuid.uuid4()}",
+                task_queue="da-parallel-run-scoped-ids",
+            )
+            assert await handle.result() == ["task-a=A-answer", "task-b=B-answer"]
+            histories.append(await handle.fetch_history())
+            ids, _ = await _model_ids_and_markers(handle)
+            named_ids.append([i for i in ids if i.startswith("deepagents.model:")])
+
+    assert len(named_ids[0]) == len(named_ids[1]) == 1
+    assert named_ids[0] != named_ids[1]
+    for history in histories:
+        await _replay(ParallelLanesWorkflow, history)
+
+
+@pytest.mark.asyncio
 async def test_sequential_model_calls_keep_sequence_ids(
     env: WorkflowEnvironment,
 ) -> None:
@@ -493,7 +522,7 @@ async def test_parallel_subagents_reading_summarized_history_replay(
 def _identity(messages: list[Any]) -> str | None:
     from temporalio.deepagents._model import TemporalModel
 
-    return TemporalModel._call_identity(messages)
+    return TemporalModel._call_identity(messages, run_key=b"test-workflow\0test-run")
 
 
 def _turn(result: str, *, ids: bool = False) -> list[Any]:
@@ -513,6 +542,16 @@ def _turn(result: str, *, ids: bool = False) -> list[Any]:
 def test_call_identity_covers_the_whole_transcript() -> None:
     """Two calls that differ only before their latest step are told apart."""
     assert _identity(_turn("one")) != _identity(_turn("two"))
+
+
+def test_call_identity_changes_with_run_key() -> None:
+    from temporalio.deepagents._model import TemporalModel
+
+    messages = _turn("one")
+    first = TemporalModel._call_identity(messages, run_key=b"workflow\0run-one")
+    second = TemporalModel._call_identity(messages, run_key=b"workflow\0run-two")
+    assert first is not None and second is not None
+    assert first != second
 
 
 def test_call_identity_ignores_message_ids_and_system_prompt() -> None:
