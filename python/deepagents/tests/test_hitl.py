@@ -411,6 +411,55 @@ class CheckpointModuleIdsWorkflow:
         return ids
 
 
+@workflow.defn
+class ConstructorCheckpointIdsWorkflow:
+    """Mint before execute_workflow, then again in the run task."""
+
+    def __init__(self) -> None:
+        self._first = str(checkpoint_id_module.uuid6(clock_seq=0))
+
+    @workflow.run
+    async def run(self) -> list[str]:
+        ids = [self._first, str(checkpoint_id_module.uuid6(clock_seq=0))]
+        mode = "replay" if workflow.unsafe.is_replaying() else "live"
+        for minted in ids:
+            print(f"minted-id {mode} {workflow.info().workflow_id} {minted}")
+        return ids
+
+
+@pytest.mark.asyncio
+async def test_constructor_checkpoint_ids_stable_across_replay(
+    env: WorkflowEnvironment, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from temporalio.deepagents import _checkpoint_ids
+
+    workflow_id = f"da-constructor-ids-{uuid.uuid4()}"
+    task_queue = f"da-constructor-ids-{uuid.uuid4()}"
+    async with Worker(
+        env.client,
+        task_queue=task_queue,
+        workflows=[ConstructorCheckpointIdsWorkflow],
+        plugins=[DeepAgentsPlugin()],
+    ):
+        handle = await env.client.start_workflow(
+            ConstructorCheckpointIdsWorkflow.run,
+            id=workflow_id,
+            task_queue=task_queue,
+        )
+        result = await handle.result()
+        history = await handle.fetch_history()
+
+    assert len(set(result)) == 2
+    assert _printed_ids(capsys.readouterr().out, "live", workflow_id) == result
+    node, _ = _checkpoint_ids._run_id_bits(handle.result_run_id or "")
+    assert all(checkpoint_id_module.UUID(value).node == node for value in result)
+
+    await Replayer(
+        workflows=[ConstructorCheckpointIdsWorkflow], plugins=[DeepAgentsPlugin()]
+    ).replay_workflow(history)
+    assert _printed_ids(capsys.readouterr().out, "replay", workflow_id) == result
+
+
 @pytest.mark.asyncio
 async def test_saver_side_checkpoint_ids_stable_across_replay(
     env: WorkflowEnvironment, capsys: pytest.CaptureFixture[str]

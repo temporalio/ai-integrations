@@ -106,12 +106,13 @@ class _InstanceState:
 # Update handlers — inside the task the SDK runs that handler in, and every
 # task the handler starts (LangGraph's included) inherits it, so the state
 # is found without asking ``workflow.info()`` for an identity that an
-# outbound interceptor may replace. ``None`` (the default, and what Query
-# handlers and Update validators run with) means "not a recorded execution
-# path of a plugin-enabled instance": LangGraph's own ``uuid6`` answers.
+# outbound interceptor may replace. During workflow construction, before a
+# handler task exists, the same state is read from the instance runtime.
+# Queries and Update validators use native ``uuid6`` because they do not replay.
 _current_state: contextvars.ContextVar[_InstanceState | None] = contextvars.ContextVar(
     "temporalio_deepagents_checkpoint_ids", default=None
 )
+_RUNTIME_STATE_ATTR = "_temporal_deepagents_checkpoint_id_state"
 
 
 def _uuid6_int(tick: int, node: int, clock_seq: int) -> int:
@@ -259,6 +260,15 @@ def _install_locked() -> None:
         # reference imported while patched (``from ... import uuid6``) keeps
         # working after the last worker uninstalls the patch.
         state = _current_state.get()
+        if workflow.in_workflow():
+            # The SDK constructs the workflow object before execute_workflow
+            # runs. At that point the instance has no workflow object yet,
+            # but its inbound interceptor already owns the minting state.
+            # Queries and Update validators run after construction and keep
+            # using native uuid6, as they are not replayed.
+            runtime = workflow._Runtime.current()
+            if runtime.workflow_instance() is None:
+                state = getattr(runtime, _RUNTIME_STATE_ATTR, None)
         if state is not None and workflow.in_workflow():
             return _workflow_uuid6(state, node, clock_seq)
         return original(node, clock_seq)
@@ -309,6 +319,12 @@ class CheckpointIdInterceptor(Interceptor):
             def __init__(self, next: WorkflowInboundInterceptor) -> None:
                 super().__init__(next)
                 self._state = _InstanceState()
+                # SDK interceptor construction precedes workflow __init__.
+                # Store the same state on the SDK's per-instance runtime so
+                # constructor mints can find it before any handler task runs.
+                runtime = workflow._Runtime.maybe_current()
+                if runtime is not None:
+                    setattr(runtime, _RUNTIME_STATE_ATTR, self._state)
 
             async def execute_workflow(self, input: ExecuteWorkflowInput) -> Any:
                 _current_state.set(self._state)
