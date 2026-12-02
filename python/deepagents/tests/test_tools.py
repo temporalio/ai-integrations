@@ -1238,6 +1238,14 @@ async def test_sync_call_histories_from_0x_replay(
 with workflow.unsafe.imports_passed_through():
     from langchain.agents.middleware import AgentMiddleware  # noqa: E402
 
+    from tests.helpers.failing_search_tools import (  # noqa: E402
+        DOWN_TOOL,
+        FAST_RETRY,
+        REJECTED_TOOL,
+        down_search,
+        rejected_search,
+    )
+
 from temporalio.exceptions import is_cancelled_exception  # noqa: E402
 
 
@@ -1268,20 +1276,6 @@ class ReturnToolFailuresToModel(AgentMiddleware):
             )
 
 
-@activity.defn
-async def rejected_search(query: str) -> str:
-    """Search a source that rejects the query for good (non-retryable)."""
-    raise ApplicationError(
-        f"source rejected {query!r}", type="SourceRejected", non_retryable=True
-    )
-
-
-@activity.defn
-async def down_search(query: str) -> str:
-    """Search a source that is down (retryable, never recovers)."""
-    raise RuntimeError(f"search backend down for {query!r}")
-
-
 # Set once the stalled_search body has started, so the cancellation test
 # cancels a provably running activity instead of racing a fixed sleep.
 _stalled_started = asyncio.Event()
@@ -1297,11 +1291,15 @@ async def stalled_search(query: str) -> str:
 
 # Bounded, fast retries: an exhausted policy costs the test a fraction of a
 # second instead of Temporal's default backoff.
-_FAST_RETRY = RetryPolicy(
-    initial_interval=timedelta(milliseconds=20),
-    maximum_interval=timedelta(milliseconds=20),
-    maximum_attempts=2,
-)
+_FAST_RETRY = FAST_RETRY
+
+
+def test_failure_tools_are_registered_before_any_workflow_runs() -> None:
+    """A fresh activity worker can resolve either prebound tool immediately."""
+    from temporalio.deepagents._tools import get_registered_tool
+
+    assert get_registered_tool(REJECTED_TOOL.name) is not None
+    assert get_registered_tool(DOWN_TOOL.name) is not None
 
 
 async def _agent_final_message(tool: Any, middleware: Sequence[Any] = ()) -> str:
@@ -1327,11 +1325,7 @@ def _failing_tool(seam: str, mode: str) -> Any:
                 start_to_close_timeout=timedelta(seconds=20), retry_policy=retry
             ),
         )
-    return tool_as_activity(
-        body,
-        start_to_close_timeout=timedelta(seconds=20),
-        activity_options={"retry_policy": retry},
-    )
+    return REJECTED_TOOL if mode == "non_retryable" else DOWN_TOOL
 
 
 @workflow.defn
