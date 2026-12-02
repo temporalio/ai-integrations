@@ -48,6 +48,8 @@ type priorContextModel struct {
 
 func (m *priorContextModel) Name() string { return "prior-context-model" }
 
+func (m *priorContextModel) Capabilities() model.Capabilities { return m.inner.Capabilities() }
+
 func (m *priorContextModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	if req != nil {
 		lastRequestContents = len(req.Contents)

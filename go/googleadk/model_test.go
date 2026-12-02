@@ -10,8 +10,11 @@ import (
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/workflow"
 
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/genai"
 
 	"go.temporal.io/googleadk"
 )
@@ -41,6 +44,72 @@ func TestSingleAgentRoutesModelToActivity(t *testing.T) {
 	assert.Contains(t, res.Texts, "hello from the worker")
 	// Exactly one model turn => exactly one InvokeModel Activity.
 	assert.Equal(t, 1, counter.get(googleadk.InvokeModelActivityName))
+}
+
+func TestModelOutputSchemaWithTools(t *testing.T) {
+	schema := &genai.Schema{
+		Type:       genai.TypeObject,
+		Properties: map[string]*genai.Schema{"city": {Type: genai.TypeString}},
+		Required:   []string{"city"},
+	}
+	for _, tc := range []struct {
+		name       string
+		modelName  string
+		options    []googleadk.ModelOption
+		wantNative bool
+	}{
+		{name: "Gemini default", modelName: "publishers/google/models/Gemini-3-flash"},
+		{name: "custom model default", modelName: "custom-model", wantNative: true},
+		{
+			name:      "Gemini with native support",
+			modelName: "gemini-3-flash",
+			options: []googleadk.ModelOption{
+				googleadk.WithModelCapabilities(model.Capabilities{AcceptsOutputSchemaAndTools: true}),
+			},
+			wantNative: true,
+		},
+		{
+			name:      "custom model without native support",
+			modelName: "custom-model",
+			options:   []googleadk.ModelOption{googleadk.WithModelCapabilities(model.Capabilities{})},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &ruleModel{name: tc.modelName, rule: func(req *model.LLMRequest) *model.LLMResponse {
+				if assert.NotNil(t, req.Config) {
+					if tc.wantNative {
+						assert.Equal(t, schema, req.Config.ResponseSchema)
+						assert.Equal(t, "application/json", req.Config.ResponseMIMEType)
+						assert.ElementsMatch(t, []string{"lookup"}, declaredNames(req))
+					} else {
+						assert.Nil(t, req.Config.ResponseSchema)
+						assert.Empty(t, req.Config.ResponseMIMEType)
+						assert.ElementsMatch(t, []string{"lookup", "set_model_response"}, declaredNames(req))
+					}
+				}
+				return googleadk.TextResponse(`{"city":"Paris"}`)
+			}}
+			var s testsuite.WorkflowTestSuite
+			env, counter := newEnv(t, &s, googleadk.Config{
+				Models: map[string]googleadk.ModelFactory{tc.modelName: backend.factory()},
+			})
+			env.ExecuteWorkflow(func(ctx workflow.Context) (runResult, error) {
+				lookup, err := noopTool("lookup", "Look up a city")
+				if err != nil {
+					return runResult{}, err
+				}
+				return runAgent(ctx, agentBuild{
+					modelName:    tc.modelName,
+					modelOpts:    tc.options,
+					outputSchema: schema,
+					userMessage:  "Name a city",
+					tools:        []tool.Tool{lookup},
+				})
+			})
+			require.NoError(t, env.GetWorkflowError())
+			assert.Equal(t, 1, counter.get(googleadk.InvokeModelActivityName))
+		})
+	}
 }
 
 // TestModelFactoryLookupByName proves the Activity reconstructs the model from

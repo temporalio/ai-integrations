@@ -44,19 +44,17 @@ This package depends on the deterministic ADK `platform` seams
 (`WithTimeProvider`, `WithUUIDProvider`, `WithTaskRunner`), `tool/toolutils.PackTool`,
 and the `model.NewLLM` registry lookup from upstream `google.golang.org/adk/v2`
 (the registry itself stays application-owned; this package never registers into it).
-This package requires Go 1.26.10+ and supports ADK v2.6.0 through v2.8.x.
-Nightly checks use the latest v2.8 patch because v2.9.0 added a required
-`Capabilities` method to `model.LLM`. [ADK interface change](https://github.com/google/adk-go/pull/2492)
-
+This package requires Go 1.26.10+ and ADK v2.9.0+. Custom `model.LLM`
+implementations must provide `Capabilities() model.Capabilities` when upgrading.
 The replay-safe telemetry gate composes `workflow.IsReadOnly`.
 
 ADK's agent loop runs in your Workflow, so an ADK release can change what a
-History replays into. Treat an ADK upgrade as a Workflow code change: let open
-runs finish first, or keep them on their Workers with Worker Versioning. ADK
-v2.8.0 is such a release. For example, a History in which a remote A2A call
-failed, or in which the model called a tool that was not available, does not
-replay the same way on ADK v2.8.0 as on v2.6.0 to v2.7.1, in either direction
-(see **Remote A2A agents** and **MCP, statelessly** below).
+History replays into. Treat an ADK upgrade as a Workflow code change. Let open
+runs finish first, or keep them on their Workers with Worker Versioning. In
+particular, histories written on ADK v2.6.0 to v2.7.1 can replay differently
+after upgrading to v2.9.0 because of changes introduced in v2.8.0. This affects
+runs with failed remote A2A calls or calls to unavailable tools (see **Remote
+A2A agents** and **MCP, statelessly** below).
 
 ## Samples
 
@@ -189,6 +187,14 @@ Register each factory under a name its provider accepts. ADK copies the
 send that name to the provider, not the name they were built with. So a
 factory registered as `"fast"` that builds a `gemini-3.8-flash` model asks the
 Gemini API for a model named `fast`.
+
+When an agent configures both tools and an output schema, `NewModel` defaults
+to ADK's `set_model_response` tool for Gemini model names and a native output
+schema for other model names, matching how older ADK releases handled this
+adapter. Set `WithModelCapabilities` to match the Worker model if it uses a
+different strategy, such as a Vertex AI model with native support for schemas
+and tools. Supply the capabilities as deterministic Workflow configuration.
+Use Worker Versioning or let open runs finish before changing this setting.
 
 ## What you get
 

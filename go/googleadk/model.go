@@ -44,6 +44,7 @@ func StreamServer(ctx workflow.Context) error {
 // workflow — credentials never leave the worker.
 type TemporalModel struct {
 	name                   string
+	capabilities           model.Capabilities
 	activityOptions        workflow.ActivityOptions
 	summaryFn              func(*model.LLMRequest) string
 	streamingTopic         string
@@ -52,6 +53,13 @@ type TemporalModel struct {
 
 // ModelOption customizes a TemporalModel.
 type ModelOption func(*TemporalModel)
+
+// WithModelCapabilities configures the capabilities ADK uses to build requests
+// in the Workflow. Pass the worker-side model's capabilities as deterministic
+// configuration. Changing them can change the requests made by in-flight runs.
+func WithModelCapabilities(capabilities model.Capabilities) ModelOption {
+	return func(m *TemporalModel) { m.capabilities = capabilities }
+}
 
 // WithModelActivityOptions sets the base Activity options for the InvokeModel
 // Activity (StartToCloseTimeout, RetryPolicy, TaskQueue, ...). A zero
@@ -87,8 +95,20 @@ func WithStreaming(topic string, batchInterval time.Duration) ModelOption {
 // ModelFactory registered in NewActivities, by the application-owned ADK model
 // registry (model.Register), or — for gemini-* names neither of those knows —
 // by a built-in zero-config Gemini fallback.
+//
+// By default, ADK uses its structured-response tool for Gemini model names when
+// tools and an output schema are both configured. Other model names use the
+// native output schema. Use WithModelCapabilities to match a specific backend.
 func NewModel(name string, opts ...ModelOption) *TemporalModel {
-	m := &TemporalModel{name: name}
+	// Preserve the output schema strategy ADK selected by model name for this
+	// adapter before v2.9.
+	modelName := name[strings.LastIndexByte(name, '/')+1:]
+	m := &TemporalModel{
+		name: name,
+		capabilities: model.Capabilities{
+			AcceptsOutputSchemaAndTools: !strings.HasPrefix(strings.ToLower(modelName), "gemini-"),
+		},
+	}
 	for _, o := range opts {
 		o(m)
 	}
@@ -100,6 +120,9 @@ func NewModel(name string, opts ...ModelOption) *TemporalModel {
 // BeforeModelCallback may change; the worker-side model then receives the
 // changed name, as it would outside Temporal.
 func (m *TemporalModel) Name() string { return m.name }
+
+// Capabilities reports the model capabilities available to ADK in the Workflow.
+func (m *TemporalModel) Capabilities() model.Capabilities { return m.capabilities }
 
 // GenerateContent dispatches the model call to the InvokeModel Activity and
 // yields the (aggregated) response. It runs on the workflow side; the real model

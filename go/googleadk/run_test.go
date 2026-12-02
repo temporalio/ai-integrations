@@ -680,6 +680,8 @@ type errorModel struct {
 
 func (m *errorModel) Name() string { return m.name }
 
+func (m *errorModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (m *errorModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		yield(nil, &genai.APIError{Code: m.code, Message: "boom"})

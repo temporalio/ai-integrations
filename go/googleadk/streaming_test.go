@@ -39,6 +39,8 @@ type chunkedModel struct {
 
 func (m *chunkedModel) Name() string { return m.name }
 
+func (m *chunkedModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (m *chunkedModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	m.mu.Lock()
 	m.sawStream = stream

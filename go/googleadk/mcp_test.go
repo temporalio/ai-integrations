@@ -53,6 +53,8 @@ func newRecordingModel(name string, responses ...*model.LLMResponse) *recordingM
 
 func (m *recordingModel) Name() string { return m.inner.Name() }
 
+func (m *recordingModel) Capabilities() model.Capabilities { return m.inner.Capabilities() }
+
 func (m *recordingModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	m.mu.Lock()
 	m.models = append(m.models, req.Model)
@@ -206,6 +208,8 @@ type ruleModel struct {
 }
 
 func (m *ruleModel) Name() string { return m.name }
+
+func (m *ruleModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (m *ruleModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	names := declaredNames(req)

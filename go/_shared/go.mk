@@ -23,7 +23,7 @@ sync:
 
 # These updates stay in the CI checkout; do not commit nightly dependency drift.
 sync-latest:
-	$(GO) get -u -t ./... $(GO_LATEST_MODULE_VERSIONS)
+	$(GO) get -u -t ./...
 	$(GO) mod tidy
 	$(GO) mod verify
 
