@@ -16,10 +16,6 @@ minimumReleaseAgeExclude:
   - '@openai/agents-core@0.22.0'
   - '@openai/agents-openai@0.22.0'
 
-  # Patched for GHSA-25mm-r35j-6hgm.
-  # Remove this exception once tar 8.0.0 passes the cooldown on 2026-12-12.
-  - 'tar@8.0.0'
-
 overrides:
   # Remove once agents-core no longer pins tar 7.5.22.
-  '@openai/agents-core>tar@7.5.22': '8.0.0'
+  '@openai/agents-core>tar@7.5.22': '8.0.2'
