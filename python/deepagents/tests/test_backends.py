@@ -583,6 +583,39 @@ async def test_timer_heartbeats_snapshot_mutable_checkpoint(in_thread: bool) -> 
     assert all(beat == expected for beat in beats), beats
 
 
+@pytest.mark.parametrize("in_thread", [False, True])
+async def test_timer_heartbeats_allow_noncopyable_details(in_thread: bool) -> None:
+    """A custom detail that cannot be copied still reaches the heartbeat hook."""
+
+    class Detail:
+        def __init__(self) -> None:
+            self.lock = threading.Lock()
+
+    detail = Detail()
+
+    class NoncopyableBackend:
+        def read(self, file_path: str) -> str:
+            activity.heartbeat(detail)
+            return file_path
+
+        async def aread(self, file_path: str) -> str:
+            activity.heartbeat(detail)
+            return file_path
+
+    ref = f"noncopyable-checkpoint-{uuid.uuid4()}"
+    register_backend(ref, NoncopyableBackend())
+    env = _heartbeat_env(timedelta(seconds=0.1))
+    beats: list[tuple[Any, ...]] = []
+    env.on_heartbeat = lambda *details: beats.append(details)
+    await env.run(
+        DeepAgentActivities(backend_ops_in_thread=in_thread).backend_op,
+        BackendOpInput(
+            backend_ref=ref, op="read" if in_thread else "aread", args=["notes.txt"]
+        ),
+    )
+    assert any(beat == (detail,) for beat in beats)
+
+
 TEXT_FILE = ("/notes.txt", b"hello\n")
 # A PNG header: not valid UTF-8, so it cannot ride as text either.
 BINARY_FILE = ("/image.png", b"\x89PNG\r\n\x1a\n")

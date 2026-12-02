@@ -195,6 +195,16 @@ class BackendOpOutput:
 # ---------------------------------------------------------------------------
 
 
+def _snapshot(details: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Freeze mutable details where possible without breaking valid heartbeats."""
+    try:
+        return copy.deepcopy(details)
+    except Exception:
+        # A custom payload converter may handle objects deepcopy cannot copy.
+        # Preserve the previous heartbeat behavior for those objects.
+        return details
+
+
 def _auto_heartbeater(fn: Callable) -> Callable:
     """Heartbeat at half the configured ``heartbeat_timeout`` while ``fn`` runs.
 
@@ -220,12 +230,12 @@ def _auto_heartbeater(fn: Callable) -> Callable:
             # A caller may mutate a progress object after reporting it. Keep
             # the last reported value, not references to live backend state.
             latest: list[tuple[Any, ...]] = [
-                copy.deepcopy(tuple(activity.info().heartbeat_details))
+                _snapshot(tuple(activity.info().heartbeat_details))
             ]
             if send is not None:
 
                 def record(*details: Any) -> None:
-                    latest[0] = copy.deepcopy(details)
+                    latest[0] = _snapshot(details)
                     send(*details)
 
                 token = activity._Context.set(  # pyright: ignore[reportPrivateUsage]
@@ -323,7 +333,7 @@ async def _call_backend(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) ->
             def heartbeat_from_thread(*details: Any) -> None:
                 # The backend can mutate progress before the loop handles this
                 # callback, so freeze it on the reporting thread as well.
-                snapshot = copy.deepcopy(details)
+                snapshot = _snapshot(details)
                 loop.call_soon_threadsafe(heartbeat, *snapshot)
 
             activity._Context.set(  # pyright: ignore[reportPrivateUsage]
