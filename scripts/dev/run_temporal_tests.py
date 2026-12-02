@@ -191,13 +191,18 @@ def run_tests(
 ) -> tuple[int, str | None]:
     """Return the test status and the reason to retry, if any."""
     env = {**os.environ, TEST_ADDRESS: address}
-    windows_pytest = sys.platform == "win32" and Path(command[0]).stem.lower() == "pytest"
-    if windows_pytest:
+    pytest_args_start = None
+    if sys.platform == "win32":
+        if Path(command[0]).stem.lower() == "pytest":
+            pytest_args_start = 1
+        elif command[1:3] == ["-m", "pytest"]:
+            pytest_args_start = 3
+    if pytest_args_start is not None:
         # Load this file as a pytest plugin in the controller and every xdist worker.
         module_path = Path(__file__).resolve()
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(module_path.parent), env.get("PYTHONPATH"))))
         env[WINSOCK_FAILURE_MARKER] = str(retry_marker)
-        command = [command[0], "-p", module_path.stem, *command[1:]]
+        command = [*command[:pytest_args_start], "-p", module_path.stem, *command[pytest_args_start:]]
     with subprocess.Popen(command, env=env, start_new_session=os.name != "nt") as tests:
         try:
             while (status := tests.poll()) is None:
@@ -206,7 +211,7 @@ def run_tests(
                     return 1, f"Temporal dev server exited with status {server_status} during tests"
                 time.sleep(POLL_INTERVAL)
             check_cancellation()
-            if status == 1 and windows_pytest and retry_marker.exists():
+            if status == 1 and pytest_args_start is not None and retry_marker.exists():
                 return status, "Windows pytest socket-pair setup failed with WinError 10055"
             if status > 0 and status not in (130, 0xC000013A) and not server_healthy(cli, address):
                 time.sleep(1)

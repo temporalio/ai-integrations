@@ -120,11 +120,12 @@ def test_pytest_reports_winsock_socket_setup_failure(monkeypatch, tmp_path, phas
     assert marker.exists() == expected
 
 
+@pytest.mark.parametrize("invocation", [["pytest"], ["python", "-m", "pytest"]])
 @pytest.mark.parametrize(
     ("status", "reported", "retry"),
     [(1, True, True), (1, False, False), (0, True, False), (130, True, False), (0xC000013A, True, False)],
 )
-def test_windows_pytest_retry_uses_reported_socket_error(monkeypatch, tmp_path, status, reported, retry):
+def test_windows_pytest_retry_uses_reported_socket_error(monkeypatch, tmp_path, invocation, status, reported, retry):
     monkeypatch.setattr(launcher.sys, "platform", "win32")
     marker = tmp_path / "winsock"
     tests = MagicMock()
@@ -136,9 +137,9 @@ def test_windows_pytest_retry_uses_reported_socket_error(monkeypatch, tmp_path, 
     if reported:
         marker.touch()
 
-    result, reason = launcher.run_tests(Path("temporal"), Mock(), "127.0.0.1:1234", ["pytest", "-n", "4"], marker)
+    result, reason = launcher.run_tests(Path("temporal"), Mock(), "127.0.0.1:1234", [*invocation, "-n", "4"], marker)
 
-    assert popen.call_args.args[0] == ["pytest", "-p", "run_temporal_tests", "-n", "4"]
+    assert popen.call_args.args[0] == [*invocation, "-p", "run_temporal_tests", "-n", "4"]
     assert popen.call_args.kwargs["env"][launcher.WINSOCK_FAILURE_MARKER] == str(marker)
     assert result == status
     assert reason == ("Windows pytest socket-pair setup failed with WinError 10055" if retry else None)
