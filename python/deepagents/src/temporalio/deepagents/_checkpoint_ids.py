@@ -41,7 +41,7 @@ import contextvars
 import hashlib
 import importlib.util
 import threading
-from typing import Any
+from typing import Any, cast
 
 from temporalio import workflow
 from temporalio.worker import (
@@ -113,7 +113,7 @@ _current_state: contextvars.ContextVar[object] = contextvars.ContextVar(
     "temporalio_deepagents_checkpoint_ids", default=None
 )
 _RUNTIME_STATE_ATTR = "_temporal_deepagents_checkpoint_id_state"
-_NATIVE_IDS = object()
+_NATIVE_IDS = "temporalio.deepagents.native-checkpoint-ids"
 
 
 def _uuid6_int(tick: int, node: int, clock_seq: int) -> int:
@@ -261,15 +261,17 @@ def _install_locked() -> None:
         # reference imported while patched (``from ... import uuid6``) keeps
         # working after the last worker uninstalls the patch.
         state = _current_state.get()
-        if workflow.in_workflow():
-            # Construction must prefer this instance's runtime: a new run can
-            # inherit the previous run's context. Constructor-spawned tasks
-            # inherit the state set in the inbound interceptor constructor.
-            runtime = workflow._Runtime.current()
-            if runtime.workflow_instance() is None:
-                state = getattr(runtime, _RUNTIME_STATE_ATTR, None)
-        if isinstance(state, _InstanceState) and workflow.in_workflow():
-            return _workflow_uuid6(state, node, clock_seq)
+        if workflow.in_workflow() and state != _NATIVE_IDS:
+            # The runtime is per workflow instance, even for a constructor
+            # task that runs after instance setup. A copied context can hold
+            # another run's state (or none), so use this runtime's state for
+            # every replayed mint. A Worker without this plugin has no state.
+            state = getattr(workflow._Runtime.current(), _RUNTIME_STATE_ATTR, None)
+        # The workflow sandbox can import this module separately from the
+        # worker's patch closure, so isinstance(state, _InstanceState) would
+        # reject a valid state created by the other module instance.
+        if state is not None and state != _NATIVE_IDS and workflow.in_workflow():
+            return _workflow_uuid6(cast(_InstanceState, state), node, clock_seq)
         return original(node, clock_seq)
 
     for module in modules:
@@ -324,9 +326,6 @@ class CheckpointIdInterceptor(Interceptor):
                 runtime = workflow._Runtime.maybe_current()
                 if runtime is not None:
                     setattr(runtime, _RUNTIME_STATE_ATTR, self._state)
-                    # asyncio.create_task in workflow __init__ copies this
-                    # context, even if the task runs after instance setup.
-                    _current_state.set(self._state)
 
             async def execute_workflow(self, input: ExecuteWorkflowInput) -> Any:
                 _current_state.set(self._state)
