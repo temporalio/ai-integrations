@@ -5,7 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  '@openai/agents-core>tar@7.5.22': 8.0.5
+  '@openai/agents-core>tar@7.5.22': 8.0.0
 
 importers:
 
@@ -2495,8 +2495,8 @@ packages:
     resolution: {integrity: sha512-uxc/zpqFg6x7C8vOE7lh6Lbda8eEL9zmVm/PLeTPBRhh1xCgdWaQ+J1CUieGpIfm2HdtsUpRv+HshiasBMcc6A==}
     engines: {node: '>=6'}
 
-  tar@8.0.5:
-    resolution: {integrity: sha512-iYroSHv/iVs5Bfy7uXCZVTye64oecqEETP3jvxksDcJlf8E3hreHYyhT+Qu7b+JgniditLaQbk4ZujNAnPEX9w==}
+  tar@8.0.0:
+    resolution: {integrity: sha512-tpXKQS/jFJRDHsrSWBJf4SFCS7R2L/l7yDlujqDVMtb/Vafxcix6pbpHRjAsWUC0MwUfgjo+LYcYwQEpxbGV5Q==}
     engines: {node: '>=22'}
 
   temp-dir@3.0.0:
@@ -3058,7 +3058,7 @@ snapshots:
       '@standard-schema/spec': 1.1.0
       debug: 4.4.3
       openai: 7.45.1(zod@4.6.5)
-      tar: 8.0.5
+      tar: 8.0.0
     optionalDependencies:
       '@modelcontextprotocol/client': 2.4.0
       zod: 4.6.5
@@ -5169,7 +5169,7 @@ snapshots:
 
   tapable@2.3.3: {}
 
-  tar@8.0.5: {}
+  tar@8.0.0: {}
 
   temp-dir@3.0.0: {}
 
