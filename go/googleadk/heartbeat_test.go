@@ -50,8 +50,6 @@ type slowModel struct {
 // Name implements model.LLM.
 func (m *slowModel) Name() string { return m.name }
 
-func (m *slowModel) Capabilities() model.Capabilities { return model.Capabilities{} }
-
 // GenerateContent implements model.LLM by sleeping for the configured delay
 // before yielding (or not yielding, when chunks == 0).
 func (m *slowModel) GenerateContent(ctx context.Context, _ *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {

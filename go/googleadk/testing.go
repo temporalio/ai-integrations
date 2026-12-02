@@ -40,12 +40,6 @@ func (m *FakeModel) WithName(name string) *FakeModel {
 // Name implements model.LLM.
 func (m *FakeModel) Name() string { return m.name }
 
-// Capabilities reports that scripted responses accept an output schema and tools
-// together in a request.
-func (m *FakeModel) Capabilities() model.Capabilities {
-	return model.Capabilities{AcceptsOutputSchemaAndTools: true}
-}
-
 // GenerateContent implements model.LLM by yielding the next scripted response.
 func (m *FakeModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
