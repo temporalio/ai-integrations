@@ -90,6 +90,44 @@ test('A Workflow with a deterministic OpenAI helper can replay with the plugin',
   await t.notThrowsAsync(Worker.runReplayHistory({ workflowBundle, plugins: [plugin] }, history));
 });
 
+test('A Workflow using a caller-provided exact OpenAI alias can replay with the plugin', async (t) => {
+  const { createWorker, taskQueue } = helpers(t);
+  const workflowsPath = require.resolve('../../src/__tests__/workflows/openai-error-alias.cjs');
+  const webpackConfigHook: NonNullable<Parameters<typeof bundleWorkflowCode>[0]['webpackConfigHook']> = (config) => ({
+    ...config,
+    resolve: {
+      ...config.resolve,
+      alias: { ...(config.resolve?.alias as object), openai$: 'openai/error' },
+    },
+  });
+  const worker = await createWorker({
+    workflowBundle: await bundleWorkflowCode({ workflowsPath, webpackConfigHook }),
+  });
+  const history = await worker.runUntil(async () => {
+    const handle = await t.context.env.client.workflow.start('openAIErrorAliasWorkflow', {
+      taskQueue,
+      workflowId: `openai-error-alias-${taskQueue}`,
+      workflowExecutionTimeout: '15 seconds',
+    });
+    t.is(await handle.result(), '400 alias works');
+    return handle.fetchHistory();
+  });
+  const plugin = new OpenAIAgentsPlugin({ modelProvider: new FakeModelProvider([]) });
+  const arrayAliasHook: typeof webpackConfigHook = (config) => {
+    const configured = webpackConfigHook(config);
+    const alias = Object.entries(configured.resolve?.alias ?? {}).map(([key, value]) => ({
+      name: key.replace(/\$$/, ''),
+      alias: value,
+      onlyModule: key.endsWith('$'),
+    }));
+    return { ...configured, resolve: { ...configured.resolve, alias } };
+  };
+  for (const hook of [webpackConfigHook, arrayAliasHook]) {
+    const workflowBundle = await bundleWorkflowCode({ workflowsPath, webpackConfigHook: hook, plugins: [plugin] });
+    await t.notThrowsAsync(Worker.runReplayHistory({ workflowBundle, plugins: [plugin] }, history));
+  }
+});
+
 test('A Workflow module with ES module imports bundles one copy of @openai/agents-core with async chunks off', async (t) => {
   const plugin = new OpenAIAgentsPlugin({ modelProvider: new FakeModelProvider([]) });
   // These configs avoid the async chunk, so a bundle with both builds of @openai/agents-core would
