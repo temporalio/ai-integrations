@@ -263,11 +263,10 @@ def _install_locked() -> None:
         state = _current_state.get()
         if workflow.in_workflow():
             # Construction must prefer this instance's runtime: a new run can
-            # inherit the previous run's context. A task spawned by this
-            # constructor may run after construction, before execute_workflow
-            # sets its context; then a missing context uses the same runtime.
+            # inherit the previous run's context. Constructor-spawned tasks
+            # inherit the state set in the inbound interceptor constructor.
             runtime = workflow._Runtime.current()
-            if runtime.workflow_instance() is None or state is None:
+            if runtime.workflow_instance() is None:
                 state = getattr(runtime, _RUNTIME_STATE_ATTR, None)
         if isinstance(state, _InstanceState) and workflow.in_workflow():
             return _workflow_uuid6(state, node, clock_seq)
@@ -325,6 +324,9 @@ class CheckpointIdInterceptor(Interceptor):
                 runtime = workflow._Runtime.maybe_current()
                 if runtime is not None:
                     setattr(runtime, _RUNTIME_STATE_ATTR, self._state)
+                    # asyncio.create_task in workflow __init__ copies this
+                    # context, even if the task runs after instance setup.
+                    _current_state.set(self._state)
 
             async def execute_workflow(self, input: ExecuteWorkflowInput) -> Any:
                 _current_state.set(self._state)
