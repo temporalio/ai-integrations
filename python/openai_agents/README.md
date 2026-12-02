@@ -1142,6 +1142,42 @@ the same topic, the event can land among those events. Set
 to make the run raise only after the activity has published it, which
 keeps the event ahead of the next model call's events.
 
+## Model Calls in Background Mode
+
+With `background=True` in `ModelSettings.extra_args` or `extra_body`, OpenAI runs a
+Responses call as a job and answers the request with the response's ID before the response
+finishes. Outside Temporal, the Agents SDK takes that first answer for the model's reply.
+The model activity instead waits for the response and returns it when it finishes.
+
+```python
+agent = Agent(
+    name="Researcher",
+    instructions="Research the question in depth.",
+    model_settings=ModelSettings(extra_args={"background": True}),
+)
+```
+
+The activity records the response's ID in its heartbeat details. When an attempt ends
+before the response finishes, because the Worker shut down or crashed or the attempt timed
+out, the retry continues the same response instead of sending the request again. The
+interrupted call is billed once, and a call longer than `start_to_close_timeout` finishes
+on a later attempt. A retry that finds the response failed, incomplete, cancelled or
+deleted starts a new one, as a retry without background mode does.
+
+When the workflow cancels the activity, the activity cancels the response. As under
+[Streaming](#streaming), the cancel reaches the activity through its heartbeat, so it needs
+a `heartbeat_timeout`, and with the default `cancellation_type` (`TRY_CANCEL`) a workflow
+that closes right away doesn't wait for it. Set
+`cancellation_type=ActivityCancellationType.WAIT_CANCELLATION_COMPLETED` to have the
+response cancelled before the workflow closes. A response that no attempt reads, such as
+one whose workflow closed first or whose last attempt failed, runs to the end and is billed.
+
+Only non-streaming calls through the plugin's default provider, on the Responses API over
+HTTP, are waited for and continued. Streamed calls, a custom `model_provider`, Chat
+Completions and the websocket transport pass `background` to the model as they do outside
+Temporal. A local activity (`use_local_activity=True`) has no heartbeat details, so it
+waits for the response and cancels it when an attempt ends early.
+
 ## Feature Support
 
 This integration is presently subject to certain limitations.

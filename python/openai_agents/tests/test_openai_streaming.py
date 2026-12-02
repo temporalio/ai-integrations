@@ -1113,9 +1113,9 @@ def stop_heartbeats_slowly(monkeypatch: pytest.MonkeyPatch, seconds: float) -> N
     meanwhile so that a cancel reaches the activity."""
     heartbeat_every = _heartbeat_decorator._heartbeat_every
 
-    async def slow_to_stop(delay: float) -> None:
+    async def slow_to_stop(delay: float, details: Any) -> None:
         try:
-            await heartbeat_every(delay)
+            await heartbeat_every(delay, details)
         except asyncio.CancelledError:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + seconds

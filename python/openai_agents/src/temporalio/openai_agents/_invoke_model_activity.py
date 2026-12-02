@@ -26,6 +26,7 @@ from agents import (
     ModelSettings,
     ModelTracing,
     OpenAIProvider,
+    OpenAIResponsesModel,
     RunContextWrapper,
     Tool,
     ToolCaller,
@@ -60,10 +61,11 @@ from typing_extensions import Required, TypedDict
 from temporalio import activity
 from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.exceptions import ApplicationError
-from temporalio.openai_agents._heartbeat_decorator import (
-    auto_heartbeater,
-    heartbeating,
+from temporalio.openai_agents._background_responses import (
+    BackgroundResponse,
+    requests_background,
 )
+from temporalio.openai_agents._heartbeat_decorator import heartbeating
 from temporalio.openai_agents._temporal_worker_env_ref import (
     AllowAllWorkerEnvVars,
     _WorkerEnvRefResolver,
@@ -483,36 +485,62 @@ class ModelActivity:
         resolvable_worker_env_vars: Collection[str] | AllowAllWorkerEnvVars = (),
     ):
         """Initialize the activity with a model provider."""
-        self._model_provider = model_provider or OpenAIProvider(
-            openai_client=_default_openai_client()
-        )
+        # The default provider's client, which background model calls go through. A
+        # custom provider's client is out of reach.
+        self._default_client: AsyncOpenAI | None = None
+        if model_provider is None:
+            self._default_client = _default_openai_client()
+            model_provider = OpenAIProvider(openai_client=self._default_client)
+        self._model_provider = model_provider
         self._env_refs = _WorkerEnvRefResolver(resolvable_worker_env_vars)
 
     @activity.defn
-    @auto_heartbeater
     async def invoke_model_activity(self, input: ActivityModelInput) -> ModelResponse:
-        """Activity that invokes a model with the given input."""
+        """Activity that invokes a model with the given input.
+
+        A call in OpenAI's background mode through the default provider waits for the
+        response and records its ID, so that a retry continues the same response.
+        """
         model = self._model_provider.get_model(input.get("model_name"))
         model_settings = _align_implicit_model_settings(input, model)
         tools, handoffs = _build_tools_and_handoffs(input, self._env_refs)
 
-        try:
-            return await model.get_response(
-                system_instructions=input.get("system_instructions"),
-                input=input["input"],
-                model_settings=model_settings,
-                tools=tools,
-                output_schema=input.get("output_schema"),
-                handoffs=handoffs,
-                tracing=ModelTracing(input["tracing"]),
-                previous_response_id=input.get("previous_response_id"),
-                conversation_id=input.get("conversation_id"),
-                prompt=input.get("prompt"),
+        background = None
+        if (
+            self._default_client is not None
+            # Not the websocket subclass, which waits for the response itself.
+            and type(model) is OpenAIResponsesModel
+            and requests_background(model_settings)
+        ):
+            background = BackgroundResponse(self._default_client)
+            # The same model on the wrapped client. A model is explicit when it is
+            # named, as in OpenAIProvider.get_model.
+            model = OpenAIResponsesModel(
+                model=model.model,
+                openai_client=background.client,
+                model_is_explicit=input.get("model_name") is not None,
             )
-        except APIStatusError as e:
-            _raise_for_openai_status(e)
-        except (APIError, ResponsesWebSocketError) as e:
-            _raise_for_openai_code(e)
+
+        async with heartbeating(
+            details=background.heartbeat_details if background else None
+        ):
+            try:
+                return await model.get_response(
+                    system_instructions=input.get("system_instructions"),
+                    input=input["input"],
+                    model_settings=model_settings,
+                    tools=tools,
+                    output_schema=input.get("output_schema"),
+                    handoffs=handoffs,
+                    tracing=ModelTracing(input["tracing"]),
+                    previous_response_id=input.get("previous_response_id"),
+                    conversation_id=input.get("conversation_id"),
+                    prompt=input.get("prompt"),
+                )
+            except APIStatusError as e:
+                _raise_for_openai_status(e)
+            except (APIError, ResponsesWebSocketError) as e:
+                _raise_for_openai_code(e)
 
     @activity.defn
     async def invoke_model_activity_streaming(
