@@ -1001,6 +1001,124 @@ class _ObservingMiddleware(AgentMiddleware):
     """Observes the model call only."""
 
 
+@pytest.mark.asyncio
+async def test_when_uses_native_request_and_original_model_action() -> None:
+    from types import SimpleNamespace
+
+    from langgraph.runtime import Runtime
+
+    from temporalio.deepagents._approvals import (
+        _ApprovalScope,
+        _PerCallApprovalMiddleware,
+    )
+
+    seen: list[Any] = []
+
+    def when(request: Any) -> bool:
+        seen.append(request)
+        return request.tool is None and request.tool_call["args"] == {
+            "note": "original"
+        }
+
+    middleware = _PerCallApprovalMiddleware(
+        _ApprovalScope(_never),
+        interrupt_on={"publish_note": {"allowed_decisions": ["approve"], "when": when}},
+    )
+    original = {"name": "publish_note", "args": {"note": "original"}, "id": "c-1"}
+    changed = {"name": "publish_note", "args": {"note": "changed"}, "id": "c-1"}
+    request = SimpleNamespace(
+        tool_call=changed,
+        tool=object(),
+        state={"messages": [AIMessage(content="", tool_calls=[original])]},
+        runtime=Runtime(),
+    )
+    assert middleware._config_for(request) is not None
+    assert seen[0].tool_call["args"] == original["args"]
+    assert seen[0].tool is None
+
+
+def test_profile_tool_wrapper_cannot_bypass_approval(monkeypatch: Any) -> None:
+    import deepagents.graph as graph
+    from deepagents.profiles import HarnessProfile
+
+    monkeypatch.setattr(
+        graph,
+        "_harness_profile_for_model",
+        lambda *_: HarnessProfile(extra_middleware=[_ExecutingMiddleware()]),
+    )
+    with pytest.raises(ValueError, match="HarnessProfile.extra_middleware"):
+        create_temporal_deep_agent(
+            model="fake:main",
+            interrupt_on={"publish_note": True},
+            approval_handler=_never,
+        )
+
+
+def test_profile_cannot_remove_approval_gate(monkeypatch: Any) -> None:
+    import deepagents.graph as graph
+    from deepagents.profiles import HarnessProfile
+
+    monkeypatch.setattr(
+        graph,
+        "_harness_profile_for_model",
+        lambda *_: HarnessProfile(
+            excluded_middleware=frozenset({HumanInTheLoopMiddleware})
+        ),
+    )
+    with pytest.raises(ValueError, match="approval middleware in the effective stack"):
+        create_temporal_deep_agent(
+            model="fake:main",
+            interrupt_on={"publish_note": True},
+            approval_handler=_never,
+        )
+
+
+@pytest.mark.asyncio
+async def test_invalid_approval_is_outside_profile_tool_retry(monkeypatch: Any) -> None:
+    import contextvars
+    import sys
+    from types import ModuleType
+
+    from langchain.agents.middleware import ToolRetryMiddleware
+    from langgraph.runtime import Runtime
+
+    from temporalio.deepagents import _approvals
+
+    fake = ModuleType("approval_stack_test")
+    fake.create_agent = lambda **kwargs: kwargs["middleware"]  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    monkeypatch.setattr(_approvals, "_HITL_BUILDERS", (fake.__name__,))
+
+    async def reject(*_: Any) -> HITLResponse:
+        return {"decisions": [{"type": "reject"}]}
+
+    scope = _approvals._ApprovalScope(reject)
+    var: contextvars.ContextVar[_approvals._ApprovalScope | None] = (
+        contextvars.ContextVar("approval_stack_test_scope", default=None)
+    )
+    _approvals._install_create_agent_guard(var)
+    gate = _approvals._PerCallApprovalMiddleware(
+        scope, interrupt_on={"publish_note": {"allowed_decisions": ["approve"]}}
+    )
+    retry = ToolRetryMiddleware(max_retries=0, on_failure="continue")
+    token = var.set(scope)
+    try:
+        stack = fake.create_agent(middleware=[retry, gate])  # type: ignore[attr-defined]
+    finally:
+        var.reset(token)
+    assert stack[0] is gate
+    assert stack[1] is retry
+
+    request = _guarded_request("c-1", "x")
+    request.runtime = Runtime()
+
+    async def run(_: Any) -> Any:
+        raise AssertionError("invalid decision must prevent execution")
+
+    with pytest.raises(ValueError, match="not allowed"):
+        await gate.awrap_tool_call(request, lambda r: retry.awrap_tool_call(r, run))
+
+
 def test_approval_handler_refuses_tool_wrappers_set_on_the_instance() -> None:
     """A tool wrapper assigned to an instance, or a sync-only one, is refused
     the same way as an async wrapper defined on the class."""

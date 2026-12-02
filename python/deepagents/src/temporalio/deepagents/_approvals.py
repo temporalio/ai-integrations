@@ -87,6 +87,7 @@ class _ApprovalScope:
         # Decisions by tool call object, so a call that tool middleware retries
         # is not asked again. The call is kept so its id() is not reused.
         self._decided: dict[int, tuple[Mapping[str, Any], str, Any]] = {}
+        self._uninstalled: set[_PerCallApprovalMiddleware] = set()
 
     def request_id(self, call: Mapping[str, Any]) -> str:
         """The model's tool call id, made unique among every id this scope issued.
@@ -136,14 +137,27 @@ class _PerCallApprovalMiddleware(HumanInTheLoopMiddleware):
     def __init__(self, scope: _ApprovalScope, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._scope = scope
+        scope._uninstalled.add(self)
+
+    @staticmethod
+    def _original_call(request: Any) -> Any:
+        """Use the model's call, before tool middleware can replace its args."""
+        for message in reversed(request.state.get("messages", ())):
+            if isinstance(message, AIMessage):
+                for call in message.tool_calls:
+                    if call.get("id") == request.tool_call.get("id"):
+                        return call
+                break
+        return request.tool_call
 
     def _config_for(self, request: Any) -> Any:
         """The call's interrupt_on config, or None when the call is not guarded."""
-        config = self.interrupt_on.get(request.tool_call["name"])
+        config = self.interrupt_on.get(self._original_call(request)["name"])
         if config is None:
             return None
-        when = config.get("when")
-        if when is not None and not when(request):
+        if not self._should_interrupt(
+            self._original_call(request), config, request.state, _graph_runtime(request)
+        ):
             return None
         return config
 
@@ -154,11 +168,10 @@ class _PerCallApprovalMiddleware(HumanInTheLoopMiddleware):
         config = self._config_for(request)
         if config is None:
             return await handler(request)
-        tool_call = request.tool_call
+        tool_call = self._original_call(request)
         if getattr(request.tool, "return_direct", False):
             raise ValueError(_RETURN_DIRECT_REFUSAL.format(name=tool_call["name"]))
-        # Tool middleware outside this one (ToolRetryMiddleware) can run the
-        # same call again; native HITL reviews a call once, so reuse the decision.
+        # A repeated call keeps its decision; native HITL reviews it once.
         known = self._scope.decision_for(tool_call)
         if known is None:
             decision = await self._ask(request, tool_call, config)
@@ -242,6 +255,12 @@ _TOOL_WRAPPER_REFUSAL = (
     "({name}): it may run a tool without calling the next handler, which "
     "would skip the approval. Remove its wrap_tool_call/awrap_tool_call, or "
     "use the native interrupt (no approval_handler)."
+)
+
+_MISSING_APPROVAL_REFUSAL = (
+    "approval_handler requires its approval middleware in the effective stack; "
+    "the active HarnessProfile excluded it. Remove that excluded_middleware "
+    "entry or use the native interrupt (no approval_handler)."
 )
 
 
@@ -419,12 +438,65 @@ def _install_task_tool_scope(
             scope, pending.scope = pending.scope, None
             token = var.set(scope)
             try:
-                return create(*args, **kwargs)
+                agent = create(*args, **kwargs)
+                if scope._uninstalled:
+                    raise ValueError(_MISSING_APPROVAL_REFUSAL)
+                return agent
             finally:
                 var.reset(token)
 
         setattr(create_sub_agent, _SCOPE_ATTR, True)
         setattr(module, _SUBAGENT_BUILDER, create_sub_agent)
+
+
+def _install_create_agent_guard(
+    var: contextvars.ContextVar[_ApprovalScope | None],
+) -> None:
+    """Inspect the fully assembled stack before LangChain compiles an agent."""
+    from langchain.agents.middleware import ToolRetryMiddleware
+
+    from deepagents.middleware.filesystem import FilesystemMiddleware
+
+    for name in _HITL_BUILDERS:
+        module = importlib.import_module(name)
+        create = module.create_agent
+        if getattr(create, _SCOPE_ATTR, False):
+            continue
+
+        @wraps(create)
+        def guarded_create_agent(
+            *args: Any, _create: Any = create, **kwargs: Any
+        ) -> Any:
+            scope = var.get()
+            if scope is None:
+                return _create(*args, **kwargs)
+            stack = list(kwargs.get("middleware") or ())
+            gates = [m for m in stack if isinstance(m, _PerCallApprovalMiddleware)]
+            if len(gates) > 1:
+                raise ValueError("approval_handler found more than one approval gate")
+            if gates:
+                gate = gates[0]
+                # This is the first tool wrapper, including ahead of the
+                # filesystem wrapper and profile-provided retry middleware.
+                # Invalid decisions then cannot become retry tool messages.
+                for wrapper in stack:
+                    if wrapper is gate or not _wraps_tool_calls(wrapper):
+                        continue
+                    if not isinstance(
+                        wrapper, (FilesystemMiddleware, ToolRetryMiddleware)
+                    ):
+                        raise ValueError(
+                            _TOOL_WRAPPER_REFUSAL.format(
+                                where="HarnessProfile.extra_middleware",
+                                name=type(wrapper).__name__,
+                            )
+                        )
+                kwargs["middleware"] = [gate, *(m for m in stack if m is not gate)]
+                scope._uninstalled.discard(gate)
+            return _create(*args, **kwargs)
+
+        setattr(guarded_create_agent, _SCOPE_ATTR, True)
+        setattr(module, "create_agent", guarded_create_agent)
 
 
 def _installed_switch() -> Any:
@@ -455,6 +527,7 @@ def _installed_switch() -> Any:
     _install_task_tool_scope(
         switch._temporal_approval_scope, switch._temporal_compile_scope
     )
+    _install_create_agent_guard(switch._temporal_approval_scope)
     return switch
 
 
@@ -538,8 +611,19 @@ def check_approval_config(kwargs: Mapping[str, Any]) -> None:
 def approval_scope(handler: ApprovalHandler) -> Generator[None]:
     """Build every ``HumanInTheLoopMiddleware`` in this block as a per-call adapter."""
     var = _installed_switch()._temporal_approval_scope
-    token = var.set(_ApprovalScope(handler))
+    scope = _ApprovalScope(handler)
+    token = var.set(scope)
     try:
         yield
+        if scope._uninstalled:
+            raise ValueError(_MISSING_APPROVAL_REFUSAL)
+    except ValueError as exc:
+        if (
+            scope._uninstalled
+            and "excluded_middleware" in str(exc)
+            and "HumanInTheLoopMiddleware" in str(exc)
+        ):
+            raise ValueError(_MISSING_APPROVAL_REFUSAL) from exc
+        raise
     finally:
         var.reset(token)
