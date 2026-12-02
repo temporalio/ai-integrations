@@ -889,6 +889,12 @@ reference to `uuid6` imported while the worker runs keeps working after it
 stops. An id minted before you deploy this version is not reproduced after it
 (it was already unstable across replay); re-query pending approvals after
 deploying or rolling back rather than trusting ids recorded earlier.
+If an in-flight history puts an old checkpoint-derived id in an Activity input,
+re-querying cannot repair that recorded input: the new worker can fail replay
+before it reaches the approval. Pin those executions to their existing Worker
+Deployment version until they finish, or explicitly restart them under the new
+version with the application's normal recovery procedure. Start new executions
+on this version only after that routing is in place.
 
 Each plugin instance registers five Activities: `deepagents.invoke_model`,
 `deepagents.invoke_model_streaming`, `deepagents.invoke_tool`,

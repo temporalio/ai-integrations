@@ -44,7 +44,7 @@ pytest.importorskip("deepagents")
 pytest.importorskip("langchain_core")
 pytest.importorskip("langgraph")
 
-from temporalio import workflow  # noqa: E402
+from temporalio import activity, workflow  # noqa: E402
 from temporalio.api.common.v1 import WorkflowExecution  # noqa: E402
 from temporalio.api.enums.v1 import EventType, WorkflowTaskFailedCause  # noqa: E402
 from temporalio.api.workflowservice.v1 import (  # noqa: E402
@@ -425,6 +425,63 @@ class ConstructorCheckpointIdsWorkflow:
         for minted in ids:
             print(f"minted-id {mode} {workflow.info().workflow_id} {minted}")
         return ids
+
+
+@activity.defn
+async def echo_checkpoint_id(checkpoint_id: str) -> str:
+    """Put the minted id into an Activity input recorded in workflow history."""
+    return checkpoint_id
+
+
+@workflow.defn
+class ConstructorTaskCheckpointIdWorkflow:
+    """A constructor task can mint after the run task has started."""
+
+    def __init__(self) -> None:
+        self._mint = asyncio.create_task(self._mint_after_yield())
+
+    async def _mint_after_yield(self) -> str:
+        await asyncio.sleep(0)
+        return str(checkpoint_id_module.uuid6(clock_seq=0))
+
+    @workflow.run
+    async def run(self) -> str:
+        minted = await self._mint
+        return await workflow.execute_activity(
+            echo_checkpoint_id,
+            minted,
+            start_to_close_timeout=timedelta(seconds=10),
+        )
+
+
+@pytest.mark.asyncio
+async def test_constructor_task_id_in_activity_input_replays(
+    env: WorkflowEnvironment,
+) -> None:
+    """The constructor task uses the interceptor state after instance setup."""
+    queue = f"da-constructor-task-id-{uuid.uuid4()}"
+    async with Worker(
+        env.client,
+        task_queue=queue,
+        workflows=[ConstructorTaskCheckpointIdWorkflow],
+        activities=[echo_checkpoint_id],
+        plugins=[DeepAgentsPlugin()],
+    ):
+        handle = await env.client.start_workflow(
+            ConstructorTaskCheckpointIdWorkflow.run,
+            id=f"da-constructor-task-id-{uuid.uuid4()}",
+            task_queue=queue,
+        )
+        result = await handle.result()
+        history = await handle.fetch_history()
+    await Replayer(
+        workflows=[ConstructorTaskCheckpointIdWorkflow],
+        plugins=[DeepAgentsPlugin()],
+    ).replay_workflow(history)
+    from temporalio.deepagents import _checkpoint_ids
+
+    node, _ = _checkpoint_ids._run_id_bits(handle.result_run_id or "")
+    assert checkpoint_id_module.UUID(result).node == node
 
 
 @pytest.mark.asyncio

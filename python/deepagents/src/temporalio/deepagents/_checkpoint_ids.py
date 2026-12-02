@@ -109,10 +109,11 @@ class _InstanceState:
 # outbound interceptor may replace. During workflow construction, before a
 # handler task exists, the same state is read from the instance runtime.
 # Queries and Update validators use native ``uuid6`` because they do not replay.
-_current_state: contextvars.ContextVar[_InstanceState | None] = contextvars.ContextVar(
+_current_state: contextvars.ContextVar[object] = contextvars.ContextVar(
     "temporalio_deepagents_checkpoint_ids", default=None
 )
 _RUNTIME_STATE_ATTR = "_temporal_deepagents_checkpoint_id_state"
+_NATIVE_IDS = object()
 
 
 def _uuid6_int(tick: int, node: int, clock_seq: int) -> int:
@@ -261,15 +262,13 @@ def _install_locked() -> None:
         # working after the last worker uninstalls the patch.
         state = _current_state.get()
         if workflow.in_workflow():
-            # The SDK constructs the workflow object before execute_workflow
-            # runs. At that point the instance has no workflow object yet,
-            # but its inbound interceptor already owns the minting state.
-            # Queries and Update validators run after construction and keep
-            # using native uuid6, as they are not replayed.
+            # A task spawned by the constructor inherits the context before
+            # execute_workflow sets it, but may run after construction ends.
+            # The instance runtime retains the state for that task too.
             runtime = workflow._Runtime.current()
-            if runtime.workflow_instance() is None:
+            if state is None:
                 state = getattr(runtime, _RUNTIME_STATE_ATTR, None)
-        if state is not None and workflow.in_workflow():
+        if isinstance(state, _InstanceState) and workflow.in_workflow():
             return _workflow_uuid6(state, node, clock_seq)
         return original(node, clock_seq)
 
@@ -342,13 +341,13 @@ class CheckpointIdInterceptor(Interceptor):
             # the recorded handlers re-derive their ids from, so both run
             # with no state and get LangGraph's own uuid6.
             async def handle_query(self, input: HandleQueryInput) -> Any:
-                _current_state.set(None)
+                _current_state.set(_NATIVE_IDS)
                 return await self.next.handle_query(input)
 
             def handle_update_validator(self, input: HandleUpdateInput) -> None:
                 # Synchronous, and the Update handler runs later in the same
                 # task: restore what was there.
-                token = _current_state.set(None)
+                token = _current_state.set(_NATIVE_IDS)
                 try:
                     self.next.handle_update_validator(input)
                 finally:
