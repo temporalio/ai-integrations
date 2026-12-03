@@ -249,10 +249,14 @@ Otherwise a person is asked about a call that is rejected after the approval.
   non-retryable `ApplicationError` of type `RelayRewriteUnsupported`. An execution intercept can
   answer for the tool or change its result, and the Activity returns what Relay returns.
 - **A governed tool heartbeats on a timer.** When the tool has a `heartbeat_timeout`, the plugin
-  sends a heartbeat at half of it while the guardrails, Relay's intercepts and the Activity run,
-  and during the flush of Relay's events that ends every Activity. For any other Activity with a
-  `heartbeat_timeout` the plugin heartbeats during that flush only. Its heartbeats repeat the
-  details of the Activity's own last heartbeat, so a retry still finds them.
+  sends a heartbeat at half of it while the guardrails, Relay's intercepts and the Activity run.
+  Its heartbeats repeat the details of the Activity's own last heartbeat, so a retry still finds
+  them.
+- **An Activity does not wait for Relay's exporters.** Relay publishes events in the background,
+  and its flush waits for every managed call that is under way in the process. So the plugin
+  does not flush when an Activity ends: a slow model call of another Workflow would hold the
+  Activity back past its Start-to-Close Timeout, and Temporal would run it again. A Worker
+  flushes when it stops.
 - **A decision covers one tool call.** The Workflow records it under the tool call's id, and the
   guardrail allows only that call, the retries of its Activity included. The same call made again
   waits for its own decision, whether the first one was approved or denied.

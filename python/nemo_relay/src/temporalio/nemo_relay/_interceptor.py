@@ -17,7 +17,6 @@ framework: any activity gets the context, whichever plugin started it.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import dataclasses
 import inspect
 import json
@@ -78,7 +77,6 @@ class NeMoRelayInterceptor(
         self,
         *,
         propagate_client_context: bool = False,
-        flush_on_activity_end: bool = True,
         agent_activities: bool | Collection[str] = False,
     ) -> None:
         """Create the interceptor.
@@ -87,8 +85,6 @@ class NeMoRelayInterceptor(
             propagate_client_context: When true, ``start_workflow`` captures the caller's current
                 Relay propagation context so the workflow run continues the caller's trajectory.
                 Off by default because Relay synthesizes a root even when no scope is active.
-            flush_on_activity_end: Await ``nemo_relay.subscribers.flush_async()`` before an
-                activity completes so its events are exported before Temporal records the result.
             agent_activities: Activity types whose attempt scope is a Relay ``Agent`` scope
                 instead of a ``Function`` scope. ``True`` selects every activity. Relay's ATIF
                 exporter writes one trajectory per top-level ``Agent`` scope, so set this for
@@ -97,7 +93,6 @@ class NeMoRelayInterceptor(
         """
         super().__init__()
         self._propagate_client_context = propagate_client_context
-        self._flush_on_activity_end = flush_on_activity_end
         self._agent_activities: bool | frozenset[str] = (
             agent_activities
             if isinstance(agent_activities, bool)
@@ -450,16 +445,12 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
         super().init(self._outbound)
 
     @contextmanager
-    def _heartbeating(self, *, now: bool = False) -> Generator[None]:
+    def _heartbeating(self) -> Generator[None]:
         """Heartbeat at half the activity's heartbeat timeout while the block runs.
 
-        The plugin's own work takes time that the activity's code cannot heartbeat for: the
-        guardrails, the approval lookup and Relay's intercepts before it, and the flush after
-        it. The beats come from a timer, so slow work is not mistaken for a lost worker.
-
-        Args:
-            now: Also heartbeat at once. The activity's own last heartbeat can be almost a
-                whole timeout old.
+        The guardrails, the approval lookup and Relay's intercepts run before the activity's own
+        code, which cannot heartbeat for them. The beats come from a timer, so a slow tool is
+        not mistaken for a lost worker.
         """
         timeout = temporalio.activity.info().heartbeat_timeout
         outbound = self._outbound
@@ -474,8 +465,6 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
                 # executor, that call waits for this event loop.
                 outbound.beat()
 
-        if now:
-            outbound.beat()
         task = asyncio.create_task(beat(timeout.total_seconds() / 2))
         try:
             yield
@@ -502,7 +491,7 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
             return await super().execute_activity(input)
 
         import nemo_relay
-        from nemo_relay import scope, subscribers
+        from nemo_relay import scope
 
         metadata: Any = {
             "temporal.workflow_id": info.workflow_id,
@@ -520,28 +509,20 @@ class _ActivityInbound(temporalio.worker.ActivityInboundInterceptor):
             )
             else nemo_relay.ScopeType.Function
         )
-        # A governed tool heartbeats on a timer for the whole attempt. Any other activity
-        # heartbeats for itself, so for it the timer covers only the flush at the end. A slow
-        # exporter must not let the heartbeat timeout pass after the activity's work is done:
-        # Temporal would run that work again.
-        with contextlib.ExitStack() as heartbeats:
-            if governed:
-                heartbeats.enter_context(self._heartbeating())
-            try:
-                with nemo_relay.use_scope_stack(stack):
-                    with scope.scope(
-                        f"RunActivity:{info.activity_type}",
-                        scope_type,
-                        metadata=metadata,
-                    ):
-                        if tool is None:
-                            return await super().execute_activity(input)
-                        return await self._execute_governed_tool(input, tool)
-            finally:
-                if self._config._flush_on_activity_end:
-                    if not governed:
-                        heartbeats.enter_context(self._heartbeating(now=True))
-                    await subscribers.flush_async()
+        # The activity does not wait for Relay to publish its events. Relay's flush waits for
+        # every managed call that is under way in the process, so a slow model call of another
+        # workflow would hold this activity's completion back past its start-to-close timeout,
+        # and Temporal would run the activity again. The plugin flushes when the worker stops.
+        with nemo_relay.use_scope_stack(stack):
+            with scope.scope(
+                f"RunActivity:{info.activity_type}", scope_type, metadata=metadata
+            ):
+                if tool is None:
+                    return await super().execute_activity(input)
+                # A governed tool heartbeats on a timer. Any other activity heartbeats for
+                # itself.
+                with self._heartbeating():
+                    return await self._execute_governed_tool(input, tool)
 
     async def _execute_governed_tool(
         self, input: temporalio.worker.ExecuteActivityInput, tool: dict[str, Any]

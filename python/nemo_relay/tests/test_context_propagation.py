@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from datetime import timedelta
@@ -9,7 +10,7 @@ from typing import Any
 
 import nemo_relay
 import pytest
-from nemo_relay import scope, subscribers
+from nemo_relay import llm, scope, subscribers
 
 from temporalio import activity, workflow
 from temporalio.client import Client
@@ -51,6 +52,40 @@ class HeartbeatTimeoutWorkflow:
             start_to_close_timeout=timedelta(seconds=30),
             heartbeat_timeout=timedelta(seconds=1),
         )
+
+
+MODEL_CALL_SECONDS = 4.0
+
+
+async def _slow_model(_request: nemo_relay.LLMRequest) -> dict[str, Any]:
+    await asyncio.sleep(MODEL_CALL_SECONDS)
+    return {"model": "stand-in", "choices": []}
+
+
+@activity.defn
+async def slow_model_call() -> str:
+    """Make one Relay-managed model call that takes a while (test double)."""
+    request = nemo_relay.LLMRequest({}, {"model": "stand-in", "messages": []})
+    await llm.execute("nim", request, _slow_model, model_name="stand-in")
+    return "answered"
+
+
+@workflow.defn
+class BusyProcessWorkflow:
+    """Runs a short activity while the model call of another activity is under way."""
+
+    @workflow.run
+    async def run(self) -> int:
+        model_call = workflow.start_activity(
+            slow_model_call, start_to_close_timeout=timedelta(seconds=30)
+        )
+        # Let the model call begin.
+        await workflow.sleep(1)
+        attempt = await workflow.execute_activity(
+            count_attempt, start_to_close_timeout=timedelta(seconds=2)
+        )
+        await model_call
+        return attempt
 
 
 @workflow.defn
@@ -281,9 +316,63 @@ async def test_a_slow_export_does_not_time_out_an_activity_that_is_done(
             )
     finally:
         subscribers.deregister(name)
-    # The activity was done when the plugin began to wait for Relay's export, which took
-    # longer than the heartbeat timeout. The plugin heartbeats during that wait.
+    # The export took longer than the activity's heartbeat timeout. The activity does not
+    # wait for it, so Temporal did not time the attempt out and run it again.
     assert result == 1 and ATTEMPTS == [1]
+
+
+async def test_an_activity_does_not_wait_for_a_model_call_of_another_activity(
+    client: Client,
+    relay_events: RelayEvents,  # pyright: ignore[reportUnusedParameter]
+) -> None:
+    ATTEMPTS.clear()
+    plugged = _plugged(client)
+    task_queue = f"ctx-{uuid.uuid4()}"
+    async with Worker(
+        plugged,
+        task_queue=task_queue,
+        workflows=[BusyProcessWorkflow],
+        activities=[slow_model_call, count_attempt],
+    ):
+        result = await plugged.execute_workflow(
+            BusyProcessWorkflow.run, id=f"wf-{uuid.uuid4()}", task_queue=task_queue
+        )
+    # With a subscriber, Relay's flush waits for every managed call in the process. The model
+    # call outlasts the short activity's start-to-close timeout, so an activity that waited
+    # for the flush would have timed out after its work was done, and run again.
+    assert result == 1 and ATTEMPTS == [1]
+
+
+async def test_a_worker_waits_for_relays_events_when_it_stops(client: Client) -> None:
+    seen: list[str] = []
+
+    def export(event: Any) -> None:
+        fields = event.to_dict()
+        if fields.get("name") == "RunActivity:relay_context":
+            # A slow exporter.
+            time.sleep(0.4)
+            seen.append(fields["scope_category"])
+
+    plugged = _plugged(client)
+    task_queue = f"ctx-{uuid.uuid4()}"
+    name = f"test-export-{uuid.uuid4()}"
+    subscribers.register(name, export)
+    try:
+        async with Worker(
+            plugged,
+            task_queue=task_queue,
+            workflows=[ContextWorkflow],
+            activities=[relay_context],
+        ):
+            await plugged.execute_workflow(
+                ContextWorkflow.run, id=f"wf-{uuid.uuid4()}", task_queue=task_queue
+            )
+            # Both activities are done, and the export of their events is still under way.
+            assert len(seen) < 4
+        # The worker waited for the export before it stopped.
+        assert seen == ["start", "end", "start", "end"]
+    finally:
+        subscribers.deregister(name)
 
 
 async def test_activities_without_header_are_untouched(client: Client) -> None:

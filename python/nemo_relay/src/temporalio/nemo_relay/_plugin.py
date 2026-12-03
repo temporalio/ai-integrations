@@ -5,14 +5,14 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import os
-from collections.abc import AsyncGenerator, Collection
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
 from typing import Any
 
 from temporalio.nemo_relay._entry_points import with_governed_entry_points
 from temporalio.nemo_relay._interceptor import NeMoRelayInterceptor
 from temporalio.plugin import SimplePlugin
-from temporalio.worker import WorkflowRunner
+from temporalio.worker import Worker, WorkflowRunner
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
 # ``nemo_relay`` is a native extension with process-global registries, so the workflow sandbox
@@ -58,11 +58,15 @@ class _RelayHost:
         try:
             yield
         finally:
-            async with self._lock:
-                self._users -= 1
-                try:
-                    await subscribers.flush_async()
-                finally:
+            try:
+                # The worker's activities do not wait for Relay to publish their events, so
+                # the last ones can still be queued. The exporters must get them before the
+                # host closes. Not under the lock: the wait covers every managed call in the
+                # process, and another worker of the plugin may start or stop meanwhile.
+                await subscribers.flush_async()
+            finally:
+                async with self._lock:
+                    self._users -= 1
                     if self._users == 0:
                         activation, self._activation = self._activation, None
                         await activation.close()
@@ -99,7 +103,6 @@ class NeMoRelayPlugin(SimplePlugin):
         plugin_config: Any | None = None,
         plugins_toml: str | os.PathLike[str] | None = None,
         propagate_client_context: bool = False,
-        flush_on_activity_end: bool = True,
         agent_activities: bool | Collection[str] = False,
     ) -> None:
         """Create the plugin.
@@ -111,16 +114,17 @@ class NeMoRelayPlugin(SimplePlugin):
             plugins_toml: Path to a Relay ``plugins.toml`` with built-in components
                 (``observability``, ``pii_redaction``, ``pricing``, ...).
             propagate_client_context: See :class:`~._interceptor.NeMoRelayInterceptor`.
-            flush_on_activity_end: See :class:`~._interceptor.NeMoRelayInterceptor`.
             agent_activities: See :class:`~._interceptor.NeMoRelayInterceptor`.
 
         When neither ``plugin_config`` nor ``plugins_toml`` is given, no Relay plugin host is
         activated (events still reach subscribers registered by the application) and the run
         context is a no-op, which also keeps ``Replayer`` runs side-effect free.
+
+        An activity does not wait for Relay to publish its events. A worker waits for that when
+        it stops (see :meth:`run_worker`).
         """
         interceptor = NeMoRelayInterceptor(
             propagate_client_context=propagate_client_context,
-            flush_on_activity_end=flush_on_activity_end,
             agent_activities=agent_activities,
         )
         self._plugin_config = plugin_config
@@ -154,3 +158,19 @@ class NeMoRelayPlugin(SimplePlugin):
             workflow_runner=workflow_runner,
             run_context=run_context,
         )
+
+    async def run_worker(
+        self, worker: Worker, next: Callable[[Worker], Awaitable[None]]
+    ) -> None:
+        """Run the worker, then wait for Relay to publish what its activities recorded.
+
+        No activity waits for that, so the last events can still be queued when the worker
+        stops. With a Relay configuration the host waits for them before it closes.
+        """
+        try:
+            await super().run_worker(worker, next)
+        finally:
+            if self._plugin_config is None and self._plugins_toml is None:
+                from nemo_relay import subscribers
+
+                await subscribers.flush_async()

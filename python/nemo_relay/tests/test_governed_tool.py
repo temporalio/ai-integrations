@@ -1118,15 +1118,15 @@ async def test_a_slow_export_does_not_make_temporal_run_the_tool_again(
     client: Client,
 ) -> None:
     TICKET_CALLS.clear()
-    # The activity waits for Relay to export its events before it completes. Here that takes
-    # longer than the tool's heartbeat timeout, once.
+    # Relay's export of the tool's events takes longer than the tool's heartbeat timeout,
+    # once.
     with _slow_export(_is_tool_end, SLOW_SECONDS):
         async with _started(
             client, _ticket_then("Opened TCK-1."), SlowToolsWorkflow.run
         ) as handle:
             assert await handle.result() == "Opened TCK-1."
-    # The ticket was open when the wait began. Had the heartbeats stopped there, Temporal
-    # would have timed the attempt out and opened a second ticket.
+    # The ticket was open before the export began. The activity does not wait for the
+    # export, so Temporal did not time the attempt out and open a second ticket.
     assert TICKET_CALLS == [P0_ARGS]
 
 
