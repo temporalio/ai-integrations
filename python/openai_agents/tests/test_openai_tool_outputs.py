@@ -13,7 +13,14 @@ from typing import Any
 
 import nexusrpc
 import pytest
-from agents import Agent, Runner, Tool, ToolOutputImage, ToolOutputText
+from agents import (
+    Agent,
+    Runner,
+    Tool,
+    ToolOutputFileContent,
+    ToolOutputImage,
+    ToolOutputText,
+)
 from agents.items import ToolCallOutputItem
 from pydantic import BaseModel
 
@@ -55,6 +62,16 @@ async def captioned_chart() -> list[ToolOutputText | ToolOutputImage]:
 
 
 @activity.defn
+async def file_or_image() -> ToolOutputImage | ToolOutputFileContent:
+    return ToolOutputFileContent(file_id="file-abc")
+
+
+@activity.defn
+async def captioned_mixed() -> list[str | ToolOutputImage]:
+    return ["Sales", ToolOutputImage(image_url=IMAGE_URL)]
+
+
+@activity.defn
 async def forecast() -> Forecast:
     return Forecast(city="Paris", temperature=20)
 
@@ -68,6 +85,8 @@ ACTIVITIES = {
     "chart": chart,
     "chart_dict": chart_dict,
     "captioned_chart": captioned_chart,
+    "file_or_image": file_or_image,
+    "captioned_mixed": captioned_mixed,
     "forecast": forecast,
     "tagged_dict": tagged_dict,
 }
@@ -117,6 +136,26 @@ class ToolOutputWorkflow:
         ]
 
 
+@workflow.defn
+class ToolOutputBranchWorkflow:
+    """Starts a timer only if the tool output came back as a string."""
+
+    @workflow.run
+    async def run(self) -> Any:
+        tool = openai_agents.workflow.activity_as_tool(
+            chart, start_to_close_timeout=timedelta(seconds=10)
+        )
+        result = await Runner.run(Agent[None](name="A", tools=[tool]), "Draw it")
+        output = next(
+            item.raw_item["output"]  # type: ignore[index]
+            for item in result.new_items
+            if isinstance(item, ToolCallOutputItem)
+        )
+        if isinstance(output, str):
+            await workflow.sleep(timedelta(seconds=1))
+        return output
+
+
 def _model(tool_name: str, arguments: str = "{}") -> TestModel:
     return TestModel.returning_responses(
         [
@@ -132,6 +171,13 @@ def _model(tool_name: str, arguments: str = "{}") -> TestModel:
         ("chart", [IMAGE_ITEM]),
         ("chart_dict", [IMAGE_ITEM]),
         ("captioned_chart", [{"type": "input_text", "text": "Sales"}, IMAGE_ITEM]),
+        # A file and an image with only a file_id have the same fields.
+        ("file_or_image", [{"type": "input_file", "file_id": "file-abc"}]),
+        # Not every item is a tool output, so the string is the one main sent.
+        (
+            "captioned_mixed",
+            "['Sales', {'image_url': 'https://example.com/chart.png'}]",
+        ),
         # Other values are sent as their string form, as before.
         ("forecast", "{'city': 'Paris', 'temperature': 20}"),
         ("tagged_dict", "{'type': 3, 'temperature': 20}"),

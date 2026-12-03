@@ -24,7 +24,13 @@ from datetime import timedelta
 
 import pydantic
 import pydantic_core
-from agents import ModelProvider, set_trace_provider
+from agents import (
+    ModelProvider,
+    ToolOutputFileContent,
+    ToolOutputImage,
+    ToolOutputText,
+    set_trace_provider,
+)
 from agents.mcp import MCPServer
 from agents.run import get_default_agent_runner, set_default_agent_runner
 from agents.tracing import get_trace_provider
@@ -305,6 +311,32 @@ def _list_decoded_iterators(value: typing.Any) -> typing.Any:
     return value
 
 
+_TOOL_OUTPUT_MODELS = (ToolOutputText, ToolOutputImage, ToolOutputFileContent)
+
+
+def _with_type(value: typing.Any) -> typing.Any:
+    """Return a tool output model whose ``type`` survives ``exclude_unset``."""
+    return value.model_copy(update={"type": value.type})
+
+
+def _with_tool_output_types(value: typing.Any) -> typing.Any:
+    """Keep ``type`` on a tool output result, or on a list made only of them.
+
+    Without it a file and an image that only have a ``file_id`` encode the same, and
+    the Workflow can't tell which one the tool returned. A result that also holds
+    other values is left as it is, since the tool sends it as its string form.
+    """
+    if isinstance(value, _TOOL_OUTPUT_MODELS):
+        return _with_type(value)
+    if (
+        isinstance(value, (list, tuple))
+        and value
+        and all(isinstance(item, _TOOL_OUTPUT_MODELS) for item in value)
+    ):
+        return type(value)(_with_type(item) for item in value)
+    return value
+
+
 class _OpenAIJSONPlainPayloadConverter(PydanticJSONPlainPayloadConverter):
     """Strict pydantic deserialization with a lenient fallback.
 
@@ -320,6 +352,10 @@ class _OpenAIJSONPlainPayloadConverter(PydanticJSONPlainPayloadConverter):
     pydantic builds lists itself; this walk covers the types it does not
     reach, such as classes built before the plugin was imported.
     """
+
+    def to_payload(self, value: typing.Any) -> temporalio.api.common.v1.Payload | None:
+        """See base class."""
+        return super().to_payload(_with_tool_output_types(value))
 
     def from_payload(
         self,

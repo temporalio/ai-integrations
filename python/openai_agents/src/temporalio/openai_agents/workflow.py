@@ -129,54 +129,83 @@ _TOOL_OUTPUT: TypeAdapter[ToolOutputText | ToolOutputImage | ToolOutputFileConte
 )
 
 
-def _is_tool_output_item(value: Any) -> bool:
-    """Whether the Agents SDK reads ``value`` as one text, image or file tool output."""
+# Workflows that started before tools sent structured outputs got every activity and
+# Nexus tool result as a string, and may have branched on that.
+_STRUCTURED_TOOL_OUTPUT_PATCH = "openai-agents-structured-tool-output"
+
+
+def _tool_output_models(annotation: Any) -> tuple[type[BaseModel], ...]:
+    """Return the text, image and file output models that ``annotation`` names."""
+    if annotation in _TOOL_OUTPUT_MODELS:
+        return (annotation,)
+    found: list[type[BaseModel]] = []
+    for arg in typing.get_args(annotation):
+        found.extend(m for m in _tool_output_models(arg) if m not in found)
+    return tuple(found)
+
+
+def _tool_output_item(value: Any, declared: tuple[type[BaseModel], ...]) -> Any | None:
+    """Return ``value`` as one text, image or file tool output, or None if it isn't one.
+
+    A dict with a ``type`` is read as the Agents SDK reads it. A dict without one, as
+    an Activity Worker that doesn't keep ``type`` sends these models, is built as the
+    one declared model it fits, and is not a tool output if it fits several.
+    """
     if isinstance(value, _TOOL_OUTPUT_MODELS):
-        return True
-    if not isinstance(value, dict) or "type" not in value:
-        return False
-    try:
-        _TOOL_OUTPUT.validate_python(value)
-    except ValidationError:
-        return False
-    return True
+        return value
+    if not isinstance(value, dict):
+        return None
+    if "type" in value:
+        try:
+            _TOOL_OUTPUT.validate_python(value)
+        except ValidationError:
+            return None
+        return value
+    fits = []
+    for model in declared:
+        try:
+            fits.append(model.model_validate(value))
+        except ValidationError:
+            pass
+    return fits[0] if len(fits) == 1 else None
 
 
-def _tool_output(result: Any) -> Any:
+def _structured_tool_output(result: Any, annotation: Any = None) -> Any | None:
+    """Return a result that is a text, image or file output, or a list of them.
+
+    Returns None for any other result, which the tool sends as its string form.
+    """
+    declared = _tool_output_models(annotation)
+    if isinstance(result, (list, tuple)):
+        items = [_tool_output_item(item, declared) for item in result]
+        if items and all(item is not None for item in items):
+            return items
+        return None
+    return _tool_output_item(result, declared)
+
+
+def _tool_output(result: Any, annotation: Any = None) -> Any:
     """Return an activity or Nexus operation result as the tool's output.
 
     A text, image or file output, or a non-empty list of them, goes to the Agents SDK
-    unchanged, so the model receives it as it would from a ``function_tool``. Any other
-    result is sent as its string form.
+    as such, so the model receives it as it would from a ``function_tool``. Any other
+    result, and every result of a run that started before this behavior, is sent as
+    its string form.
 
     Raises:
         ToolSerializationError: If the result is sent as a string and ``str()`` fails.
     """
-    if isinstance(result, (list, tuple)):
-        if result and all(_is_tool_output_item(item) for item in result):
-            return result
-    elif _is_tool_output_item(result):
-        return result
+    structured = _structured_tool_output(result, annotation)
+    if structured is not None and temporal_workflow.patched(
+        _STRUCTURED_TOOL_OUTPUT_PATCH
+    ):
+        return structured
     try:
         return str(result)
     except Exception as e:
         raise ToolSerializationError(
             "You must return a string representation of the tool output, or something we can call str() on"
         ) from e
-
-
-def _tool_output_result_type(annotation: Any) -> Any:
-    """Return an activity's return annotation if it names a text, image or file output.
-
-    The data converter leaves out fields that were never set, such as these models'
-    ``type``, so without a result type the Workflow gets them as dicts that the Agents
-    SDK no longer reads as tool outputs.
-    """
-    if annotation in _TOOL_OUTPUT_MODELS or any(
-        _tool_output_result_type(arg) is not None for arg in typing.get_args(annotation)
-    ):
-        return annotation
-    return None
 
 
 def _call_function(method: Any) -> Callable | None:
@@ -480,9 +509,8 @@ def activity_as_tool(
             versioning_intent=versioning_intent,
             summary=summary or schema.description,
             priority=priority,
-            result_type=_tool_output_result_type(ret.ret_type),
         )
-        return _tool_output(result)
+        return _tool_output(result, ret.ret_type)
 
     return FunctionTool(
         name=schema.name,

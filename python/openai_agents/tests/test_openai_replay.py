@@ -28,6 +28,7 @@ from tests.test_openai import (
     RunModelProviderWorkflow,
     ToolsWorkflow,
 )
+from tests.test_openai_tool_outputs import ToolOutputBranchWorkflow
 
 # Replay is promised only within a major (see AGENTS.md), so only the histories
 # in the current major's folder replay.
@@ -63,6 +64,11 @@ HISTORIES = Path(__file__).with_name("histories") / f"{REPLAY_MAJOR}.x"
         "stateful-mcp-empty-block-marker-workflow-history.json",
         "stateful-mcp-raising-block-marker-workflow-history.json",
         "tools-workflow-callable-class-history.json",
+        # An activity tool returned an image. Recorded before tools sent structured
+        # outputs, the run got it as a string and started a timer; recorded with
+        # the openai-agents-structured-tool-output marker, it got the image.
+        "tool-output-legacy-workflow-history.json",
+        "tool-output-marker-workflow-history.json",
     ],
 )
 async def test_replay(file_name: str) -> None:
@@ -93,6 +99,7 @@ async def test_replay(file_name: str) -> None:
                 StatefulMcpEmptyBlockWorkflow,
                 StatefulMcpRaisingBlockWorkflow,
                 StatefulMcpCancellingBlockWorkflow,
+                ToolOutputBranchWorkflow,
             ],
             plugins=[OpenAIAgentsPlugin()],
         ).replay_workflow(WorkflowHistory.from_json("fake", history_json))
