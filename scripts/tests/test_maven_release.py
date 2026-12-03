@@ -469,3 +469,45 @@ def test_gpg_verifies_detached_signatures_in_maven_bundle(tmp_path: Path, monkey
     assert len(contents) == 40
     for name in raw:
         assert contents[name + ".asc"] == signatures[Path(name).name]
+
+
+@pytest.mark.skipif(
+    not all(shutil.which(command) for command in ("gpg", "gpg-agent")),
+    reason="real signing requires gpg and gpg-agent",
+)
+def test_real_gpg_signatures_and_checksum_bundle(tmp_path: Path, monkeypatch) -> None:
+    raw = raw_files(tmp_path)
+    with maven.signing_home() as home:
+        gpg = ["gpg", "--homedir", str(home), "--batch"]
+        secret_key_gpg = [*gpg, "--pinentry-mode", "loopback", "--passphrase-fd", "0"]
+        passphrase = "test-passphrase"
+        passphrase_input = passphrase.encode() + b"\n"
+        identity = "Release Test <release-test@example.invalid>"
+        subprocess.run(
+            [*secret_key_gpg, "--quick-generate-key", identity, "rsa2048", "sign", "1d"],
+            input=passphrase_input, check=True, capture_output=True,
+        )
+        listing = subprocess.run(
+            [*gpg, "--with-colons", "--list-secret-keys"], check=True, capture_output=True, text=True,
+        ).stdout
+        fingerprint = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
+        key = subprocess.run(
+            [*secret_key_gpg, "--armor", "--export-secret-keys", fingerprint],
+            input=passphrase_input, check=True, capture_output=True,
+        ).stdout
+        monkeypatch.setenv("GPG_PRIVATE_KEY", key.decode())
+        monkeypatch.setenv("GPG_PASSPHRASE", passphrase)
+        monkeypatch.setenv("GPG_FINGERPRINT", fingerprint)
+        bundle = tmp_path / "signed.zip"
+        maven.sign_bundle(bundle, raw)
+        contents = maven.validate_bundle(bundle, raw)
+        assert len(contents) == 40
+        for name, payload in raw.items():
+            source = home / Path(name).name
+            source.write_bytes(payload)
+            signature = source.with_name(source.name + ".asc")
+            signature.write_bytes(contents[name + ".asc"])
+            subprocess.run(
+                [*gpg, "--verify", str(signature), str(source)], check=True, capture_output=True,
+            )
+    assert not home.exists()
