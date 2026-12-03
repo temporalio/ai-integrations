@@ -130,6 +130,13 @@ These rules apply to every plugin that runs model or tool calls in Activities.
   External Gradle caches are keyed by OS, architecture, plugin, Java, Boot, dependency
   mode and build/lock inputs, with fallback only within the same matrix variant.
   Successful default-branch jobs save caches; latest runs use a fresh snapshot key.
+- The locked pull-request CI run exports the Linux distribution cell's Gradle
+  module cache as `gradle-review-cache-java-<plugin>-<run-attempt>` after resolving
+  dependencies. The artifact carries the wrapper pin, cache checksum, checked-out
+  merge commit, PR head and base, and matrix variant. To use it in an offline
+  review, match the PR revisions and wrapper pin, verify the checksum, and
+  extract `gradle-modules.tar.gz` into `$GRADLE_USER_HOME/caches` before running
+  `./gradlew --offline spotlessCheck`.
 
 ## TypeScript conventions
 

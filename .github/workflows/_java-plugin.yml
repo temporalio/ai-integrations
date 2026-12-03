@@ -81,6 +81,34 @@ jobs:
           uv run --project scripts --locked python scripts/ci/resolve_java_dependencies.py \
             --plugin-dir "$PLUGIN_DIR" --dependency-mode "$DEPS" \
             --spring-boot-version "$SPRING_BOOT_VERSION" --version "$RELEASE_VERSION"
+      - name: Archive Gradle dependencies for review
+        if: github.event_name == 'pull_request' && matrix.dist && inputs.deps == 'locked'
+        env:
+          REVIEW_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REVIEW_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          JAVA_RUNTIME: ${{ matrix.runtime }}
+        run: |
+          bundle="$RUNNER_TEMP/gradle-review-cache"
+          mkdir -p "$bundle"
+          tar --exclude='*.lock' --exclude='gc.properties' \
+            -C "$GRADLE_USER_HOME/caches" -czf "$bundle/gradle-modules.tar.gz" modules-2
+          cp "$PLUGIN_DIR/gradle/wrapper/gradle-wrapper.properties" "$bundle/"
+          jq -n \
+            --arg plugin "$PLUGIN_DIR" --arg head "$REVIEW_HEAD_SHA" --arg base "$REVIEW_BASE_SHA" \
+            --arg checkout "$(git rev-parse HEAD)" --arg java "$JAVA_RUNTIME" \
+            --arg springBoot "$SPRING_BOOT_VERSION" --arg os "$RUNNER_OS" --arg arch "$RUNNER_ARCH" \
+            --arg sha256 "$(sha256sum "$bundle/gradle-modules.tar.gz" | cut -d ' ' -f1)" \
+            '{plugin: $plugin, head: $head, base: $base, checkout: $checkout, java: $java,
+              springBoot: $springBoot, os: $os, arch: $arch, sha256: $sha256}' > "$bundle/manifest.json"
+      - name: Upload Gradle dependencies for review
+        if: github.event_name == 'pull_request' && matrix.dist && inputs.deps == 'locked'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gradle-review-cache-java-${{ inputs.plugin }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gradle-review-cache/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
       - name: Lint and test
         run: |
           cd "$PLUGIN_DIR"
