@@ -235,7 +235,9 @@ public class ChatModelActivityImpl implements ChatModelActivity {
                       usage.getCompletionTokens() != null
                           ? usage.getCompletionTokens().intValue()
                           : null,
-                      usage.getTotalTokens() != null ? usage.getTotalTokens().intValue() : null)
+                      usage.getTotalTokens() != null ? usage.getTotalTokens().intValue() : null,
+                      usage.getCacheReadInputTokens(),
+                      usage.getCacheWriteInputTokens())
                   : null);
     }
 

@@ -49,6 +49,12 @@ def test_download_restarts_after_a_response_body_failure(monkeypatch, cli_archiv
 
     assert launcher.download_cli().read_bytes() == binary
     assert download.call_count == 2
+    request = download.call_args.args[0]
+    assert request.full_url == (
+        f"https://temporal.download/cli/archive/v{launcher.CLI_VERSION}"
+        "?platform=linux&arch=amd64&format=tar.gz"
+    )
+    assert request.get_header("User-agent") == "ai-integrations-test-launcher"
     assert launcher.download_cli().read_bytes() == binary
     assert download.call_count == 2
 

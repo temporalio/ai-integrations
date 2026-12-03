@@ -52,7 +52,8 @@ def download_cli() -> Path:
     """Install just the verified executable into a per-user cache."""
     machine = platform.machine().lower()
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
-    target = f"{platform.system().lower()}_{arch}"
+    system = platform.system().lower()
+    target = f"{system}_{arch}"
     digest = CLI_DIGESTS.get(target)
     if digest is None:
         raise ValueError(
@@ -67,14 +68,19 @@ def download_cli() -> Path:
         return destination
 
     filename = f"temporal_cli_{CLI_VERSION}_{target}.tar.gz"
-    url = f"https://github.com/temporalio/cli/releases/download/v{CLI_VERSION}/{filename}"
+    url = (
+        f"https://temporal.download/cli/archive/v{CLI_VERSION}"
+        f"?platform={system}&arch={arch}&format=tar.gz"
+    )
+    # The CDN rejects the default Python-urllib user agent.
+    request = urllib.request.Request(url, headers={"User-Agent": "ai-integrations-test-launcher"})
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as directory:
         archive = Path(directory) / filename
         for attempt in range(1, 4):
             check_cancellation()
             try:
-                with urllib.request.urlopen(url, timeout=30) as response, archive.open("wb") as output:
+                with urllib.request.urlopen(request, timeout=30) as response, archive.open("wb") as output:
                     while chunk := response.read(64 * 1024):
                         check_cancellation()
                         output.write(chunk)
