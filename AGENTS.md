@@ -114,7 +114,8 @@ These rules apply to every plugin that runs model or tool calls in Activities.
 - Java packages and publication metadata use the root MIT license.
 - CI uses metadata to test Ubuntu on Java 17/25 and macOS/Windows on Java 25.
   All compatibility variants run on PRs. The primary Ubuntu/max variant alone
-  produces the tested Maven distributions and runs a clean consumer smoke test.
+  adds `stageDist` to the offline Gradle lint and test invocation, then checks
+  the staged Maven distributions and runs a clean consumer smoke test.
 - `./gradlew spotlessCheck test stageDist` checks without rewriting source. Updating
   dependency locks is intentional: `./gradlew resolveAndLockAll --write-locks`.
 - Nightly and `latest-deps=true` runs use `-PdependencyMode=latest`, selecting stable
