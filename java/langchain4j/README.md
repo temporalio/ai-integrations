@@ -316,7 +316,8 @@ worker.registerWorkflowImplementationTypes(options, MyWorkflowImpl.class);
 
 Until LangChain4j lets the plugin supply `InvocationContext`'s id and timestamp, pass replay-safe
 values yourself. An AI Service method can take an `InvocationParameters` argument; the workflow
-fills it from `Workflow.randomUUID()` and `Workflow.currentTimeMillis()`, and tools read it:
+fills it from `Workflow.randomUUID()` and `Workflow.currentTimeMillis()`, and tools and hooks read
+it:
 
 ```java
 interface Assistant {
@@ -337,10 +338,18 @@ String book(String slot, InvocationParameters parameters) {
   String turnId = parameters.get("turnId");
   // ...
 }
+
+// In a hook, such as a listener registered with AiServices.builder(...).registerListener(...):
+AiServiceStartedListener onStart =
+    event -> {
+      String turnId = event.invocationContext().invocationParameters().get("turnId");
+      // ...
+    };
 ```
 
-The values come back the same on replay. The built-in `InvocationContext` fields still come from
-LangChain4j's random UUID and wall clock.
+The values come back the same on replay, as long as the workflow fills them from `Workflow` APIs
+and not from `UUID.randomUUID()` or the system clock. The built-in `InvocationContext` fields still
+come from LangChain4j's random UUID and wall clock.
 
 ### Payloads
 
