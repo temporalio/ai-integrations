@@ -1,10 +1,13 @@
 package io.temporal.langchain4j.activity;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.exception.AuthenticationException;
 import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.PartialResponse;
@@ -16,10 +19,13 @@ import io.temporal.common.RetryOptions;
 import io.temporal.failure.ActivityFailure;
 import io.temporal.failure.ApplicationFailure;
 import io.temporal.langchain4j.internal.ChatCodec;
+import io.temporal.langchain4j.internal.Failures;
 import io.temporal.testing.TestActivityEnvironment;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -51,9 +57,35 @@ class StreamingChatModelActivityImplTest {
   }
 
   private StreamingChatModelActivity register(StreamingChatModel model) {
+    return register(() -> model);
+  }
+
+  private StreamingChatModelActivity register(Supplier<StreamingChatModel> registration) {
     environment.registerActivitiesImplementations(
-        new StreamingChatModelActivityImpl(Map.of("model", () -> model)));
+        new StreamingChatModelActivityImpl(Map.of("model", registration)));
     return environment.newActivityStub(StreamingChatModelActivity.class, OPTIONS);
+  }
+
+  private static final class RecordingHandle implements StreamingHandle {
+    private final AtomicBoolean cancelled = new AtomicBoolean();
+
+    @Override
+    public void cancel() {
+      cancelled.set(true);
+    }
+
+    @Override
+    public boolean isCancelled() {
+      return cancelled.get();
+    }
+  }
+
+  private ApplicationFailure failure(StreamingChatModelActivity activity) {
+    ActivityFailure failure =
+        assertThrows(
+            ActivityFailure.class,
+            () -> activity.streamingChat(new StreamingChatInput(REQUEST, null)));
+    return (ApplicationFailure) failure.getCause();
   }
 
   @Test
@@ -105,5 +137,76 @@ class StreamingChatModelActivityImplTest {
     ApplicationFailure cause = (ApplicationFailure) failure.getCause();
     assertEquals(StreamingChatModelActivityImpl.STREAM_ERROR, cause.getType());
     assertTrue(cause.isNonRetryable());
+  }
+
+  @Test
+  void aHandleThatArrivesAfterTheCancellationIsCancelled() {
+    AtomicReference<StreamingChatResponseHandler> late = new AtomicReference<>();
+    StreamingChatModelActivity activity =
+        register(
+            new StreamingChatModel() {
+              @Override
+              public void doChat(ChatRequest request, StreamingChatResponseHandler handler) {
+                // The provider answers later, on its own thread.
+                late.set(handler);
+              }
+            });
+    environment.requestCancelActivity();
+
+    assertThrows(
+        RuntimeException.class,
+        () -> activity.streamingChat(new StreamingChatInput(REQUEST, null)));
+    RecordingHandle handle = new RecordingHandle();
+    late.get().onPartialResponse(new PartialResponse("Hel"), new PartialResponseContext(handle));
+    assertTrue(handle.isCancelled(), "the late stream is cancelled");
+  }
+
+  @Test
+  void anApplicationFailureThrownByTheProviderIsSanitized() {
+    ApplicationFailure cause =
+        failure(
+            register(
+                new StreamingChatModel() {
+                  @Override
+                  public void doChat(ChatRequest request, StreamingChatResponseHandler handler) {
+                    throw ApplicationFailure.newNonRetryableFailure(
+                        "prompt: secret", "ProviderError", "secret details");
+                  }
+                }));
+    assertEquals(Failures.MODEL_ERROR, cause.getType());
+    assertTrue(cause.isNonRetryable());
+    assertFalse(cause.getOriginalMessage().contains("secret"));
+    assertEquals(0, cause.getDetails().getSize(), "no provider details");
+    assertNull(cause.getCause());
+  }
+
+  @Test
+  void anApplicationFailurePassedToOnErrorIsSanitized() {
+    ApplicationFailure cause =
+        failure(
+            register(
+                new StreamingChatModel() {
+                  @Override
+                  public void doChat(ChatRequest request, StreamingChatResponseHandler handler) {
+                    handler.onError(
+                        ApplicationFailure.newFailure("prompt: secret", "ProviderError"));
+                  }
+                }));
+    assertEquals(Failures.MODEL_ERROR, cause.getType());
+    assertFalse(cause.getOriginalMessage().contains("secret"));
+    assertNull(cause.getCause());
+  }
+
+  @Test
+  void aFailedModelCreationIsClassifiedAndSanitized() {
+    ApplicationFailure cause =
+        failure(
+            register(
+                () -> {
+                  throw new AuthenticationException("Invalid API key secret");
+                }));
+    assertEquals(Failures.MODEL_ERROR, cause.getType());
+    assertTrue(cause.isNonRetryable());
+    assertFalse(cause.getOriginalMessage().contains("secret"));
   }
 }

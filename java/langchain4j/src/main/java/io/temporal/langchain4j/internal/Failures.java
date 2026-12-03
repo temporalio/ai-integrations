@@ -35,8 +35,9 @@ public final class Failures {
 
   /**
    * Converts a chat model exception. An exception that LangChain4j marks as final, a {@link
-   * NonRetriableException} such as an authentication or invalid-request error, is not retried; the
-   * retry policy decides for everything else.
+   * NonRetriableException} such as an authentication or invalid-request error, and a non-retryable
+   * {@link ApplicationFailure} thrown by the model are not retried; the retry policy decides for
+   * everything else.
    */
   public static ApplicationFailure modelFailure(String model, Throwable cause) {
     log.warn("Chat model {} failed", model, cause);
@@ -61,7 +62,8 @@ public final class Failures {
 
   private static ApplicationFailure classify(String subject, Throwable cause, String type) {
     String message = subject + " failed with " + cause.getClass().getName();
-    if (find(cause, NonRetriableException.class) != null) {
+    if (find(cause, NonRetriableException.class) != null
+        || (cause instanceof ApplicationFailure failure && failure.isNonRetryable())) {
       return ApplicationFailure.newNonRetryableFailure(message, type);
     }
     return ApplicationFailure.newFailure(message, type);

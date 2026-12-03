@@ -2,6 +2,7 @@ package io.temporal.langchain4j.model;
 
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.model.chat.Capability;
+import dev.langchain4j.model.chat.ChatRequestOptions;
 import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.CompleteToolCall;
@@ -81,6 +82,19 @@ public final class TemporalStreamingChatModel implements StreamingChatModel {
   /** Returns the name the worker's streaming chat model is registered under. */
   public String model() {
     return model;
+  }
+
+  /**
+   * Refuses listener attributes, as {@link TemporalChatModel#chat(ChatRequest, ChatRequestOptions)}
+   * does.
+   *
+   * @throws IllegalArgumentException if {@code options} carries listener attributes
+   */
+  @Override
+  public void chat(
+      ChatRequest request, ChatRequestOptions options, StreamingChatResponseHandler handler) {
+    ListenerAttributes.refuse(model, options);
+    StreamingChatModel.super.chat(request, options, handler);
   }
 
   /**

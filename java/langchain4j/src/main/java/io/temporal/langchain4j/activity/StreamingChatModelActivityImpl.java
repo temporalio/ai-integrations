@@ -57,7 +57,7 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
   @Override
   public StreamingChatOutput streamingChat(StreamingChatInput input) {
     String name = input.request().model();
-    StreamingChatModel model = model(name);
+    Supplier<StreamingChatModel> registration = registration(name);
     ActivityExecutionContext context = Activity.getExecutionContext();
     Collector collector = new Collector();
     // A cancellation reported by a heartbeat cancels the provider's stream, when it supports
@@ -66,6 +66,8 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
         ModelStreamPublisher publisher = publisher(context, input)) {
       collector.publishTo(publisher);
       try {
+        // Creating the model runs under the heartbeats and the failure handling of the call.
+        StreamingChatModel model = model(name, registration);
         model.chat(ChatCodec.decode(input.request()), collector);
         ChatResponse response = collector.await();
         if (publisher != null) {
@@ -83,9 +85,18 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
         if (publisher != null) {
           publisher.failed(ModelStreamEvent.Kind.FAILED, e);
         }
+        if (e instanceof RuntimeException runtime
+            && !(e instanceof ModelStreamPublisher.PublishFailure)
+            && !(e instanceof ActivityCompletionException)) {
+          // Anything the provider threw or passed to onError, including an ApplicationFailure,
+          // is sanitized so its message, details and causes stay out of the history.
+          throw Failures.modelFailure(name, runtime);
+        }
         throw e;
       }
     } catch (ApplicationFailure | ActivityCompletionException e) {
+      // The plugin's own failures (a blank topic, a stream that could not start) and the
+      // provider's, already sanitized above.
       throw e;
     } catch (ModelStreamPublisher.PublishFailure e) {
       log.warn("Live delivery of chat model {} output failed", name, e);
@@ -134,7 +145,7 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
     }
   }
 
-  private StreamingChatModel model(String name) {
+  private Supplier<StreamingChatModel> registration(String name) {
     Supplier<StreamingChatModel> registration = registrations.get(name);
     if (registration == null) {
       throw ApplicationFailure.newNonRetryableFailure(
@@ -145,6 +156,10 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
               + registrations.keySet(),
           ChatModelActivityImpl.UNKNOWN_MODEL);
     }
+    return registration;
+  }
+
+  private StreamingChatModel model(String name, Supplier<StreamingChatModel> registration) {
     return models.computeIfAbsent(name, key -> Objects.requireNonNull(registration.get(), key));
   }
 
@@ -157,6 +172,7 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
     private final List<ChatStreamPart> parts = new ArrayList<>();
     @Nullable private ModelStreamPublisher publisher;
     @Nullable private volatile StreamingHandle handle;
+    private volatile boolean stopped;
 
     synchronized void publishTo(@Nullable ModelStreamPublisher publisher) {
       this.publisher = publisher;
@@ -171,7 +187,7 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
 
     @Override
     public void onPartialResponse(PartialResponse partialResponse, PartialResponseContext context) {
-      handle = context.streamingHandle();
+      track(context.streamingHandle());
       onPartialResponse(partialResponse.text());
     }
 
@@ -184,7 +200,7 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
 
     @Override
     public void onPartialThinking(PartialThinking partialThinking, PartialThinkingContext context) {
-      handle = context.streamingHandle();
+      track(context.streamingHandle());
       onPartialThinking(partialThinking);
     }
 
@@ -201,7 +217,7 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
 
     @Override
     public void onPartialToolCall(PartialToolCall partialToolCall, PartialToolCallContext context) {
-      handle = context.streamingHandle();
+      track(context.streamingHandle());
       onPartialToolCall(partialToolCall);
     }
 
@@ -249,15 +265,34 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
       cancelStream();
     }
 
+    /**
+     * Remembers the provider's handle. A handle that arrives after the attempt was abandoned, for
+     * example when a cancellation came before the first callback, is cancelled at once.
+     */
+    private void track(@Nullable StreamingHandle current) {
+      if (current == null) {
+        return;
+      }
+      handle = current;
+      if (stopped) {
+        cancel(current);
+      }
+    }
+
     private void cancelStream() {
+      stopped = true;
       StreamingHandle current = handle;
       if (current != null) {
-        try {
-          current.cancel();
-        } catch (RuntimeException e) {
-          // UnsupportedFeatureException: the provider finishes on its own; its output is dropped.
-          log.debug("Cancelling the model's stream failed", e);
-        }
+        cancel(current);
+      }
+    }
+
+    private static void cancel(StreamingHandle current) {
+      try {
+        current.cancel();
+      } catch (RuntimeException e) {
+        // UnsupportedFeatureException: the provider finishes on its own; its output is dropped.
+        log.debug("Cancelling the model's stream failed", e);
       }
     }
 

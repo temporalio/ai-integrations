@@ -28,9 +28,13 @@ public final class ChatModelActivityImpl implements ChatModelActivity {
 
   @Override
   public ChatOutput chat(ChatInput input) {
-    ChatModel model = model(input.model());
+    Supplier<ChatModel> registration = registration(input.model());
     ChatResponse response;
     try (Heartbeats ignored = Heartbeats.start(Activity.getExecutionContext())) {
+      // Creating the model runs under the heartbeats and the failure handling of the call.
+      ChatModel model =
+          models.computeIfAbsent(
+              input.model(), key -> Objects.requireNonNull(registration.get(), key));
       response = model.chat(ChatCodec.decode(input));
     } catch (RuntimeException e) {
       throw Failures.modelFailure(input.model(), e);
@@ -38,7 +42,7 @@ public final class ChatModelActivityImpl implements ChatModelActivity {
     return ChatCodec.encode(response);
   }
 
-  private ChatModel model(String name) {
+  private Supplier<ChatModel> registration(String name) {
     Supplier<ChatModel> registration = registrations.get(name);
     if (registration == null) {
       throw ApplicationFailure.newNonRetryableFailure(
@@ -48,6 +52,6 @@ public final class ChatModelActivityImpl implements ChatModelActivity {
               + registrations.keySet(),
           UNKNOWN_MODEL);
     }
-    return models.computeIfAbsent(name, key -> Objects.requireNonNull(registration.get(), key));
+    return registration;
   }
 }

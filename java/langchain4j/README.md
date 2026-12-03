@@ -82,7 +82,8 @@ registered model, so API keys and provider clients stay on the worker.
 a two-minute start-to-close timeout and the SDK's default retry policy.
 
 The worker's registered model applies its own default request parameters and listeners, exactly as
-when it is called directly. Declare the registered model's capabilities on the workflow side with
+when it is called directly. Listener attributes passed with `ChatRequestOptions` are refused: they
+are a per-call map of arbitrary objects that can't cross the Activity boundary. Declare the registered model's capabilities on the workflow side with
 `supportedCapabilities(...)`: with `Capability.RESPONSE_FORMAT_JSON_SCHEMA`, an AI Service that
 returns a POJO or record sends the JSON schema to the model.
 
@@ -311,6 +312,36 @@ WorkflowImplementationOptions options =
 worker.registerWorkflowImplementationTypes(options, MyWorkflowImpl.class);
 ```
 
+### Replay-safe turn metadata
+
+Until LangChain4j lets the plugin supply `InvocationContext`'s id and timestamp, pass replay-safe
+values yourself. An AI Service method can take an `InvocationParameters` argument; the workflow
+fills it from `Workflow.randomUUID()` and `Workflow.currentTimeMillis()`, and tools read it:
+
+```java
+interface Assistant {
+  String chat(@UserMessage String message, InvocationParameters parameters);
+}
+
+// In the workflow:
+InvocationParameters turn =
+    InvocationParameters.from(
+        Map.of(
+            "turnId", Workflow.randomUUID().toString(),
+            "turnTimeMillis", Workflow.currentTimeMillis()));
+String answer = assistant.chat(question, turn);
+
+// In a tool object passed to the AI Service:
+@Tool("Books the given slot")
+String book(String slot, InvocationParameters parameters) {
+  String turnId = parameters.get("turnId");
+  // ...
+}
+```
+
+The values come back the same on replay. The built-in `InvocationContext` fields still come from
+LangChain4j's random UUID and wall clock.
+
 ### Payloads
 
 The Activity input and result are built from LangChain4j's own JSON forms: messages are written by
@@ -333,7 +364,9 @@ attributes travel as JSON and come back as maps, lists and JSON values.
 A provider error that LangChain4j marks as final (a `NonRetriableException`, such as
 `AuthenticationException` or `InvalidRequestException`) fails the Activity without retries; for a
 streaming model, this includes an error passed to the handler's `onError`. The
-Activity's retry policy decides for every other error, such as `RateLimitException`. The failure
+Activity's retry policy decides for every other error, such as `RateLimitException`. Creating the
+registered model on first use runs under the same heartbeats and failure handling, and an
+`ApplicationFailure` thrown by the model is converted the same way (it stays non-retryable if it was). The failure
 type is `LangChain4jModelError`. Its message names only the model and the exception class: the provider's message, stack trace and causes can hold request data, so they're logged on the worker and kept out of the workflow history. A workflow that names a model the worker doesn't serve fails with
 the non-retryable type `LangChain4jUnknownModel`.
 
@@ -348,7 +381,9 @@ that, and an MCP tool call.
   whose `timestamp()` is the wall-clock time, and offer no way to supply them. Inside a workflow they differ on
   replay. Model calls and tools don't depend on them, so replay stays deterministic, but workflow code, tools and
   listeners must not branch on them or pass them to Temporal APIs. Use `Workflow.randomUUID()` and
-  `Workflow.currentTimeMillis()` instead.
+  `Workflow.currentTimeMillis()` instead, and pass them to tools through `InvocationParameters`
+  (see [Replay-safe turn metadata](#replay-safe-turn-metadata)). Tracked upstream in
+  [langchain4j#7307](https://github.com/langchain4j/langchain4j/issues/7307).
 - Provider-specific request parameters, such as `OpenAiChatRequestParameters`, are refused with a
   clear error: only the provider's model understands them, and it runs on the worker. Set them on
   the registered model instead. The workflow receives the provider-independent response metadata

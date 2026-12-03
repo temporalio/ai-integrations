@@ -2,6 +2,7 @@ package io.temporal.langchain4j.model;
 
 import dev.langchain4j.model.chat.Capability;
 import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.model.chat.ChatRequestOptions;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import io.temporal.activity.ActivityOptions;
@@ -64,6 +65,19 @@ public final class TemporalChatModel implements ChatModel {
   /** Returns the name the worker's chat model is registered under. */
   public String model() {
     return model;
+  }
+
+  /**
+   * Refuses listener attributes: they are a per-call map of arbitrary objects shared by the
+   * listeners on one side, so they can't cross the Activity boundary. Set listeners and their
+   * attributes on the worker's registered model instead.
+   *
+   * @throws IllegalArgumentException if {@code options} carries listener attributes
+   */
+  @Override
+  public ChatResponse chat(ChatRequest request, ChatRequestOptions options) {
+    ListenerAttributes.refuse(model, options);
+    return ChatModel.super.chat(request, options);
   }
 
   @Override
