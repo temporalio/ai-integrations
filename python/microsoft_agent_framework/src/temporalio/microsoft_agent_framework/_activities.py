@@ -12,7 +12,7 @@ from email.utils import parsedate_to_datetime
 from functools import wraps
 from typing import Any, TypeVar, cast
 
-from agent_framework import SupportsChatGetResponse
+from agent_framework import ResponseStream, SupportsChatGetResponse
 
 from temporalio import activity
 from temporalio.contrib.workflow_streams import WorkflowStreamClient
@@ -364,13 +364,33 @@ class ChatClientActivities:
         recorder = _serde.StreamRecorder()
 
         async def consume(publish: Callable[[dict[str, Any]], None] | None) -> None:
+            raw_updates: list[Any] = []
+            # Agent Framework clears ``merge_mode`` in place while building the final
+            # response; snapshot each content's original mode before finalization so
+            # the recorded Activity result keeps the same stream semantics as live.
+            pre_merge_modes: dict[int, Any] = {}
+            live_recorder = _serde.StreamRecorder() if publish is not None else None
             with _classify_provider_errors(input.model):
-                async for update in client.get_response(
+                response_stream = client.get_response(
                     messages, stream=True, options=options, client_kwargs=input.kwargs
-                ):
-                    serialized = recorder.add(update)
-                    if serialized is not None and publish is not None:
-                        publish(serialized)
+                )
+                async for update in response_stream:
+                    raw_updates.append(update)
+                    for content in update.contents:
+                        merge_mode = getattr(content, "merge_mode", None)
+                        if merge_mode is not None:
+                            pre_merge_modes[id(content)] = merge_mode
+                    if live_recorder is not None and publish is not None:
+                        serialized = live_recorder.add(update)
+                        if serialized is not None:
+                            publish(serialized)
+                if isinstance(response_stream, ResponseStream):
+                    await response_stream.get_final_response()
+            for update in raw_updates:
+                recorder.add(
+                    update,
+                    merge_modes=[pre_merge_modes.get(id(c)) for c in update.contents],
+                )
 
         if input.streaming_topic is None:
             await consume(None)

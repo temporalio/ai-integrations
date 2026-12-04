@@ -195,7 +195,12 @@ class StreamRecorder:
         self._close_run()
         return self._updates
 
-    def add(self, update: ChatResponseUpdate) -> dict[str, Any] | None:
+    def add(
+        self,
+        update: ChatResponseUpdate,
+        *,
+        merge_modes: Sequence[Any] | None = None,
+    ) -> dict[str, Any] | None:
         """Record ``update``; return its serialized form, or ``None`` if dropped."""
         if self._is_pause_copy(update):
             return None
@@ -203,6 +208,12 @@ class StreamRecorder:
             if content.type == "function_call" and content.call_id:
                 self._streamed_calls.add(content.call_id)
         serialized = dump_update(update)
+        if merge_modes is not None:
+            for content_dict, mode in zip(
+                serialized.get("contents") or (), merge_modes, strict=False
+            ):
+                if mode is not None and content_dict.get("merge_mode") is None:
+                    content_dict["merge_mode"] = mode
         previous = self._updates[-1] if self._updates else None
         delta = _argument_delta(serialized)
         if previous is not None and same_envelope(previous, serialized):
