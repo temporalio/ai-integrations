@@ -265,11 +265,12 @@ because they are LangChain4j's own code. `TemporalMcpClient.newBuilder("docs").a
 sets timeouts and retries; the default is a one-minute start-to-close timeout and the SDK's default
 retry policy.
 
-The worker creates each client once, on first use, and closes it when the worker factory shuts
-down, after any in-flight call has completed; calls that arrive during shutdown fail with a
-retryable error and move to another worker. Tool calls use the client's cancellable
-`executeToolAsync` when it has one (LangChain4j's `DefaultMcpClient` does), so a cancelled Activity
-with a heartbeat timeout also cancels the call on the server.
+The worker creates each client once, on first use, and closes it when the last worker factory
+using the plugin shuts down, after any in-flight call has completed; calls that arrive during
+shutdown fail with a retryable error and move to another worker. Tool calls use the client's
+cancellable `executeToolAsync` when it has one (LangChain4j's `DefaultMcpClient` does), so a
+cancelled Activity with a heartbeat timeout, or one interrupted by `WorkerFactory.shutdownNow()`,
+also cancels the call on the server.
 
 Tool errors reach the AI Service the way LangChain4j's MCP client reports them, so its tool error
 handlers apply:
@@ -382,7 +383,9 @@ the non-retryable type `LangChain4jUnknownModel`.
 When the Activity has a heartbeat timeout, it heartbeats every third of that timeout while the
 model or MCP call runs, so a dead worker is detected early. A heartbeat that reports a cancellation
 also cancels a streaming model's stream, through its `StreamingHandle` when the provider supports
-that, and an MCP tool call.
+that, and an MCP tool call; so does an interruption of the Activity thread, as
+`WorkerFactory.shutdownNow()` does. The cancellation runs on its own thread, so a provider that is
+slow to cancel doesn't delay other Activities' heartbeats.
 
 ## Limitations
 
@@ -404,6 +407,10 @@ that, and an MCP tool call.
   LangChain4j's executors, which can't run inside a workflow. Use a `TokenStream`.
 - A streaming model's `onUnmappedRawEvent` callbacks carry provider-specific objects and are not
   passed to the workflow.
+- MCP servers that answer a tool call with a multi-round-trip `input_required` result (MCP protocol
+  2026-07-28) are not supported yet: LangChain4j 1.23's `DefaultMcpClient.executeToolAsync`, which
+  the plugin uses so that calls can be cancelled, doesn't send the follow-up request that the
+  blocking `executeTool` sends, so such a call fails and is retried.
 - `TemporalMcpClient` supports MCP tools only: resources (including `McpToolProvider`'s
   resources-as-tools), prompts, roots, subscriptions and health checks throw
   `UnsupportedOperationException`, and `executeToolAsync` is not available in workflows. The

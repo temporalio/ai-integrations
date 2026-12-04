@@ -163,6 +163,9 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
       }
       throw cause instanceof RuntimeException runtime ? runtime : new CompletionException(cause);
     } catch (InterruptedException e) {
+      // The worker interrupts activity threads on an immediate shutdown: stop the call too, so a
+      // retry doesn't overlap it.
+      future.cancel(true);
       Thread.currentThread().interrupt();
       throw new CancellationException("Interrupted while waiting for the MCP tool");
     }

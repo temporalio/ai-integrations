@@ -23,6 +23,8 @@ import io.temporal.langchain4j.internal.Failures;
 import io.temporal.testing.TestActivityEnvironment;
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -41,6 +43,9 @@ class StreamingChatModelActivityImplTest {
           .setHeartbeatTimeout(Duration.ofMillis(300))
           .setRetryOptions(RetryOptions.newBuilder().setMaximumAttempts(1).build())
           .build();
+  // No heartbeats, so only the interruption can cancel the call.
+  private static final ActivityOptions NO_HEARTBEATS =
+      ActivityOptions.newBuilder(OPTIONS).setHeartbeatTimeout(Duration.ZERO).build();
   private static final ChatInput REQUEST =
       ChatCodec.encode("model", ChatRequest.builder().messages(UserMessage.from("Hi")).build());
 
@@ -208,5 +213,81 @@ class StreamingChatModelActivityImplTest {
     assertEquals(Failures.MODEL_ERROR, cause.getType());
     assertTrue(cause.isNonRetryable());
     assertFalse(cause.getOriginalMessage().contains("secret"));
+  }
+
+  @Test
+  void cancellingTheStreamRunsOffTheHeartbeatThreads() throws Exception {
+    AtomicReference<String> cancelledOn = new AtomicReference<>();
+    CountDownLatch cancelled = new CountDownLatch(1);
+    StreamingHandle handle =
+        new StreamingHandle() {
+          @Override
+          public void cancel() {
+            cancelledOn.set(Thread.currentThread().getName());
+            cancelled.countDown();
+          }
+
+          @Override
+          public boolean isCancelled() {
+            return cancelled.getCount() == 0;
+          }
+        };
+    StreamingChatModelActivity activity =
+        register(
+            new StreamingChatModel() {
+              @Override
+              public void doChat(ChatRequest request, StreamingChatResponseHandler handler) {
+                handler.onPartialResponse(
+                    new PartialResponse("Hel"), new PartialResponseContext(handle));
+              }
+            });
+    environment.requestCancelActivity();
+
+    assertThrows(
+        RuntimeException.class,
+        () -> activity.streamingChat(new StreamingChatInput(REQUEST, null)));
+    assertTrue(cancelled.await(10, TimeUnit.SECONDS));
+    assertFalse(
+        cancelledOn.get().startsWith("langchain4j-heartbeat"),
+        "a slow provider cancel must not hold up other activities' heartbeats");
+  }
+
+  @Test
+  void anInterruptedStreamIsCancelled() throws Exception {
+    RecordingHandle handle = new RecordingHandle();
+    AtomicReference<Thread> activityThread = new AtomicReference<>();
+    CountDownLatch streaming = new CountDownLatch(1);
+    environment.registerActivitiesImplementations(
+        new StreamingChatModelActivityImpl(
+            Map.of(
+                "model",
+                () ->
+                    new StreamingChatModel() {
+                      @Override
+                      public void doChat(
+                          ChatRequest request, StreamingChatResponseHandler handler) {
+                        activityThread.set(Thread.currentThread());
+                        handler.onPartialResponse(
+                            new PartialResponse("Hel"), new PartialResponseContext(handle));
+                        streaming.countDown();
+                      }
+                    })));
+    StreamingChatModelActivity activity =
+        environment.newActivityStub(StreamingChatModelActivity.class, NO_HEARTBEATS);
+    Thread caller =
+        new Thread(
+            () -> {
+              try {
+                activity.streamingChat(new StreamingChatInput(REQUEST, null));
+              } catch (RuntimeException expected) {
+                // The interrupted attempt fails.
+              }
+            });
+    caller.start();
+    assertTrue(streaming.await(10, TimeUnit.SECONDS));
+    // As a worker's shutdownNow() interrupts its activity threads.
+    activityThread.get().interrupt();
+    caller.join(10_000);
+    assertTrue(handle.isCancelled(), "the interrupted stream is cancelled");
   }
 }

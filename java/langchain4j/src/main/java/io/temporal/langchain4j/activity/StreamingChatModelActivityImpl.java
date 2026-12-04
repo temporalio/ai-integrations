@@ -309,6 +309,8 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
         }
         throw new IllegalStateException(cause);
       } catch (InterruptedException e) {
+        // The worker interrupts activity threads on an immediate shutdown: stop the provider too.
+        abandon();
         Thread.currentThread().interrupt();
         throw new CancellationException("Interrupted while waiting for the model");
       }

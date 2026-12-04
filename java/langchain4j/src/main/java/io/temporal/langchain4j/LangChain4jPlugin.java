@@ -8,9 +8,12 @@ import io.temporal.langchain4j.activity.ChatModelActivityImpl;
 import io.temporal.langchain4j.activity.McpActivitiesImpl;
 import io.temporal.langchain4j.activity.StreamingChatModelActivityImpl;
 import io.temporal.worker.WorkerFactory;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import javax.annotation.Nonnull;
@@ -46,11 +49,19 @@ public final class LangChain4jPlugin extends SimplePlugin {
 
   private final McpActivitiesImpl mcpActivities;
 
+  /**
+   * The started worker factories this plugin serves. Factories created from one client share the
+   * plugin and its MCP clients, so the clients close only when the last of them shuts down.
+   */
+  private final Set<WorkerFactory> runningFactories =
+      Collections.newSetFromMap(new IdentityHashMap<>());
+
   private LangChain4jPlugin(Builder builder) {
     this(builder, new McpActivitiesImpl(builder.mcpClients));
   }
 
-  private LangChain4jPlugin(Builder builder, McpActivitiesImpl mcpActivities) {
+  /** For tests: a plugin that serves MCP calls with the given activities. */
+  LangChain4jPlugin(Builder builder, McpActivitiesImpl mcpActivities) {
     super(
         SimplePlugin.newBuilder(NAME)
             .registerActivitiesImplementations(
@@ -68,9 +79,19 @@ public final class LangChain4jPlugin extends SimplePlugin {
   @Override
   public void startWorkerFactory(
       @Nonnull WorkerFactory factory, @Nonnull Consumer<WorkerFactory> next) {
-    // A plugin instance may serve one worker factory after another.
-    mcpActivities.reopen();
-    super.startWorkerFactory(factory, next);
+    synchronized (runningFactories) {
+      // A plugin instance may serve one worker factory after another, or several at once.
+      if (runningFactories.isEmpty()) {
+        mcpActivities.reopen();
+      }
+      runningFactories.add(factory);
+    }
+    try {
+      super.startWorkerFactory(factory, next);
+    } catch (RuntimeException | Error e) {
+      stopped(factory);
+      throw e;
+    }
   }
 
   @Override
@@ -79,8 +100,19 @@ public final class LangChain4jPlugin extends SimplePlugin {
     try {
       super.shutdownWorkerFactory(factory, next);
     } finally {
-      // Clients are closed once their last in-flight MCP activity completes.
-      mcpActivities.close();
+      stopped(factory);
+    }
+  }
+
+  /**
+   * Forgets a factory; when it was the last one running, closes the MCP clients once their last
+   * in-flight activity completes. A second shutdown of the same factory does nothing.
+   */
+  private void stopped(WorkerFactory factory) {
+    synchronized (runningFactories) {
+      if (runningFactories.remove(factory) && runningFactories.isEmpty()) {
+        mcpActivities.close();
+      }
     }
   }
 

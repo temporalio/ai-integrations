@@ -3,6 +3,7 @@ package io.temporal.langchain4j.internal;
 import io.temporal.activity.ActivityExecutionContext;
 import io.temporal.client.ActivityCompletionException;
 import java.time.Duration;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -29,6 +30,15 @@ public final class Heartbeats implements AutoCloseable {
             thread.setDaemon(true);
             return thread;
           });
+  // Cancelling a provider call can block, for example on a cancellation notification to an MCP
+  // server, so it runs here, off the shared heartbeat threads that other activities rely on.
+  private static final ExecutorService CANCELLATIONS =
+      Executors.newCachedThreadPool(
+          runnable -> {
+            Thread thread = new Thread(runnable, "langchain4j-cancellation");
+            thread.setDaemon(true);
+            return thread;
+          });
 
   @Nullable private final ScheduledFuture<?> ticks;
   private final AtomicReference<ActivityCompletionException> completion;
@@ -50,7 +60,8 @@ public final class Heartbeats implements AutoCloseable {
   /**
    * Starts heartbeating at a third of the activity's heartbeat timeout, if it has one. When the
    * server reports the activity as cancelled or timed out, the ticks stop and {@code onCompletion}
-   * runs once so the in-flight call can be abandoned.
+   * runs once, on a separate thread, so the in-flight call can be abandoned without delaying other
+   * activities' heartbeats.
    */
   public static Heartbeats start(ActivityExecutionContext context, Runnable onCompletion) {
     AtomicReference<ActivityCompletionException> completion = new AtomicReference<>();
@@ -71,7 +82,14 @@ public final class Heartbeats implements AutoCloseable {
                   if (self != null) {
                     self.cancel(false);
                   }
-                  onCompletion.run();
+                  CANCELLATIONS.execute(
+                      () -> {
+                        try {
+                          onCompletion.run();
+                        } catch (RuntimeException failure) {
+                          log.debug("Cancelling the call failed", failure);
+                        }
+                      });
                 }
               } catch (RuntimeException e) {
                 // A failed heartbeat is retried at the next tick; the call itself is unaffected.

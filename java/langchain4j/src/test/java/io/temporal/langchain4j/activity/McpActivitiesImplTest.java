@@ -16,6 +16,8 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -32,11 +34,16 @@ class McpActivitiesImplTest {
           .setHeartbeatTimeout(Duration.ofMillis(300))
           .setRetryOptions(RetryOptions.newBuilder().setMaximumAttempts(1).build())
           .build();
+  // No heartbeats, so only the interruption can cancel the call.
+  private static final ActivityOptions NO_HEARTBEATS =
+      ActivityOptions.newBuilder(OPTIONS).setHeartbeatTimeout(Duration.ZERO).build();
 
   private final AtomicInteger created = new AtomicInteger();
   private final AtomicInteger closed = new AtomicInteger();
   private final CompletableFuture<ToolExecutionResult> pending = new CompletableFuture<>();
   private volatile boolean asyncSupported = true;
+  private final CountDownLatch callStarted = new CountDownLatch(1);
+  private volatile Thread activityThread;
   private TestActivityEnvironment environment;
 
   @BeforeEach
@@ -62,10 +69,13 @@ class McpActivitiesImplTest {
                   case "listTools" ->
                       List.of(
                           ToolSpecification.builder().name("wait").description("Waits").build());
-                  case "executeToolAsync" ->
-                      asyncSupported
-                          ? pending
-                          : AsyncNotSupported.failedFuture(McpClient.class, "executeToolAsync");
+                  case "executeToolAsync" -> {
+                    activityThread = Thread.currentThread();
+                    callStarted.countDown();
+                    yield asyncSupported
+                        ? pending
+                        : AsyncNotSupported.failedFuture(McpClient.class, "executeToolAsync");
+                  }
                   case "executeTool" ->
                       ToolExecutionResult.builder().resultText("blocking").build();
                   case "close" -> {
@@ -122,5 +132,27 @@ class McpActivitiesImplTest {
     CallMcpToolOutput output =
         activities.callMcpTool(new CallMcpToolInput("fake", "call-1", "wait", "{}"));
     assertTrue(output.contents().contains("blocking"), output.contents());
+  }
+
+  @Test
+  void anInterruptedCallIsCancelled() throws Exception {
+    McpActivitiesImpl impl = new McpActivitiesImpl(Map.of("fake", this::newClient));
+    environment.registerActivitiesImplementations(impl);
+    McpActivities activities = environment.newActivityStub(McpActivities.class, NO_HEARTBEATS);
+    Thread thread =
+        new Thread(
+            () -> {
+              try {
+                activities.callMcpTool(new CallMcpToolInput("fake", "call-1", "wait", "{}"));
+              } catch (RuntimeException expected) {
+                // The interrupted attempt fails.
+              }
+            });
+    thread.start();
+    assertTrue(callStarted.await(10, TimeUnit.SECONDS));
+    // As a worker's shutdownNow() interrupts its activity threads.
+    activityThread.interrupt();
+    thread.join(10_000);
+    assertTrue(pending.isCancelled(), "the interrupted call is cancelled on the client");
   }
 }
