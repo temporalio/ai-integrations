@@ -120,6 +120,9 @@ importers:
       typescript-eslint:
         specifier: ^8.73.0
         version: 8.73.0(eslint@9.39.5)(typescript@5.9.3)
+      zod:
+        specifier: ^4.6.5
+        version: 4.6.5
 
 packages:
 

@@ -114,7 +114,8 @@ These rules apply to every plugin that runs model or tool calls in Activities.
 - Java packages and publication metadata use the root MIT license.
 - CI uses metadata to test Ubuntu on Java 17/25 and macOS/Windows on Java 25.
   All compatibility variants run on PRs. The primary Ubuntu/max variant alone
-  produces the tested Maven distributions and runs a clean consumer smoke test.
+  adds `stageDist` to the offline Gradle lint and test invocation, then checks
+  the staged Maven distributions and runs a clean consumer smoke test.
 - `./gradlew spotlessCheck test stageDist` checks without rewriting source. Updating
   dependency locks is intentional: `./gradlew resolveAndLockAll --write-locks`.
 - Nightly and `latest-deps=true` runs use `-PdependencyMode=latest`, selecting stable
@@ -275,10 +276,11 @@ use the same CLI version pinned in the launcher. It downloads the archive from t
 at `temporal.download`, verifies it against its release digest, and caches the executable locally.
 Pass native test-runner flags and selectors through `TEST_ARGS`.
 Direct test-runner calls can attach to a server they manage by setting `TEMPORAL_TEST_ADDRESS`.
-The launcher retries the suite once with a fresh server if its local server exits during the run or
-two independent health checks fail after a test failure. It prints the failed server's log and
-preserves the test command's output. Java uses the SDK's in-process test service. Launcher changes
-select all plugins that use it in CI.
+The launcher retries the suite once with a fresh server if its local server exits during the run,
+two independent health checks fail after a test failure, or Windows pytest fails to set up a
+socket pair with `WinError 10055`. It prints the failed server's log and preserves the test command's
+output. Java uses the SDK's in-process test service. Launcher changes select all plugins that use it
+in CI.
 
 - `.github/workflows/ci.yml` (`pull_request`, `merge_group`, push to `main`, nightly, dispatch). Job `changes` runs `scripts/ci/detect_changes.py`: plugins are discovered from `<language>/*/<manifest>` (ignoring `_*`); a changed file under a plugin selects that plugin; a non-plugin file under a language root selects every plugin of that language; `.github/**` and `scripts/ci/**` select everything; `scripts/release/**` select only the script tests; push to `main`, nightly and dispatch select everything. Job `conventions` checks repository invariants and runs the script tests. Jobs `python`, `typescript`, `java`, `go` and `dotnet` call their per-language reusable workflows once per selected plugin. Job `ci-status` fans in and is the only required check (skipped upstream jobs count as success).
 - `.github/workflows/_typescript-plugin.yml`: uses the shared runtime/platform matrix and independent pnpm lockfile for each plugin. Locked runs first use `make check-deps` on ubuntu/max to verify fresh resolution under the dependency cooldown without changing the committed lock. Every cell runs sync, lint and tests; ubuntu/max also packs, verifies contents and smoke-installs the tarball in a clean consumer. Nightly selects compatible latest dependencies. TypeScript nightly issues use `typescript/<plugin>` keys to avoid collisions with Python.
