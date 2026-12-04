@@ -28,6 +28,7 @@ from temporalio.exceptions import ApplicationError
 from temporalio.microsoft_agent_framework import (
     MicrosoftAgentFrameworkPlugin,
     TemporalChatClient,
+    _activities,
 )
 from temporalio.microsoft_agent_framework._activities import (
     ChatClientActivities,
@@ -550,7 +551,8 @@ def _follow(items: list[Any]) -> list[ChatResponseUpdate]:
     for data in items:
         if data["type"] == "chat_response_update_correction":
             position = len(updates) - data["count"] + data["index"]
-            updates[position] = ChatResponseUpdate.from_dict(data["update"])
+            if position >= 0:
+                updates[position] = ChatResponseUpdate.from_dict(data["update"])
             continue
         updates.append(ChatResponseUpdate.from_dict(data))
     return updates
@@ -594,6 +596,189 @@ async def test_streaming_topic_corrects_updates_the_finalizer_completed(
     assert _citation(followed[1]).get("additional_properties", {}).get("get_url") == (
         "https://x/0" if enrich else None
     )
+
+
+class _CitedFirstClient:
+    """Streams ``texts``; the finalizer completes a citation on the first update."""
+
+    additional_properties: dict[str, Any] = {}
+
+    def __init__(self, texts: Sequence[str]) -> None:
+        self.texts = texts
+
+    def get_response(
+        self, *args: Any, **kwargs: Any
+    ) -> ResponseStream[ChatResponseUpdate, ChatResponse[Any]]:
+        del args, kwargs
+        citation = Annotation(type="citation", url="doc_0")
+        updates = [
+            ChatResponseUpdate(
+                role="assistant",
+                contents=[
+                    Content.from_text(text, annotations=[citation] if not i else None)
+                ],
+            )
+            for i, text in enumerate(self.texts)
+        ]
+
+        async def stream() -> AsyncIterator[ChatResponseUpdate]:
+            for update in updates:
+                yield update
+
+        def finalize(streamed: Sequence[ChatResponseUpdate]) -> ChatResponse[Any]:
+            citation.setdefault("additional_properties", {})["get_url"] = "https://x/0"
+            return ChatResponse.from_updates(streamed)
+
+        return ResponseStream(stream(), finalizer=finalize)
+
+
+async def _publish_streamed_call(
+    monkeypatch: pytest.MonkeyPatch, client: Any, fake: FakeWorkflowStream
+) -> None:
+    install_fake_stream(monkeypatch, fake)
+    activities = ChatClientActivities({"model": lambda: client})
+    await ActivityEnvironment().run(
+        activities.invoke_model_streaming,
+        InvokeModelStreamingInput(
+            model="model", messages=_messages(), streaming_topic="events"
+        ),
+    )
+
+
+async def test_streaming_topic_correction_skips_an_update_the_subscriber_never_got(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeWorkflowStream()
+    await _publish_streamed_call(
+        monkeypatch, _CitedFirstClient(["one ", "two ", "three"]), fake
+    )
+    assert [(i["type"], i.get("index"), i.get("count")) for i in fake.published] == [
+        ("chat_response_update", None, None),
+        ("chat_response_update", None, None),
+        ("chat_response_update", None, None),
+        ("chat_response_update_correction", 0, 3),
+    ]
+    # A subscriber that starts from an offset inside the call, or reads a log
+    # truncated there, holds the call's last updates only.
+    assert [u.text for u in _follow(fake.published[1:])] == ["two ", "three"]
+    assert _follow(fake.published[3:]) == []
+    assert _citation(_follow(fake.published)[0])["additional_properties"] == {
+        "get_url": "https://x/0"
+    }
+
+
+async def test_streaming_topic_sends_corrections_after_the_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The correction repeats the whole first update. Sent with the updates
+    # still buffered, it would double the batch.
+    fake = FakeWorkflowStream()
+    await _publish_streamed_call(
+        monkeypatch, _CitedFirstClient(["one ", "two ", "three"]), fake
+    )
+    assert [[item["type"] for item in batch] for batch in fake.batches] == [
+        ["chat_response_update"] * 3,
+        ["chat_response_update_correction"],
+    ]
+
+
+class _ManyCitedClient:
+    """Streams one cited update per text; the finalizer completes every citation."""
+
+    additional_properties: dict[str, Any] = {}
+
+    def __init__(self, texts: Sequence[str]) -> None:
+        self.texts = texts
+
+    def get_response(
+        self, *args: Any, **kwargs: Any
+    ) -> ResponseStream[ChatResponseUpdate, ChatResponse[Any]]:
+        del args, kwargs
+        citations = [Annotation(type="citation", url="doc") for _ in self.texts]
+        updates = [
+            ChatResponseUpdate(
+                role="assistant",
+                contents=[Content.from_text(text, annotations=[citation])],
+            )
+            for text, citation in zip(self.texts, citations)
+        ]
+
+        async def stream() -> AsyncIterator[ChatResponseUpdate]:
+            for update in updates:
+                yield update
+
+        def finalize(streamed: Sequence[ChatResponseUpdate]) -> ChatResponse[Any]:
+            for citation in citations:
+                citation.setdefault("additional_properties", {})["get_url"] = "u"
+            return ChatResponse.from_updates(streamed)
+
+        return ResponseStream(stream(), finalizer=finalize)
+
+
+async def test_streaming_topic_bounds_a_batch_of_corrections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_activities, "_CORRECTION_BATCH_BYTES", 3000)
+    fake = FakeWorkflowStream()
+    # A correction of 1,000 characters serializes to about 1,300 bytes: two
+    # fit a batch, and the one of 5,000 characters is a batch of its own.
+    texts = ["a" * 1000, "b" * 1000, "c" * 1000, "d" * 5000, "e" * 1000]
+    await _publish_streamed_call(monkeypatch, _ManyCitedClient(texts), fake)
+    corrections = [
+        [item["update"]["contents"][0]["text"][0] for item in batch]
+        for batch in fake.batches[1:]
+    ]
+    assert len(fake.batches[0]) == 5
+    assert corrections == [["a", "b"], ["c"], ["d"], ["e"]]
+    assert [u.text for u in _follow(fake.published)] == texts
+
+
+async def test_streaming_topic_correction_flush_failure_is_a_stream_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    refused = RPCError(
+        "Blob data size exceeds limit.", RPCStatusCode.INVALID_ARGUMENT, b""
+    )
+    fake = FakeWorkflowStream(flush_error=refused)
+    with pytest.raises(ApplicationError) as excinfo:
+        await _publish_streamed_call(
+            monkeypatch, _CitedFirstClient(["one ", "two "]), fake
+        )
+    assert excinfo.value.type == "MicrosoftAgentFrameworkStreamError"
+    assert excinfo.value.non_retryable is True
+    assert excinfo.value.__cause__ is refused
+    assert fake.exits == 1
+
+
+class _ReusedStreamUpdateClient:
+    """Returns a ``ResponseStream`` with no finalizer that reuses one update."""
+
+    additional_properties: dict[str, Any] = {}
+
+    def get_response(
+        self, *args: Any, **kwargs: Any
+    ) -> ResponseStream[ChatResponseUpdate, ChatResponse[Any]]:
+        del args, kwargs
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            content = Content.from_text("")
+            update = ChatResponseUpdate(role="assistant", contents=[content])
+            for text in ("hello ", "world"):
+                content.text = text
+                yield update
+
+        return ResponseStream(updates())
+
+
+async def test_streaming_topic_does_not_correct_an_update_reused_between_yields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The topic got "hello " and "world" as they arrived. Nothing was
+    # finalized, so a correction would replace "hello " with "world".
+    fake = FakeWorkflowStream()
+    await _publish_streamed_call(monkeypatch, _ReusedStreamUpdateClient(), fake)
+    assert [item["type"] for item in fake.published] == ["chat_response_update"] * 2
+    assert "".join(u.text for u in _follow(fake.published)) == "hello world"
 
 
 async def test_streaming_topic_correction_reaches_a_subscriber(client: Client) -> None:

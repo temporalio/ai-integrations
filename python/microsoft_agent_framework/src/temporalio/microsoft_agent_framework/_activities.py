@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
@@ -220,6 +221,40 @@ def _classify_provider_errors(model: str) -> Generator[None, None, None]:
         raise translated from err
 
 
+_CORRECTION_BATCH_BYTES = 1024 * 1024
+"""Serialized size at which a batch of corrections is sent.
+
+A Signal carries each item base64-encoded, about four thirds of this, which
+leaves room under the server's default 2 MiB payload limit.
+"""
+
+
+async def _publish_corrections(
+    stream: WorkflowStreamClient,
+    publish: Callable[[dict[str, Any]], None],
+    corrections: list[dict[str, Any]],
+) -> None:
+    """Publish one call's corrections after its updates, in batches of bounded size.
+
+    A correction repeats a whole update. In the batch of the updates still
+    buffered it could push a stream over the payload limit that fits without
+    it, so those updates are sent first, and the corrections follow in
+    batches of at most ``_CORRECTION_BATCH_BYTES``; a larger correction is a
+    batch of its own, as its update was at most.
+    """
+    if not corrections:
+        return
+    await stream.flush()
+    batch_bytes = 0
+    for correction in corrections:
+        size = len(json.dumps(correction))
+        if batch_bytes and batch_bytes + size > _CORRECTION_BATCH_BYTES:
+            await stream.flush()
+            batch_bytes = 0
+        publish(correction)
+        batch_bytes += size
+
+
 def _stream_publish_error(err: Exception, model: str, topic: str) -> ApplicationError:
     """Fail a streaming call whose updates did not all reach the topic.
 
@@ -371,7 +406,8 @@ class ChatClientActivities:
 
         async def consume(
             publish: Callable[[dict[str, Any]], None] | None,
-        ) -> list[dict[str, Any]]:
+        ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            """Return the call's record and the corrections its topic is owed."""
             recorder = _serde.StreamRecorder()
             with _classify_provider_errors(input.model):
                 stream = client.get_response(
@@ -396,7 +432,7 @@ class ChatClientActivities:
                     if serialized is not None and publish is not None:
                         publish(serialized)
                 if not finalized:
-                    return recorder.updates
+                    return recorder.updates, []
                 # The provider client's finalizer completes the updates in
                 # place (the OpenAI Responses client adds MCP search and Azure
                 # AI Search citation metadata and pairs completed computer
@@ -406,9 +442,16 @@ class ChatClientActivities:
             # Building the response also clears ``merge_mode`` in place. The
             # record keeps the mode each update streamed with, as the topic does.
             # The topic got each update before the finalizer ran, so an update
-            # it completed goes out again as a correction.
+            # it completed is owed a correction. A client that reuses one
+            # update object changes it between yields and the topic already
+            # got each state as it arrived, so only the object's last yield
+            # can differ because of the finalizer.
             record = _serde.StreamRecorder()
+            corrections: list[dict[str, Any]] = []
             count = sum(sent is not None for sent in published)
+            last_yield = {
+                id(update): position for position, (update, _) in enumerate(held)
+            }
             index = 0
             for position, (update, modes) in enumerate(held):
                 with _serde.streamed_merge_modes(modes):
@@ -418,13 +461,18 @@ class ChatClientActivities:
                 sent = published[position]
                 if sent is None:
                     continue
-                if final is not None and final != sent:
-                    publish(_serde.update_correction(index, count, final))
+                if (
+                    final is not None
+                    and final != sent
+                    and last_yield[id(update)] == position
+                ):
+                    corrections.append(_serde.update_correction(index, count, final))
                 index += 1
-            return record.updates
+            return record.updates, corrections
 
         if input.streaming_topic is None:
-            return await consume(None)
+            record, _ = await consume(None)
+            return record
 
         # A batch goes out on the interval or at 256 updates, whichever comes
         # first, so a burst of token deltas stays under the payload limit.
@@ -439,13 +487,16 @@ class ChatClientActivities:
         # had. A model error, or the Activity's cancellation, stays the error.
         await stream.__aenter__()
         try:
-            record = await consume(topic.publish)
+            record, corrections = await consume(topic.publish)
         except BaseException:
             with suppress(Exception):
                 await stream.__aexit__(None, None, None)
             raise
         try:
-            await stream.__aexit__(None, None, None)
+            try:
+                await _publish_corrections(stream, topic.publish, corrections)
+            finally:
+                await stream.__aexit__(None, None, None)
         except Exception as err:
             raise _stream_publish_error(
                 err, input.model, input.streaming_topic

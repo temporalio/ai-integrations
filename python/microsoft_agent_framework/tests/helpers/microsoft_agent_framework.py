@@ -222,11 +222,20 @@ class _Response:
 
 
 class FakeWorkflowStream:
-    """Stands in for the workflow stream client; records publishes, fails on exit if asked."""
+    """Stands in for the workflow stream client.
 
-    def __init__(self, error: Exception | None = None) -> None:
+    Records publishes and the batches a flush or the exit sends them in; fails
+    on exit, or on a flush, if asked.
+    """
+
+    def __init__(
+        self, error: Exception | None = None, flush_error: Exception | None = None
+    ) -> None:
         self.error = error
+        self.flush_error = flush_error
         self.published: list[Any] = []
+        self.batches: list[list[Any]] = []
+        self._sent = 0
         self.exits = 0
 
     def topic(self, _name: str) -> FakeWorkflowStream:
@@ -235,6 +244,16 @@ class FakeWorkflowStream:
     def publish(self, value: Any) -> None:
         self.published.append(value)
 
+    def _send(self) -> None:
+        if len(self.published) > self._sent:
+            self.batches.append(self.published[self._sent :])
+            self._sent = len(self.published)
+
+    async def flush(self) -> None:
+        if self.flush_error is not None:
+            raise self.flush_error
+        self._send()
+
     async def __aenter__(self) -> FakeWorkflowStream:
         return self
 
@@ -242,6 +261,7 @@ class FakeWorkflowStream:
         self.exits += 1
         if self.error is not None:
             raise self.error
+        self._send()
 
 
 def install_fake_stream(
