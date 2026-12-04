@@ -688,6 +688,58 @@ def uninstall_backend_async_patch() -> None:
     _original_backend_async_defaults.clear()
 
 
+_original_tool_run: dict[str, Any] = {}
+
+
+def install_tool_call_scope_patch() -> None:
+    """Run each tool under its tool call id, for naming the model calls it makes.
+
+    Inside a workflow, ``BaseTool.run`` and ``BaseTool.arun`` run the tool in
+    :func:`temporalio.deepagents.workflow.tool_call_scope`, so a model call a
+    tool makes (a sub-agent started by Deep Agents' ``task`` tool, typically)
+    knows which tool call it answers. Outside a workflow, and for a call
+    without an id, nothing changes. Idempotent.
+    """
+    if _original_tool_run:
+        return
+    BaseTool = importlib.import_module("langchain_core.tools").BaseTool
+    from temporalio.deepagents.workflow import tool_call_scope
+
+    run, arun = BaseTool.run, BaseTool.arun
+
+    def patched_run(
+        self: Any, tool_input: Any, *args: Any, tool_call_id: Any = None, **kwargs: Any
+    ) -> Any:
+        if tool_call_id and workflow.in_workflow():
+            with tool_call_scope(tool_call_id):
+                return run(self, tool_input, *args, tool_call_id=tool_call_id, **kwargs)
+        return run(self, tool_input, *args, tool_call_id=tool_call_id, **kwargs)
+
+    async def patched_arun(
+        self: Any, tool_input: Any, *args: Any, tool_call_id: Any = None, **kwargs: Any
+    ) -> Any:
+        if tool_call_id and workflow.in_workflow():
+            with tool_call_scope(tool_call_id):
+                return await arun(
+                    self, tool_input, *args, tool_call_id=tool_call_id, **kwargs
+                )
+        return await arun(self, tool_input, *args, tool_call_id=tool_call_id, **kwargs)
+
+    _original_tool_run.update(run=run, arun=arun)
+    setattr(BaseTool, "run", patched_run)
+    setattr(BaseTool, "arun", patched_arun)
+
+
+def uninstall_tool_call_scope_patch() -> None:
+    """Restore ``BaseTool.run`` and ``BaseTool.arun``."""
+    if not _original_tool_run:
+        return
+    BaseTool = importlib.import_module("langchain_core.tools").BaseTool
+    for name, original in _original_tool_run.items():
+        setattr(BaseTool, name, original)
+    _original_tool_run.clear()
+
+
 # Backend METHOD names (deepagents ``BackendProtocol`` +
 # ``SandboxBackendProtocol``) whose calls must cross the activity boundary:
 # every sync I/O method, its async ``a``-prefixed twin, and the sandbox/shell
