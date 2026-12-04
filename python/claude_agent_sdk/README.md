@@ -52,6 +52,32 @@ worker = Worker(
 )
 ```
 
+## Recover from losing Claude Code
+
+`TemporalClaudeSDKClient` is a `ClaudeSDKClient` that survives losing Claude Code or its Worker.
+It starts Claude Code again after the last finished turn and repeats the turn in progress:
+
+```python
+from temporalio.claude_agent_sdk import TemporalClaudeSDKClient
+
+async with TemporalClaudeSDKClient(ClaudeAgentOptions()) as client:
+    await client.query("Review utils.py for bugs that would cause crashes.")
+    async for message in client.receive_response():
+        ...
+```
+
+## Worker-side hooks
+
+Claude Code's stderr goes to the connector on the Worker, not `ClaudeAgentOptions.stderr`:
+
+```python
+ClaudeAgentSDKPlugin(connector=SubprocessConnector(stderr=logger.info))
+```
+
+To act on each message from Claude Code on the Worker, such as publishing stream events to a
+Workflow Stream, subclass `ConnectionHooks` and pass it as `connection_hooks`. Its `on_message`
+gets each message with the context passed to `TemporalClaudeSDKClient.query(..., query_context=...)`.
+
 ## Documentation
 
 The [Temporal documentation](https://docs.temporal.io/develop/python/integrations/claude-agent-sdk)
