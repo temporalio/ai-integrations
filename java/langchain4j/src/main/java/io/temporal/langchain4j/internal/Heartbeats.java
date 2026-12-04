@@ -3,7 +3,6 @@ package io.temporal.langchain4j.internal;
 import io.temporal.activity.ActivityExecutionContext;
 import io.temporal.client.ActivityCompletionException;
 import java.time.Duration;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -27,15 +26,6 @@ public final class Heartbeats implements AutoCloseable {
           2,
           runnable -> {
             Thread thread = new Thread(runnable, "langchain4j-heartbeat");
-            thread.setDaemon(true);
-            return thread;
-          });
-  // Cancelling a provider call can block, for example on a cancellation notification to an MCP
-  // server, so it runs here, off the shared heartbeat threads that other activities rely on.
-  private static final ExecutorService CANCELLATIONS =
-      Executors.newCachedThreadPool(
-          runnable -> {
-            Thread thread = new Thread(runnable, "langchain4j-cancellation");
             thread.setDaemon(true);
             return thread;
           });
@@ -82,14 +72,7 @@ public final class Heartbeats implements AutoCloseable {
                   if (self != null) {
                     self.cancel(false);
                   }
-                  CANCELLATIONS.execute(
-                      () -> {
-                        try {
-                          onCompletion.run();
-                        } catch (RuntimeException failure) {
-                          log.debug("Cancelling the call failed", failure);
-                        }
-                      });
+                  Cancellations.dispatch(onCompletion);
                 }
               } catch (RuntimeException e) {
                 // A failed heartbeat is retried at the next tick; the call itself is unaffected.

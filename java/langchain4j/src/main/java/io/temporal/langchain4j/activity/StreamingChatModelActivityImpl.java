@@ -16,6 +16,7 @@ import io.temporal.activity.Activity;
 import io.temporal.activity.ActivityExecutionContext;
 import io.temporal.client.ActivityCompletionException;
 import io.temporal.failure.ApplicationFailure;
+import io.temporal.langchain4j.internal.Cancellations;
 import io.temporal.langchain4j.internal.ChatCodec;
 import io.temporal.langchain4j.internal.Failures;
 import io.temporal.langchain4j.internal.Heartbeats;
@@ -68,6 +69,10 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
       try {
         // Creating the model runs under the heartbeats and the failure handling of the call.
         StreamingChatModel model = model(name, registration);
+        if (heartbeats.completion() != null) {
+          // Cancelled while the model was being created: don't start the stream.
+          throw new CancellationException("Cancelled before the model call started");
+        }
         model.chat(ChatCodec.decode(input.request()), collector);
         ChatResponse response = collector.await();
         if (publisher != null) {
@@ -309,8 +314,9 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
         }
         throw new IllegalStateException(cause);
       } catch (InterruptedException e) {
-        // The worker interrupts activity threads on an immediate shutdown: stop the provider too.
-        abandon();
+        // The worker interrupts activity threads on an immediate shutdown: stop the provider too,
+        // off this thread, so that a provider slow to cancel doesn't hold up the shutdown.
+        Cancellations.dispatch(this::abandon);
         Thread.currentThread().interrupt();
         throw new CancellationException("Interrupted while waiting for the model");
       }

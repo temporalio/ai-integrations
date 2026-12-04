@@ -367,7 +367,10 @@ result holds the tool's whole result, including any images, and a `langchain4j.L
 every tool specification of the server; filter large servers' tools with `McpToolProvider`.
 
 MCP tool results use LangChain4j's message JSON for their contents; the structured result and the
-attributes travel as JSON and come back as maps, lists and JSON values.
+attributes travel as JSON and come back as maps, lists and JSON values. A result whose structured
+result or attributes hold a value that JSON reads back as something else, such as a `byte[]`, a
+`Float` or a date, fails without retries with the type `LangChain4jMcpUnsupportedResult` instead
+of reaching the workflow changed.
 
 ### Failures
 
@@ -385,7 +388,9 @@ model or MCP call runs, so a dead worker is detected early. A heartbeat that rep
 also cancels a streaming model's stream, through its `StreamingHandle` when the provider supports
 that, and an MCP tool call; so does an interruption of the Activity thread, as
 `WorkerFactory.shutdownNow()` does. The cancellation runs on its own thread, so a provider that is
-slow to cancel doesn't delay other Activities' heartbeats.
+slow to cancel delays neither other Activities' heartbeats nor the worker's shutdown. A
+cancellation that arrives while the registered model or MCP client is still being created stops
+the Activity before it sends the request.
 
 ## Limitations
 

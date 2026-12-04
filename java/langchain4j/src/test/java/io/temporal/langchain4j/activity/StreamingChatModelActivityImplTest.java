@@ -27,6 +27,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -288,6 +289,104 @@ class StreamingChatModelActivityImplTest {
     // As a worker's shutdownNow() interrupts its activity threads.
     activityThread.get().interrupt();
     caller.join(10_000);
-    assertTrue(handle.isCancelled(), "the interrupted stream is cancelled");
+    awaitTrue(handle::isCancelled, "the interrupted stream is cancelled");
+  }
+
+  @Test
+  void anInterruptedStreamReleasesTheActivityWhileTheCancellationBlocks() throws Exception {
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicBoolean cancelled = new AtomicBoolean();
+    StreamingHandle slowToCancel =
+        new StreamingHandle() {
+          @Override
+          public void cancel() {
+            try {
+              release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+            cancelled.set(true);
+          }
+
+          @Override
+          public boolean isCancelled() {
+            return cancelled.get();
+          }
+        };
+    AtomicReference<Thread> activityThread = new AtomicReference<>();
+    CountDownLatch streaming = new CountDownLatch(1);
+    environment.registerActivitiesImplementations(
+        new StreamingChatModelActivityImpl(
+            Map.of(
+                "model",
+                () ->
+                    new StreamingChatModel() {
+                      @Override
+                      public void doChat(
+                          ChatRequest request, StreamingChatResponseHandler handler) {
+                        activityThread.set(Thread.currentThread());
+                        handler.onPartialResponse(
+                            new PartialResponse("Hel"), new PartialResponseContext(slowToCancel));
+                        streaming.countDown();
+                      }
+                    })));
+    StreamingChatModelActivity activity =
+        environment.newActivityStub(StreamingChatModelActivity.class, NO_HEARTBEATS);
+    Thread caller =
+        new Thread(
+            () -> {
+              try {
+                activity.streamingChat(new StreamingChatInput(REQUEST, null));
+              } catch (RuntimeException expected) {
+                // The interrupted attempt fails.
+              }
+            });
+    caller.start();
+    assertTrue(streaming.await(10, TimeUnit.SECONDS));
+    activityThread.get().interrupt();
+    caller.join(5_000);
+    assertFalse(caller.isAlive(), "the activity ends although cancelling the stream still blocks");
+    release.countDown();
+    awaitTrue(slowToCancel::isCancelled, "the stream is still cancelled");
+  }
+
+  @Test
+  void aCancellationDuringModelCreationDoesNotStartTheStream() {
+    AtomicBoolean started = new AtomicBoolean();
+    StreamingChatModelActivity activity =
+        register(
+            () -> {
+              // Slow client setup, longer than the heartbeat timeout's ticks.
+              sleep(1_000);
+              return new StreamingChatModel() {
+                @Override
+                public void doChat(ChatRequest request, StreamingChatResponseHandler handler) {
+                  started.set(true);
+                }
+              };
+            });
+    environment.requestCancelActivity();
+
+    assertThrows(
+        RuntimeException.class,
+        () -> activity.streamingChat(new StreamingChatInput(REQUEST, null)));
+    assertFalse(started.get(), "no stream is started after the cancellation");
+  }
+
+  private static void sleep(long millis) {
+    try {
+      Thread.sleep(millis);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private static void awaitTrue(BooleanSupplier condition, String message)
+      throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+      Thread.sleep(10);
+    }
+    assertTrue(condition.getAsBoolean(), message);
   }
 }

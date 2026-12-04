@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.exception.AuthenticationException;
 import dev.langchain4j.model.chat.ChatModel;
@@ -92,5 +93,40 @@ class ChatModelActivityImplTest {
     assertEquals(Failures.MODEL_ERROR, cause.getType());
     assertTrue(cause.isNonRetryable());
     assertFalse(cause.getOriginalMessage().contains("secret"));
+  }
+
+  @Test
+  void aCancellationDuringModelCreationDoesNotSendTheRequest() {
+    AtomicInteger requests = new AtomicInteger();
+    environment.registerActivitiesImplementations(
+        new ChatModelActivityImpl(
+            Map.of(
+                "model",
+                () -> {
+                  // Slow client setup, longer than the heartbeat timeout's ticks.
+                  try {
+                    Thread.sleep(1_000);
+                  } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                  }
+                  return new ChatModel() {
+                    @Override
+                    public ChatResponse doChat(ChatRequest request) {
+                      requests.incrementAndGet();
+                      return ChatResponse.builder().aiMessage(AiMessage.from("Hi")).build();
+                    }
+                  };
+                })));
+    ChatModelActivity activity =
+        environment.newActivityStub(
+            ChatModelActivity.class,
+            ActivityOptions.newBuilder(OPTIONS)
+                .setHeartbeatTimeout(Duration.ofMillis(300))
+                .setRetryOptions(RetryOptions.newBuilder().setMaximumAttempts(1).build())
+                .build());
+    environment.requestCancelActivity();
+
+    assertThrows(RuntimeException.class, () -> activity.chat(REQUEST));
+    assertEquals(0, requests.get(), "no request is sent after the cancellation");
   }
 }

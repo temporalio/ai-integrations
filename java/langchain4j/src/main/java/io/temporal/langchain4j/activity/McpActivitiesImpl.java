@@ -8,6 +8,7 @@ import dev.langchain4j.service.tool.ToolExecutionResult;
 import io.temporal.activity.Activity;
 import io.temporal.client.ActivityCompletionException;
 import io.temporal.failure.ApplicationFailure;
+import io.temporal.langchain4j.internal.Cancellations;
 import io.temporal.langchain4j.internal.Failures;
 import io.temporal.langchain4j.internal.Heartbeats;
 import io.temporal.langchain4j.internal.McpCodec;
@@ -130,6 +131,12 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
       }
     } catch (ActivityCompletionException e) {
       throw e;
+    } catch (McpCodec.UnsupportedValueException e) {
+      // The same result can never cross the activity boundary, so retrying doesn't help.
+      log.warn("{} returned a result that can't be sent to the workflow", subject, e);
+      throw ApplicationFailure.newNonRetryableFailure(
+          subject + " returned a result that can't be sent to the workflow: " + e.getMessage(),
+          McpCodec.UNSUPPORTED_RESULT);
     } catch (RuntimeException e) {
       throw Failures.mcpFailure(subject, e);
     } finally {
@@ -147,6 +154,10 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
       CallMcpToolInput input,
       AtomicReference<CompletableFuture<ToolExecutionResult>> call,
       Heartbeats heartbeats) {
+    if (heartbeats.completion() != null) {
+      // Cancelled while the client was being created: don't start a side-effecting call.
+      throw new CancellationException("Cancelled before the MCP tool call started");
+    }
     CompletableFuture<ToolExecutionResult> future =
         client.executeToolAsync(McpCodec.decode(input), null);
     call.set(future);
@@ -159,13 +170,16 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
     } catch (ExecutionException e) {
       Throwable cause = e.getCause();
       if (cause instanceof AsyncNotSupportedException) {
+        if (heartbeats.completion() != null) {
+          throw new CancellationException("Cancelled before the MCP tool call started");
+        }
         return client.executeTool(McpCodec.decode(input));
       }
       throw cause instanceof RuntimeException runtime ? runtime : new CompletionException(cause);
     } catch (InterruptedException e) {
       // The worker interrupts activity threads on an immediate shutdown: stop the call too, so a
-      // retry doesn't overlap it.
-      future.cancel(true);
+      // retry doesn't overlap it, off this thread, as cancelling notifies the server.
+      Cancellations.dispatch(() -> future.cancel(true));
       Thread.currentThread().interrupt();
       throw new CancellationException("Interrupted while waiting for the MCP tool");
     }

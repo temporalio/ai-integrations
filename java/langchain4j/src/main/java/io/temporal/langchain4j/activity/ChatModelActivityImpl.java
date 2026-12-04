@@ -3,6 +3,7 @@ package io.temporal.langchain4j.activity;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import io.temporal.activity.Activity;
+import io.temporal.client.ActivityCompletionException;
 import io.temporal.failure.ApplicationFailure;
 import io.temporal.langchain4j.internal.ChatCodec;
 import io.temporal.langchain4j.internal.Failures;
@@ -30,12 +31,19 @@ public final class ChatModelActivityImpl implements ChatModelActivity {
   public ChatOutput chat(ChatInput input) {
     Supplier<ChatModel> registration = registration(input.model());
     ChatResponse response;
-    try (Heartbeats ignored = Heartbeats.start(Activity.getExecutionContext())) {
+    try (Heartbeats heartbeats = Heartbeats.start(Activity.getExecutionContext())) {
       // Creating the model runs under the heartbeats and the failure handling of the call.
       ChatModel model =
           models.computeIfAbsent(
               input.model(), key -> Objects.requireNonNull(registration.get(), key));
+      ActivityCompletionException completion = heartbeats.completion();
+      if (completion != null) {
+        // Cancelled while the model was being created: don't send the request.
+        throw completion;
+      }
       response = model.chat(ChatCodec.decode(input));
+    } catch (ActivityCompletionException e) {
+      throw e;
     } catch (RuntimeException e) {
       throw Failures.modelFailure(input.model(), e);
     }

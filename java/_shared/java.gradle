@@ -5,10 +5,15 @@ if (!(dependencyMode in ['locked', 'latest'])) {
     throw new GradleException("Unknown dependency mode: $dependencyMode")
 }
 if (dependencyMode == 'latest') {
+    // Exact "group:module:version" pins that latest mode keeps although they aren't stable
+    // releases, for artifacts published only as prereleases.
+    def prereleasePins = project.ext.has('latestPrereleasePins') ? project.ext.latestPrereleasePins : []
     configurations.configureEach {
         resolutionStrategy.componentSelection.all { selection ->
-            if (selection.candidate.group in latestDependencyGroups &&
-                !(selection.candidate.version ==~ /\d+\.\d+\.\d+/)) {
+            def candidate = selection.candidate
+            if (candidate.group in latestDependencyGroups &&
+                !(candidate.version ==~ /\d+\.\d+\.\d+/) &&
+                !("${candidate.group}:${candidate.module}:${candidate.version}".toString() in prereleasePins)) {
                 selection.reject('Latest dependency checks use stable releases only')
             }
         }

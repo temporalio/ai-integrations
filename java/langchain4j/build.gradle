@@ -10,10 +10,11 @@ ext {
     javaRelease = 17
     temporalVersion = latestDependencies ? '1.+' : '1.40.0'
     langchain4jVersion = latestDependencies ? '1.+' : '1.23.0'
-    // langchain4j-mcp is published only as a beta of each LangChain4j release, which latest mode's
-    // stable-only selection would reject, so both modes test this one.
+    // langchain4j-mcp is published only as a beta of each LangChain4j release, so both modes test
+    // this one, and latest mode exempts exactly this pin from its stable-only selection.
     langchain4jMcpVersion = '1.23.0-beta33'
     latestDependencyGroups = ['io.temporal', 'dev.langchain4j']
+    latestPrereleasePins = ["dev.langchain4j:langchain4j-mcp:$langchain4jMcpVersion".toString()]
 }
 
 apply from: '../_shared/java.gradle'

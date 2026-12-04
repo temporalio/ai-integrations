@@ -1,6 +1,7 @@
 package io.temporal.langchain4j.activity;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -10,6 +11,9 @@ import dev.langchain4j.mcp.client.McpClient;
 import dev.langchain4j.service.tool.ToolExecutionResult;
 import io.temporal.activity.ActivityOptions;
 import io.temporal.common.RetryOptions;
+import io.temporal.failure.ActivityFailure;
+import io.temporal.failure.ApplicationFailure;
+import io.temporal.langchain4j.internal.McpCodec;
 import io.temporal.testing.TestActivityEnvironment;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
@@ -19,6 +23,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -40,7 +45,24 @@ class McpActivitiesImplTest {
 
   private final AtomicInteger created = new AtomicInteger();
   private final AtomicInteger closed = new AtomicInteger();
-  private final CompletableFuture<ToolExecutionResult> pending = new CompletableFuture<>();
+  private final CountDownLatch releaseCancel = new CountDownLatch(1);
+  private volatile boolean blockCancel;
+  private final CompletableFuture<ToolExecutionResult> pending =
+      new CompletableFuture<>() {
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+          if (blockCancel) {
+            // As DefaultMcpClient blocks while it notifies the server.
+            try {
+              releaseCancel.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          }
+          return super.cancel(mayInterruptIfRunning);
+        }
+      };
+  private final AtomicInteger asyncCalls = new AtomicInteger();
   private volatile boolean asyncSupported = true;
   private final CountDownLatch callStarted = new CountDownLatch(1);
   private volatile Thread activityThread;
@@ -70,6 +92,7 @@ class McpActivitiesImplTest {
                       List.of(
                           ToolSpecification.builder().name("wait").description("Waits").build());
                   case "executeToolAsync" -> {
+                    asyncCalls.incrementAndGet();
                     activityThread = Thread.currentThread();
                     callStarted.countDown();
                     yield asyncSupported
@@ -153,6 +176,86 @@ class McpActivitiesImplTest {
     // As a worker's shutdownNow() interrupts its activity threads.
     activityThread.interrupt();
     thread.join(10_000);
-    assertTrue(pending.isCancelled(), "the interrupted call is cancelled on the client");
+    awaitTrue(pending::isCancelled, "the interrupted call is cancelled on the client");
+  }
+
+  @Test
+  void anInterruptedCallReleasesTheActivityWhileTheCancellationBlocks() throws Exception {
+    blockCancel = true;
+    McpActivitiesImpl impl = new McpActivitiesImpl(Map.of("fake", this::newClient));
+    environment.registerActivitiesImplementations(impl);
+    McpActivities activities = environment.newActivityStub(McpActivities.class, NO_HEARTBEATS);
+    Thread caller =
+        new Thread(
+            () -> {
+              try {
+                activities.callMcpTool(new CallMcpToolInput("fake", "call-1", "wait", "{}"));
+              } catch (RuntimeException expected) {
+                // The interrupted attempt fails.
+              }
+            });
+    caller.start();
+    assertTrue(callStarted.await(10, TimeUnit.SECONDS));
+    activityThread.interrupt();
+    caller.join(5_000);
+    assertFalse(caller.isAlive(), "the activity ends although cancelling the call still blocks");
+    releaseCancel.countDown();
+    awaitTrue(pending::isCancelled, "the call is still cancelled");
+  }
+
+  @Test
+  void aCancellationDuringClientCreationDoesNotStartTheCall() {
+    McpActivities activities =
+        register(
+            new McpActivitiesImpl(
+                Map.of(
+                    "fake",
+                    () -> {
+                      // Slow client setup, longer than the heartbeat timeout's ticks.
+                      sleep(1_000);
+                      return newClient();
+                    })));
+    environment.requestCancelActivity();
+
+    assertThrows(
+        RuntimeException.class,
+        () -> activities.callMcpTool(new CallMcpToolInput("fake", "call-1", "wait", "{}")));
+    assertEquals(0, asyncCalls.get(), "no tool call is sent after the cancellation");
+  }
+
+  @Test
+  void aResultThatCannotCrossTheActivityBoundaryIsRefusedWithoutRetries() {
+    pending.complete(
+        ToolExecutionResult.builder()
+            .resultText("bytes")
+            .result(Map.of("data", new byte[] {1, 2}))
+            .build());
+    McpActivities activities = register(new McpActivitiesImpl(Map.of("fake", this::newClient)));
+
+    ActivityFailure failure =
+        assertThrows(
+            ActivityFailure.class,
+            () -> activities.callMcpTool(new CallMcpToolInput("fake", "call-1", "wait", "{}")));
+    ApplicationFailure cause = (ApplicationFailure) failure.getCause();
+    assertEquals(McpCodec.UNSUPPORTED_RESULT, cause.getType());
+    assertTrue(cause.isNonRetryable());
+    assertTrue(cause.getOriginalMessage().contains("byte[]"), cause.getOriginalMessage());
+  }
+
+  private static void sleep(long millis) {
+    try {
+      Thread.sleep(millis);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private static void awaitTrue(BooleanSupplier condition, String message)
+      throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+      Thread.sleep(10);
+    }
+    assertTrue(condition.getAsBoolean(), message);
   }
 }

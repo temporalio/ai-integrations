@@ -14,6 +14,7 @@ import io.temporal.langchain4j.activity.CallMcpToolOutput;
 import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import javax.annotation.Nullable;
 
 /**
@@ -22,6 +23,9 @@ import javax.annotation.Nullable;
  * cross the activity boundary unchanged; the structured result and the attributes travel as JSON.
  */
 public final class McpCodec {
+
+  /** The failure type when a tool result holds values that can't cross the activity boundary. */
+  public static final String UNSUPPORTED_RESULT = "LangChain4jMcpUnsupportedResult";
 
   private static final ObjectMapper JSON = new ObjectMapper();
   private static final TypeReference<Map<String, Object>> MAP = new TypeReference<>() {};
@@ -55,8 +59,8 @@ public final class McpCodec {
                     .contents(contents)
                     .build()),
         result.isError(),
-        result.result() == null ? null : toJson(result.result()),
-        result.attributes().isEmpty() ? null : toJson(result.attributes()),
+        result.result() == null ? null : roundTripJson("structured result", result.result()),
+        result.attributes().isEmpty() ? null : roundTripJson("attributes", result.attributes()),
         null);
   }
 
@@ -83,12 +87,68 @@ public final class McpCodec {
     return result.build();
   }
 
-  private static String toJson(Object value) {
+  /**
+   * Writes a value as JSON, refusing one that the workflow would read back as a different value,
+   * such as a {@code byte[]} (read back as a Base64 string), a {@code Float} or a date.
+   */
+  private static String roundTripJson(String what, Object value) {
+    String json;
     try {
-      return JSON.writeValueAsString(value);
+      json = JSON.writeValueAsString(value);
     } catch (JsonProcessingException e) {
-      throw new IllegalArgumentException(
-          "An MCP tool result must be JSON-serializable: " + e.getOriginalMessage(), e);
+      throw new UnsupportedValueException(what + " is not JSON-serializable");
+    }
+    Object readBack = fromJson(json, new TypeReference<Object>() {});
+    if (!value.equals(readBack)) {
+      throw new UnsupportedValueException(
+          "the "
+              + what
+              + " holds values that don't survive JSON"
+              + Objects.requireNonNullElse(firstNonJsonType(value), "")
+              + "; return maps, lists, strings, numbers and booleans");
+    }
+    return json;
+  }
+
+  /** Names the type of the first value that JSON doesn't read back as itself, if one is found. */
+  @Nullable
+  private static String firstNonJsonType(@Nullable Object value) {
+    if (value == null
+        || value instanceof String
+        || value instanceof Boolean
+        || value instanceof Integer
+        || value instanceof Long
+        || value instanceof Double) {
+      return null;
+    }
+    if (value instanceof Map<?, ?> map) {
+      for (Map.Entry<?, ?> entry : map.entrySet()) {
+        if (!(entry.getKey() instanceof String)) {
+          return " (a " + entry.getKey().getClass().getTypeName() + " key)";
+        }
+        String found = firstNonJsonType(entry.getValue());
+        if (found != null) {
+          return found;
+        }
+      }
+      return null;
+    }
+    if (value instanceof List<?> list) {
+      for (Object element : list) {
+        String found = firstNonJsonType(element);
+        if (found != null) {
+          return found;
+        }
+      }
+      return null;
+    }
+    return " (a " + value.getClass().getTypeName() + ")";
+  }
+
+  /** A tool result value that can't cross the activity boundary unchanged. */
+  public static final class UnsupportedValueException extends IllegalArgumentException {
+    UnsupportedValueException(String message) {
+      super(message);
     }
   }
 
