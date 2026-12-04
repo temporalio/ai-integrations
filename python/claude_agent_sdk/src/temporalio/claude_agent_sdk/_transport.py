@@ -254,6 +254,7 @@ class TemporalTransport(Transport):
             try:
                 if not self._output:
                     await read
+                    return
             except ActivityError as e:
                 if isinstance(e.cause, CancelledError):
                     return

@@ -135,6 +135,7 @@ class _ClaudeCodeConnection:
         self._close_lock = asyncio.Lock()
         self._transport: Transport | None = None
         self._query_context: Any = None
+        self._input_ended = False
 
     async def connect(self, request: ConnectActivityInput) -> None:
         """Start Claude Code for the reservation."""
@@ -150,9 +151,10 @@ class _ClaudeCodeConnection:
     async def end_input(self) -> None:
         """Close Claude Code's stdin."""
         await self._running_transport().end_input()
+        self._input_ended = True
 
     async def read(self, request: ReadActivityInput) -> None:
-        """Signal each message from Claude Code to the Workflow, and fail when its output ends."""
+        """Signal each message from Claude Code to the Workflow, and fail if Claude Code exits while its input is still open."""
         info = activity.info()
         if info.workflow_id is None:
             raise ApplicationError(
@@ -171,6 +173,9 @@ class _ClaudeCodeConnection:
                 self._connection_hooks.on_message(message, self._query_context)
             )
             await handle.signal(request.signal_name, [message])
+
+        if self._input_ended:
+            return
 
         raise ApplicationError("Claude Code's output ended.")
 

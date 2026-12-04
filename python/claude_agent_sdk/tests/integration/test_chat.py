@@ -662,10 +662,6 @@ def background(command: str) -> dict[str, Any]:
     }
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="The read Activity treats the end of Claude Code's output as losing it, so query() fails once Claude Code exits",
-)
 async def test_the_sdks_query_function_ends_once_claude_code_is_done(
     harness: Harness,
 ) -> None:
