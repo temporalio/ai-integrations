@@ -58,16 +58,16 @@ func TestStreamingIntegration(t *testing.T) {
 	c := testClient(t)
 	taskQueue := testTaskQueue(t)
 
-	cm := &chunkedModel{name: "stream-model", chunks: []string{"Hello", ", ", "world"}}
+	cm := &chunkedModel{FakeModel: googleadk.NewFakeModel().WithName("stream-model"), chunks: []string{"Hello", ", ", "world"}}
 	// Three 600,000-character chunks fit the Activity result, but their publish
 	// batch is over the server's 2 MiB payload limit. With the 1,800,000-character
 	// aggregate after them, the result still fits but the batch (about 4.8 MB)
 	// is over the server's 4 MiB gRPC message limit.
 	big := strings.Repeat("x", 600_000)
-	oversized := &chunkedModel{name: "oversized-stream-model", chunks: []string{big, big, big}}
-	tooLarge := &chunkedModel{name: "too-large-stream-model", chunks: []string{big, big, big}, final: big + big + big}
+	oversized := &chunkedModel{FakeModel: googleadk.NewFakeModel().WithName("oversized-stream-model"), chunks: []string{big, big, big}}
+	tooLarge := &chunkedModel{FakeModel: googleadk.NewFakeModel().WithName("too-large-stream-model"), chunks: []string{big, big, big}, final: big + big + big}
 	// The same refused batch, but the model then fails: its error wins.
-	failing := &chunkedModel{name: "failing-stream-model", chunks: []string{big, big, big},
+	failing := &chunkedModel{FakeModel: googleadk.NewFakeModel().WithName("failing-stream-model"), chunks: []string{big, big, big},
 		fail: &genai.APIError{Code: 400, Message: "bad request"}}
 	startWorker(t, c, taskQueue, googleadk.Config{
 		Models: map[string]googleadk.ModelFactory{

@@ -41,14 +41,11 @@ import (
 // pre-first-chunk window, with nothing ever published); otherwise it yields one
 // complete response carrying text.
 type slowModel struct {
-	name   string
+	*googleadk.FakeModel
 	delay  time.Duration
 	text   string
 	chunks int
 }
-
-// Name implements model.LLM.
-func (m *slowModel) Name() string { return m.name }
 
 // GenerateContent implements model.LLM by sleeping for the configured delay
 // before yielding (or not yielding, when chunks == 0).
@@ -109,7 +106,7 @@ func newSlowModelEnv(t *testing.T, sm *slowModel) (*testsuite.TestWorkflowEnviro
 	var s testsuite.WorkflowTestSuite
 	env, counter := newEnv(t, &s, googleadk.Config{
 		Models: map[string]googleadk.ModelFactory{
-			sm.name: func(context.Context, string) (model.LLM, error) { return sm, nil },
+			sm.Name(): func(context.Context, string) (model.LLM, error) { return sm, nil },
 		},
 	})
 	env.RegisterWorkflow(slowModelWorkflow)
@@ -128,7 +125,7 @@ func newSlowModelEnv(t *testing.T, sm *slowModel) (*testsuite.TestWorkflowEnviro
 // heartbeat timeouts are retryable, a real server would re-run — and re-pay
 // for — the model call).
 func TestModelHeartbeatsWhileAwaitingSlowResponse(t *testing.T) {
-	sm := &slowModel{name: "slow-model", delay: 2500 * time.Millisecond, text: "done", chunks: 1}
+	sm := &slowModel{FakeModel: googleadk.NewFakeModel().WithName("slow-model"), delay: 2500 * time.Millisecond, text: "done", chunks: 1}
 	env, counter, heartbeats := newSlowModelEnv(t, sm)
 
 	env.ExecuteWorkflow(slowModelWorkflow, slowModelInput{
@@ -166,7 +163,7 @@ func TestShortModelCallSendsNoHeartbeat(t *testing.T) {
 		{"under half the timeout", 3 * time.Second, 3 * time.Second, 1250 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sm := &slowModel{name: "slow-model", text: "done", chunks: 1, delay: tc.delay}
+			sm := &slowModel{FakeModel: googleadk.NewFakeModel().WithName("slow-model"), text: "done", chunks: 1, delay: tc.delay}
 			env, _, heartbeats := newSlowModelEnv(t, sm)
 			var heartbeatTimeout atomic.Int64
 			env.SetOnActivityStartedListener(func(info *activity.Info, _ context.Context, _ converter.EncodedValues) {
@@ -195,7 +192,7 @@ func TestShortModelCallSendsNoHeartbeat(t *testing.T) {
 // a "no streamed response" model error. What must NOT happen is a heartbeat
 // timeout, which is what the pre-first-chunk window produced before the fix.
 func TestStreamingModelHeartbeatsBeforeFirstChunk(t *testing.T) {
-	sm := &slowModel{name: "slow-stream-model", delay: 2500 * time.Millisecond, chunks: 0}
+	sm := &slowModel{FakeModel: googleadk.NewFakeModel().WithName("slow-stream-model"), delay: 2500 * time.Millisecond, chunks: 0}
 	env, _, heartbeats := newSlowModelEnv(t, sm)
 
 	env.ExecuteWorkflow(slowModelWorkflow, slowModelInput{

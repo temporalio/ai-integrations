@@ -43,7 +43,7 @@ type canResult struct {
 // saw (into lastRequestContents), so a test can prove the continued turn's
 // request carried prior history. It replays scripted responses like a FakeModel.
 type priorContextModel struct {
-	inner *googleadk.FakeModel
+	*googleadk.FakeModel
 }
 
 func (m *priorContextModel) Name() string { return "prior-context-model" }
@@ -52,13 +52,13 @@ func (m *priorContextModel) GenerateContent(ctx context.Context, req *model.LLMR
 	if req != nil {
 		lastRequestContents = len(req.Contents)
 	}
-	return m.inner.GenerateContent(ctx, req, stream)
+	return m.FakeModel.GenerateContent(ctx, req, stream)
 }
 
 // priorContextFactory returns a ModelFactory yielding a shared priorContextModel
 // that replays the given responses and records the request-Contents count.
 func priorContextFactory(responses ...*model.LLMResponse) googleadk.ModelFactory {
-	pcm := &priorContextModel{inner: googleadk.NewFakeModel(responses...)}
+	pcm := &priorContextModel{FakeModel: googleadk.NewFakeModel(responses...)}
 	return func(context.Context, string) (model.LLM, error) { return pcm, nil }
 }
 
