@@ -1,9 +1,19 @@
 import asyncio
 import json
 from collections.abc import AsyncIterable
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
+from strands import Agent
+from strands.hooks import (
+    AfterInvocationEvent,
+    BeforeInvocationEvent,
+    BeforeToolCallEvent,
+    HookOrder,
+    HookProvider,
+    HookRegistry,
+)
 from strands.models import Model
 from strands.types.content import Messages, SystemContentBlock
 from strands.types.exceptions import ContextWindowOverflowException
@@ -25,23 +35,94 @@ from ._model_activity import (
     _StreamingInvokeModelInput,
 )
 
+# Strands' tool executor stores these ``invocation_state`` entries before every
+# tool call, "for backwards compatibility" (``ToolExecutor._stream`` in
+# ``strands/tools/executors/_executor.py``): the agent and its model, the
+# agent's ``messages`` list and ``system_prompt``, and a ``tool_config`` built
+# from its tool registry. The last three JSON-serialize, so from the first tool
+# call on they would be recorded with every model call next to the call's own
+# messages, system prompt and tool specs, doubling the input and growing with
+# the conversation. Strands documents ``invocation_state`` as the caller's
+# state, and nothing in Strands reads the four non-``agent`` entries: they are
+# left over from early releases that passed them to module-style tools as
+# keyword arguments. A worker model gets the same values as ``stream()``
+# arguments. Delete ``_ExecutorWrites`` once a Strands release stops storing
+# them and the dependency floor reaches it.
+_EXECUTOR_KEYS = ("agent", "model", "messages", "system_prompt", "tool_config")
 
-def _filter_serializable(state: dict[str, Any]) -> dict[str, Any]:
-    """Keep invocation_state entries that JSON-serialize; drop the rest with a debug log."""
-    clean: dict[str, Any] = {}
-    dropped: list[str] = []
-    for key, value in state.items():
-        try:
-            json.dumps(value)
-        except (TypeError, ValueError):
-            dropped.append(key)
-            continue
-        clean[key] = value
-    if dropped:
-        workflow.logger.debug(
-            f"Dropping non-serializable invocation_state keys: {dropped}"
+
+@dataclass
+class _Invocation:
+    state: dict[str, Any]
+    written: dict[str, Any] = field(default_factory=dict)
+    ended: bool = False
+
+
+class _ExecutorWrites(HookProvider):
+    """Records the ``invocation_state`` values Strands' tool executor stores.
+
+    The executor updates the state just before it fires ``BeforeToolCallEvent``,
+    so a callback that runs ahead of every other hook sees the objects it
+    stored. A model call drops an entry only while the entry still holds that
+    object: a caller's entry under one of these names reaches the worker model
+    until the executor overwrites it, and an entry a hook or tool replaces
+    afterwards keeps its new value. Nothing is compared by equality, so a value
+    equal to the agent's own is still the caller's, and no caller ``__eq__``
+    runs.
+    """
+
+    def __init__(self) -> None:
+        # Keyed by ``id()`` of the invocation's state, which each entry holds,
+        # so the id is not reused while the entry exists. Direct tool calls
+        # (``agent.tool.<name>()``) run outside an invocation, and no model call
+        # reads their state, so they are not recorded.
+        self._invocations: dict[int, _Invocation] = {}
+
+    def register_hooks(self, registry: HookRegistry, **_kwargs: Any) -> None:
+        """Register the callbacks that track the executor's writes."""
+        registry.add_callback(BeforeInvocationEvent, self._begin)
+        registry.add_callback(
+            BeforeToolCallEvent, self._record, order=HookOrder.SDK_FIRST
         )
-    return clean
+        registry.add_callback(AfterInvocationEvent, self._end)
+
+    def _begin(self, event: BeforeInvocationEvent) -> None:
+        state = event.invocation_state
+        # A resumed or continued invocation starts again with the same state,
+        # which still holds the executor's values, so its record is kept.
+        # Records of other ended invocations are dropped here.
+        self._invocations = {
+            key: invocation
+            for key, invocation in self._invocations.items()
+            if not invocation.ended or invocation.state is state
+        }
+        invocation = self._invocations.get(id(state))
+        if invocation is None:
+            self._invocations[id(state)] = _Invocation(state)
+        else:
+            invocation.ended = False
+
+    def _record(self, event: BeforeToolCallEvent) -> None:
+        state = event.invocation_state
+        invocation = self._invocations.get(id(state))
+        if invocation is not None:
+            invocation.written.update(
+                (key, state[key]) for key in _EXECUTOR_KEYS if key in state
+            )
+
+    def _end(self, event: AfterInvocationEvent) -> None:
+        invocation = self._invocations.get(id(event.invocation_state))
+        if invocation is not None:
+            invocation.ended = True
+
+    def wrote(self, state: dict[str, Any], key: str, value: Any) -> bool:
+        """Whether ``value`` is the object the executor stored under ``key``."""
+        invocation = self._invocations.get(id(state))
+        return (
+            invocation is not None
+            and key in invocation.written
+            and invocation.written[key] is value
+        )
 
 
 class TemporalModel(Model):
@@ -102,6 +183,34 @@ class TemporalModel(Model):
         self._config_loaded = False
         self._config_load: asyncio.Task[None] | None = None
         self._stateful = False
+        # TemporalAgent registers it on the agent's hooks.
+        self._executor_writes = _ExecutorWrites()
+
+    def _filter_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        """Return the ``invocation_state`` entries to send with a model call.
+
+        Drops the agent that ``Agent._run_loop`` stores under ``agent``, the
+        values Strands' tool executor stores (``_ExecutorWrites``) and, with a
+        debug log, the entries that don't JSON-serialize.
+        """
+        clean: dict[str, Any] = {}
+        dropped: list[str] = []
+        for key, value in state.items():
+            if key == "agent" and isinstance(value, Agent) and value.model is self:
+                continue
+            if self._executor_writes.wrote(state, key, value):
+                continue
+            try:
+                json.dumps(value)
+            except (TypeError, ValueError):
+                dropped.append(key)
+                continue
+            clean[key] = value
+        if dropped:
+            workflow.logger.debug(
+                f"Dropping non-serializable invocation_state keys: {dropped}"
+            )
+        return clean
 
     def update_config(self, **_model_config: Any) -> None:
         """No-op; the real model is configured worker-side via the plugin's factories."""
@@ -179,7 +288,7 @@ class TemporalModel(Model):
         **kwargs: Any,
     ) -> AsyncIterable[StreamEvent]:
         """Run the model via the registered Temporal activity and yield events."""
-        clean_state = _filter_serializable(invocation_state) if invocation_state else {}
+        clean_state = self._filter_state(invocation_state) if invocation_state else {}
         # A stateful model gets a copy of the agent's model state and returns the
         # updated state, through activity types that only workers with stateful
         # support register.

@@ -211,6 +211,9 @@ class TemporalAgent(Agent):
         super().__init__(model=temporal_model, sandbox=sandbox, **agent_kwargs)
         self._concurrency = _WorkflowConcurrencyController(self._concurrency.mode)
         self._temporal_model = temporal_model
+        # Lets model calls leave out the values Strands' tool executor stores
+        # in invocation_state (see _ExecutorWrites).
+        self.hooks.add_hook(temporal_model._executor_writes)
         # A model state carried from an earlier run, such as a stateful model's
         # last response id across Continue-As-New.
         if model_state:
