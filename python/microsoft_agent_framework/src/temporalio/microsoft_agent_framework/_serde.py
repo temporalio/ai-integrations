@@ -155,6 +155,27 @@ def dump_update(update: ChatResponseUpdate) -> dict[str, Any]:
     return data
 
 
+UPDATE_CORRECTION_TYPE = "chat_response_update_correction"
+"""``type`` of a topic item that replaces an update already published."""
+
+
+def update_correction(index: int, count: int, update: dict[str, Any]) -> dict[str, Any]:
+    """Wrap the final form of the ``index``-th of the ``count`` updates one call published.
+
+    A provider client's stream finalizer can complete updates it already
+    yielded (the OpenAI Responses client adds citation metadata). A topic
+    subscriber holds the copy published as the update arrived, so it gets the
+    completed update. The call's corrections follow its last update on the
+    topic, so the corrected update is the ``count - index``-th update back.
+    """
+    return {
+        "type": UPDATE_CORRECTION_TYPE,
+        "index": index,
+        "count": count,
+        "update": update,
+    }
+
+
 def _drop_declaration_markers(contents: list[dict[str, Any]]) -> None:
     # Every tool reaches the provider as declaration-only, so its function
     # invocation layer marks each returned call as needing caller input. The

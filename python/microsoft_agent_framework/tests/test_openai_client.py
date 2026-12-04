@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
-from agent_framework import ChatResponse, Message
+from agent_framework import ChatResponse, ChatResponseUpdate, Message
 from agent_framework.openai import OpenAIChatClient, OpenAIChatCompletionClient
 from openai import AsyncOpenAI
 from openai.lib._pydantic import to_strict_json_schema
@@ -29,6 +29,10 @@ from temporalio.microsoft_agent_framework._activities import (
 )
 from temporalio.microsoft_agent_framework._serde import dump_options, load_update
 from temporalio.testing import ActivityEnvironment
+from tests.helpers.microsoft_agent_framework import (
+    FakeWorkflowStream,
+    install_fake_stream,
+)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -384,10 +388,15 @@ async def test_streamed_record_stays_small_with_the_real_client(
     assert handler.bodies[0]["store"] is False
 
 
+@pytest.mark.parametrize("topic", [None, "events"], ids=["no-topic", "with-topic"])
 async def test_streamed_record_keeps_the_clients_citation_metadata(
     sse_server: tuple[str, type[_SSEHandler]],
+    monkeypatch: pytest.MonkeyPatch,
+    topic: str | None,
 ) -> None:
     url, handler = sse_server
+    fake = FakeWorkflowStream()
+    install_fake_stream(monkeypatch, fake)
     document = {"id": "doc1", "title": "Refunds", "source": "https://kb.example/r"}
     handler.deltas = ["Refunds take ", "5 days."]
     handler.items = [
@@ -437,6 +446,7 @@ async def test_streamed_record_keeps_the_clients_citation_metadata(
             model="model",
             messages=[message.to_dict() for message in messages],
             options={"store": False},
+            streaming_topic=topic,
         ),
     )
     # The client's stream finalizer adds the search document to the citation;
@@ -452,3 +462,18 @@ async def test_streamed_record_keeps_the_clients_citation_metadata(
         }
     ]
     assert citations(rebuilt) == citations(native)
+    if topic is None:
+        assert fake.published == []
+        return
+    # A subscriber got the cited update before the finalizer ran, so it gets
+    # the completed update again as a correction.
+    corrections = [
+        item
+        for item in fake.published
+        if item["type"] == "chat_response_update_correction"
+    ]
+    assert corrections, fake.published
+    corrected = ChatResponse.from_updates(
+        [ChatResponseUpdate.from_dict(item["update"]) for item in corrections]
+    )
+    assert citations(corrected) == citations(native)

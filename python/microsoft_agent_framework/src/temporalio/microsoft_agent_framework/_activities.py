@@ -361,7 +361,9 @@ class ChatClientActivities:
         and one entry per run of text (see ``_serde.StreamRecorder``). With
         ``streaming_topic`` set, every provider update is also published to
         that topic on the workflow's ``WorkflowStream`` as it arrives, batched
-        at ``streaming_batch_interval_seconds``.
+        at ``streaming_batch_interval_seconds``, and each update the provider
+        client's finalizer changed afterwards is published again as a
+        correction (``_serde.update_correction``).
         """
         client = self._client(input.model)
         messages = _serde.load_messages(input.messages)
@@ -380,6 +382,8 @@ class ChatClientActivities:
                 # so each update is recorded as it arrives.
                 finalized = isinstance(stream, ResponseStream)
                 held: list[tuple[ChatResponseUpdate, list[tuple[Content, Any]]]] = []
+                # What the topic got for each held update, None for a dropped one.
+                published: list[dict[str, Any] | None] = []
                 async for update in stream:
                     if finalized:
                         # Read here: the stream runs its finalizer as it ends.
@@ -387,6 +391,8 @@ class ChatClientActivities:
                         if publish is None:
                             continue
                     serialized = recorder.add(update)
+                    if finalized:
+                        published.append(serialized)
                     if serialized is not None and publish is not None:
                         publish(serialized)
                 if not finalized:
@@ -399,10 +405,22 @@ class ChatClientActivities:
                 await stream.get_final_response()
             # Building the response also clears ``merge_mode`` in place. The
             # record keeps the mode each update streamed with, as the topic does.
+            # The topic got each update before the finalizer ran, so an update
+            # it completed goes out again as a correction.
             record = _serde.StreamRecorder()
-            for update, modes in held:
+            count = sum(sent is not None for sent in published)
+            index = 0
+            for position, (update, modes) in enumerate(held):
                 with _serde.streamed_merge_modes(modes):
-                    record.add(update)
+                    final = record.add(update)
+                if publish is None:
+                    continue
+                sent = published[position]
+                if sent is None:
+                    continue
+                if final is not None and final != sent:
+                    publish(_serde.update_correction(index, count, final))
+                index += 1
             return record.updates
 
         if input.streaming_topic is None:
