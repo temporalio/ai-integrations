@@ -1,6 +1,7 @@
 """Workflow-specific primitives for working with the OpenAI Agents SDK in a workflow context"""
 
 import asyncio
+import collections.abc
 import dataclasses
 import functools
 import inspect
@@ -134,27 +135,50 @@ _TOOL_OUTPUT: TypeAdapter[ToolOutputText | ToolOutputImage | ToolOutputFileConte
 _STRUCTURED_TOOL_OUTPUT_PATCH = "openai-agents-structured-tool-output"
 
 
+def _annotation_leaves(annotation: Any) -> list[Any]:
+    """Return the types in ``annotation``, looking through unions, lists and tuples."""
+    origin = typing.get_origin(annotation)
+    if origin is typing.Annotated:
+        return _annotation_leaves(typing.get_args(annotation)[0])
+    union = origin is typing.Union or origin is types.UnionType  # pyright: ignore[reportDeprecated]
+    if union or origin in (list, tuple, collections.abc.Sequence):
+        return [
+            leaf
+            for arg in typing.get_args(annotation)
+            if arg is not Ellipsis
+            for leaf in _annotation_leaves(arg)
+        ]
+    return [annotation]
+
+
 def _tool_output_models(annotation: Any) -> tuple[type[BaseModel], ...]:
-    """Return the text, image and file output models that ``annotation`` names."""
-    if annotation in _TOOL_OUTPUT_MODELS:
-        return (annotation,)
-    found: list[type[BaseModel]] = []
-    for arg in typing.get_args(annotation):
-        found.extend(m for m in _tool_output_models(arg) if m not in found)
-    return tuple(found)
+    """Return the text, image and file output models that ``annotation`` names.
+
+    Returns no models if ``annotation`` also allows any other value, such as a plain
+    dict, which a dict without ``type`` could then be.
+    """
+    leaves = [leaf for leaf in _annotation_leaves(annotation) if leaf is not type(None)]
+    if not leaves or any(leaf not in _TOOL_OUTPUT_MODELS for leaf in leaves):
+        return ()
+    return tuple(dict.fromkeys(leaves))
 
 
 def _tool_output_item(value: Any, declared: tuple[type[BaseModel], ...]) -> Any | None:
     """Return ``value`` as one text, image or file tool output, or None if it isn't one.
 
-    A dict with a ``type`` is read as the Agents SDK reads it. A dict without one, as
-    an Activity Worker that doesn't keep ``type`` sends these models, is built as the
-    one declared model it fits, and is not a tool output if it fits several.
+    A dict with a ``type`` is read as the Agents SDK reads it. A dict decoded from one
+    of these models gets the ``type`` its payload names. A dict without either, as an
+    Activity Worker on an older plugin sends these models, is built as the one
+    declared model it fits, and is not a tool output if it fits several.
     """
     if isinstance(value, _TOOL_OUTPUT_MODELS):
         return value
     if not isinstance(value, dict):
         return None
+    # Set by the plugin's payload converter.
+    tool_output_type = getattr(value, "tool_output_type", None)
+    if isinstance(tool_output_type, str):
+        value = {**value, "type": tool_output_type}
     if "type" in value:
         try:
             _TOOL_OUTPUT.validate_python(value)

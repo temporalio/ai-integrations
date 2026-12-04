@@ -313,27 +313,53 @@ def _list_decoded_iterators(value: typing.Any) -> typing.Any:
 
 _TOOL_OUTPUT_MODELS = (ToolOutputText, ToolOutputImage, ToolOutputFileContent)
 
+# Payload metadata naming the tool output model a value was encoded from. With
+# ``exclude_unset`` the data has no ``type``, so a file and an image that only have a
+# ``file_id`` encode the same. Keeping the type out of the data leaves the payload,
+# and the string form of the decoded value, as they were.
+_TOOL_OUTPUT_TYPES = "openai-agents-tool-output-types"
 
-def _with_type(value: typing.Any) -> typing.Any:
-    """Return a tool output model whose ``type`` survives ``exclude_unset``."""
-    return value.model_copy(update={"type": value.type})
 
+def _tool_output_types(value: typing.Any) -> typing.Any:
+    """Return the ``type`` of a tool output model, or of each item of a list or tuple.
 
-def _with_tool_output_types(value: typing.Any) -> typing.Any:
-    """Keep ``type`` on a tool output result, or on a list made only of them.
-
-    Without it a file and an image that only have a ``file_id`` encode the same, and
-    the Workflow can't tell which one the tool returned. A result that also holds
-    other values is left as it is, since the tool sends it as its string form.
+    A list or tuple gets one entry per item, None for an item that isn't a tool output
+    model. Returns None if ``value`` holds no tool output model.
     """
     if isinstance(value, _TOOL_OUTPUT_MODELS):
-        return _with_type(value)
-    if (
-        isinstance(value, (list, tuple))
-        and value
-        and all(isinstance(item, _TOOL_OUTPUT_MODELS) for item in value)
+        return value.type
+    if isinstance(value, (list, tuple)) and any(
+        isinstance(item, _TOOL_OUTPUT_MODELS) for item in value
     ):
-        return type(value)(_with_type(item) for item in value)
+        return [
+            item.type if isinstance(item, _TOOL_OUTPUT_MODELS) else None
+            for item in value
+        ]
+    return None
+
+
+class _ToolOutputDict(dict[str, typing.Any]):
+    """A decoded tool output model: its fields, and the ``type`` its payload names.
+
+    It prints as a plain dict, so a result sent as its string form reads as before.
+    """
+
+    def __init__(self, fields: dict[str, typing.Any], tool_output_type: str) -> None:
+        super().__init__(fields)
+        self.tool_output_type = tool_output_type
+
+
+def _with_tool_output_types(value: typing.Any, types: typing.Any) -> typing.Any:
+    """Mark the dicts of a decoded ``value`` that its payload names as tool outputs."""
+    if isinstance(types, str):
+        return _ToolOutputDict(value, types) if isinstance(value, dict) else value
+    if isinstance(types, list) and isinstance(value, list) and len(value) == len(types):
+        return [
+            _ToolOutputDict(item, kind)
+            if isinstance(kind, str) and isinstance(item, dict)
+            else item
+            for item, kind in zip(value, types)
+        ]
     return value
 
 
@@ -355,7 +381,11 @@ class _OpenAIJSONPlainPayloadConverter(PydanticJSONPlainPayloadConverter):
 
     def to_payload(self, value: typing.Any) -> temporalio.api.common.v1.Payload | None:
         """See base class."""
-        return super().to_payload(_with_tool_output_types(value))
+        payload = super().to_payload(value)
+        types = _tool_output_types(value)
+        if payload is not None and types is not None:
+            payload.metadata[_TOOL_OUTPUT_TYPES] = json.dumps(types).encode()
+        return payload
 
     def from_payload(
         self,
@@ -363,6 +393,17 @@ class _OpenAIJSONPlainPayloadConverter(PydanticJSONPlainPayloadConverter):
         type_hint: type | None = None,
     ) -> typing.Any:
         """See base class."""
+        value = self._decode(payload, type_hint)
+        types = payload.metadata.get(_TOOL_OUTPUT_TYPES)
+        if type_hint is None and types:
+            value = _with_tool_output_types(value, json.loads(types))
+        return value
+
+    def _decode(
+        self,
+        payload: temporalio.api.common.v1.Payload,
+        type_hint: type | None,
+    ) -> typing.Any:
         try:
             value = super().from_payload(payload, type_hint)
             try:

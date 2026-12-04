@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
 import nexusrpc
 import pytest
@@ -27,7 +27,7 @@ from pydantic import BaseModel
 import temporalio.openai_agents as openai_agents
 from temporalio import activity, workflow
 from temporalio.client import Client
-from temporalio.openai_agents import ModelActivityParameters
+from temporalio.openai_agents import ModelActivityParameters, OpenAIPayloadConverter
 from temporalio.openai_agents.testing import (
     AgentEnvironment,
     ResponseBuilders,
@@ -81,6 +81,30 @@ async def tagged_dict() -> dict[str, int]:
     return {"type": 3, "temperature": 20}
 
 
+@activity.defn
+async def captioned_file_or_image() -> list[
+    ToolOutputImage | ToolOutputFileContent | dict[str, str]
+]:
+    return [ToolOutputImage(file_id="file-abc"), {"type": "text", "text": "Sales"}]
+
+
+@activity.defn
+async def scored_caption() -> ToolOutputText | dict[str, Any]:
+    return {"text": "Sales", "score": 4}
+
+
+class CaptionedChart(NamedTuple):
+    caption: ToolOutputText
+    chart: ToolOutputImage
+
+
+@activity.defn
+async def captioned_chart_tuple() -> CaptionedChart:
+    return CaptionedChart(
+        ToolOutputText(text="Sales"), ToolOutputImage(image_url=IMAGE_URL)
+    )
+
+
 ACTIVITIES = {
     "chart": chart,
     "chart_dict": chart_dict,
@@ -89,6 +113,9 @@ ACTIVITIES = {
     "captioned_mixed": captioned_mixed,
     "forecast": forecast,
     "tagged_dict": tagged_dict,
+    "captioned_file_or_image": captioned_file_or_image,
+    "scored_caption": scored_caption,
+    "captioned_chart_tuple": captioned_chart_tuple,
 }
 
 
@@ -181,6 +208,21 @@ def _model(tool_name: str, arguments: str = "{}") -> TestModel:
         # Other values are sent as their string form, as before.
         ("forecast", "{'city': 'Paris', 'temperature': 20}"),
         ("tagged_dict", "{'type': 3, 'temperature': 20}"),
+        # The image keeps its type next to a tool output dict.
+        (
+            "captioned_file_or_image",
+            [
+                {"type": "input_image", "file_id": "file-abc"},
+                {"type": "input_text", "text": "Sales"},
+            ],
+        ),
+        # The return type also allows a plain dict, so this one is not a tool output.
+        ("scored_caption", "{'text': 'Sales', 'score': 4}"),
+        # The Agents SDK reads a tuple of tool outputs as it reads a list.
+        (
+            "captioned_chart_tuple",
+            [{"type": "input_text", "text": "Sales"}, IMAGE_ITEM],
+        ),
     ],
 )
 async def test_activity_tool_output(client: Client, tool: str, expected: Any):
@@ -229,3 +271,28 @@ async def test_nexus_tool_output(client: Client, env: WorkflowEnvironment):
                 execution_timeout=timedelta(seconds=30),
             )
     assert outputs == [[IMAGE_ITEM]]
+
+
+def test_tool_output_payload_data_is_unchanged():
+    """The model's type goes in the payload metadata, not the data.
+
+    A run that started before tools sent structured outputs sends a result as its
+    string form, and the string must read as it did then.
+    """
+    converter = OpenAIPayloadConverter()
+    for value, data, text in [
+        (
+            ToolOutputImage(file_id="file-abc"),
+            b'{"file_id":"file-abc"}',
+            "{'file_id': 'file-abc'}",
+        ),
+        (
+            ["Sales", ToolOutputImage(image_url=IMAGE_URL)],
+            b'["Sales",{"image_url":"https://example.com/chart.png"}]',
+            "['Sales', {'image_url': 'https://example.com/chart.png'}]",
+        ),
+    ]:
+        (payload,) = converter.to_payloads([value])
+        assert payload.data == data
+        (decoded,) = converter.from_payloads([payload])
+        assert str(decoded) == text
