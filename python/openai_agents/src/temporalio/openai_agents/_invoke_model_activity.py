@@ -513,13 +513,13 @@ class ModelActivity:
             and requests_background(model_settings)
         ):
             background = BackgroundResponse(self._default_client)
-            # The same model on the wrapped client. A model is explicit when it is
-            # named, as in OpenAIProvider.get_model.
-            model = OpenAIResponsesModel(
-                model=model.model,
+            # The same model on the wrapped client. The default provider chose the
+            # Responses API over HTTP, whatever the SDK's global defaults say now.
+            model = OpenAIProvider(
                 openai_client=background.client,
-                model_is_explicit=input.get("model_name") is not None,
-            )
+                use_responses=True,
+                use_responses_websocket=False,
+            ).get_model(input.get("model_name"))
 
         async with heartbeating(
             details=background.heartbeat_details if background else None

@@ -18,6 +18,7 @@ import pytest
 import pytest_asyncio
 from agents import (
     Agent,
+    ItemHelpers,
     ModelResponse,
     ModelSettings,
     OpenAIChatCompletionsModel,
@@ -29,7 +30,6 @@ from agents import (
 from agents.exceptions import ModelBehaviorError
 from agents.models import _openai_shared
 from openai import AsyncOpenAI
-from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 
 from temporalio import activity, workflow
 from temporalio.activity import ActivityCancellationDetails
@@ -43,7 +43,7 @@ from temporalio.openai_agents._invoke_model_activity import (
     ModelActivity,
     ModelTracingInput,
 )
-from temporalio.openai_agents.testing import AgentEnvironment
+from temporalio.openai_agents.testing import AgentEnvironment, ResponseBuilders
 from temporalio.testing import ActivityEnvironment
 from temporalio.workflow import ActivityCancellationType
 from tests.helpers import assert_eventually, new_worker
@@ -85,15 +85,9 @@ class Job:
             "tools": [],
             "output": (
                 [
-                    {
-                        "type": "message",
-                        "id": f"msg_{self.id}",
-                        "role": "assistant",
-                        "status": "completed",
-                        "content": [
-                            {"type": "output_text", "text": "Done.", "annotations": []}
-                        ],
-                    }
+                    ResponseBuilders.response_output_message("Done.").model_dump(
+                        mode="json"
+                    )
                 ]
                 if completed
                 else []
@@ -280,14 +274,6 @@ def start(
     )
 
 
-def output_text(response: ModelResponse) -> str:
-    (message,) = response.output
-    assert isinstance(message, ResponseOutputMessage)
-    (content,) = message.content
-    assert isinstance(content, ResponseOutputText)
-    return content.text
-
-
 def response_ids(requests: list[httpx2.Request]) -> list[str]:
     return [request.url.path.split("/")[3] for request in requests]
 
@@ -314,7 +300,7 @@ async def test_background_call_returns_the_finished_response(
     env, heartbeats = attempt()
     response = await start(env, settings)
 
-    assert output_text(response) == "Done."
+    assert ItemHelpers.extract_text(response.output[0]) == "Done."
     assert [body["background"] for body in api.creates] == [True]
     assert set(response_ids(api.reads)) == {"resp_1"}
     assert heartbeats == [details("resp_1")]
@@ -350,7 +336,7 @@ async def test_retry_continues_the_recorded_response(
     env, heartbeats = attempt(recorded="resp_earlier")
     response = await start(env)
 
-    assert output_text(response) == "Done."
+    assert ItemHelpers.extract_text(response.output[0]) == "Done."
     assert api.creates == []
     assert set(response_ids(api.reads)) == {"resp_earlier"}
     assert heartbeats == [details("resp_earlier")]
@@ -371,7 +357,7 @@ async def test_retry_starts_over_when_the_recorded_response_cant_answer(
     env, heartbeats = attempt(recorded="resp_earlier")
     response = await start(env)
 
-    assert output_text(response) == "Done."
+    assert ItemHelpers.extract_text(response.output[0]) == "Done."
     assert len(api.creates) == 1
     assert heartbeats == [details("resp_1")]
 
