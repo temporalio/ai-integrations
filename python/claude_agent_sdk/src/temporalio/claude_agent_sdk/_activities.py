@@ -166,6 +166,7 @@ class _ClaudeCodeConnection:
         transport = self._running_transport()
 
         async for message in transport.read_messages():
+            # TODO: Remove the shield once https://github.com/temporalio/sdk-python/pull/2214 is released.
             await asyncio.shield(
                 self._connection_hooks.on_message(message, self._query_context)
             )
