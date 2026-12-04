@@ -10,7 +10,8 @@ import re
 import uuid
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -32,6 +33,7 @@ from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 
 from temporalio import activity, workflow
 from temporalio.activity import ActivityCancellationDetails
+from temporalio.api.enums.v1 import PendingActivityState
 from temporalio.client import Client, WorkflowFailureError, WorkflowHandle
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
@@ -189,6 +191,38 @@ class FakeResponsesAPI:
         return httpx2.Response(200, json=job.body())
 
 
+class FakeTemporalClient:
+    """Answers an attempt's DescribeWorkflowExecution as the server would."""
+
+    def __init__(
+        self,
+        *,
+        closed: bool = False,
+        state: PendingActivityState.ValueType | None = None,
+    ) -> None:
+        self.closed = closed
+        # The activity's state, None when the server no longer has it pending.
+        self.state = state
+
+    def get_workflow_handle(
+        self,
+        workflow_id: str,  # type: ignore[reportUnusedParameter]
+        *,
+        run_id: str | None = None,  # type: ignore[reportUnusedParameter]
+    ) -> FakeTemporalClient:
+        return self
+
+    async def describe(self) -> Any:
+        # The activity ID is ActivityEnvironment's.
+        pending = [SimpleNamespace(activity_id="test", state=self.state)]
+        return SimpleNamespace(
+            close_time=datetime.now(timezone.utc) if self.closed else None,
+            raw_description=SimpleNamespace(
+                pending_activities=pending if self.state is not None else []
+            ),
+        )
+
+
 @pytest_asyncio.fixture
 async def api(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[FakeResponsesAPI]:
     """A fake Responses API behind the default provider's client, polled quickly."""
@@ -210,12 +244,14 @@ def attempt(
     recorded: str | None = None,
     is_local: bool = False,
     heartbeat_timeout: timedelta | None = None,
+    client: Any = None,
 ) -> tuple[ActivityEnvironment, list[tuple[Any, ...]]]:
     """An activity environment for one attempt, and the heartbeats it sends.
 
-    ``recorded`` is the response that an earlier attempt recorded.
+    ``recorded`` is the response that an earlier attempt recorded. ``client`` stands in
+    for the Temporal client that ``activity.client()`` returns.
     """
-    env = ActivityEnvironment()
+    env = ActivityEnvironment(client=client)
     env.info = dataclasses.replace(
         env.info,
         heartbeat_details=list(details(recorded)) if recorded else [],
@@ -360,23 +396,63 @@ async def test_the_workflow_cancelling_the_call_cancels_the_response(
     assert response_ids(api.cancels) == [recorded or "resp_1"]
 
 
+SCHEDULED = PendingActivityState.PENDING_ACTIVITY_STATE_SCHEDULED
+CANCEL_REQUESTED = PendingActivityState.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED
+
+
+@pytest.mark.parametrize(
+    ("server", "cancelled"),
+    [
+        ({"closed": True, "state": SCHEDULED}, True),
+        ({}, True),
+        ({"state": CANCEL_REQUESTED}, True),
+        ({"state": SCHEDULED}, False),
+        (None, False),
+    ],
+    ids=[
+        "workflow-closed",
+        "activity-ended",
+        "activity-cancel-requested",
+        "retry-pending",
+        "no-answer",
+    ],
+)
+async def test_not_found_asks_the_server_whether_a_retry_follows(
+    api: FakeResponsesAPI,
+    caplog: pytest.LogCaptureFixture,
+    server: dict[str, Any] | None,
+    cancelled: bool,
+):
+    """Core reports a closed workflow, and a timeout that a retry follows, alike as not
+    found. The response is cancelled when no retry follows, and left running when the
+    server can't say."""
+    api.hold = True
+    env, _ = attempt(client=None if server is None else FakeTemporalClient(**server))
+    task = start(env)
+    await until(lambda: api.reads)
+    env.cancel(ActivityCancellationDetails(not_found=True))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert response_ids(api.cancels) == (["resp_1"] if cancelled else [])
+    assert ("Could not describe the workflow" in caplog.text) is (server is None)
+
+
 @pytest.mark.parametrize(
     "reason",
     [
         ActivityCancellationDetails(worker_shutdown=True),
-        # An attempt timeout, or the workflow's end: the server doesn't say which.
-        ActivityCancellationDetails(not_found=True),
-        ActivityCancellationDetails(not_found=True, timed_out=True),
         ActivityCancellationDetails(paused=True),
         ActivityCancellationDetails(reset=True),
     ],
-    ids=["worker-shutdown", "not-found", "timed-out", "paused", "reset"],
+    ids=["worker-shutdown", "paused", "reset"],
 )
 async def test_other_cancels_leave_the_response_for_the_retry(
     api: FakeResponsesAPI, reason: ActivityCancellationDetails
 ):
+    """The attempt doesn't ask the server, which would say that the workflow closed."""
     api.hold = True
-    env, heartbeats = attempt()
+    env, heartbeats = attempt(client=FakeTemporalClient(closed=True))
     task = start(env)
     await until(lambda: api.reads)
     env.cancel(reason)
@@ -614,16 +690,18 @@ async def test_another_worker_continues_the_response_after_a_shutdown(
 async def test_a_retry_after_an_attempt_timeout_continues_the_response(
     client: Client, api: FakeResponsesAPI, monkeypatch: pytest.MonkeyPatch
 ):
-    """A timeout reaches the attempt as not found, as the workflow's end would, and
-    the attempt leaves the response for the retry."""
+    """A timeout reaches the attempt as not found, as the workflow's end would. The
+    server has the retry pending, so the attempt leaves the response for it."""
     api.hold = True
     # Why each attempt that ended early ended.
     ended: list[ActivityCancellationDetails | None] = []
     no_attempt_continues = _background_responses._no_attempt_continues
 
-    def recording() -> bool:
+    async def recording(response_id: str) -> bool:
+        # Recorded once decided, so that the retry can't finish the response first.
+        decided = await no_attempt_continues(response_id)
         ended.append(activity.cancellation_details())
-        return no_attempt_continues()
+        return decided
 
     monkeypatch.setattr(_background_responses, "_no_attempt_continues", recording)
     async with AgentEnvironment(
@@ -652,30 +730,54 @@ async def test_a_retry_after_an_attempt_timeout_continues_the_response(
     assert api.cancels == []
 
 
-async def test_cancelling_the_workflow_cancels_the_response(
-    client: Client, api: FakeResponsesAPI
+@pytest.mark.parametrize(
+    ("end", "cancellation_type"),
+    [
+        ("cancel", ActivityCancellationType.TRY_CANCEL),
+        ("cancel", ActivityCancellationType.WAIT_CANCELLATION_COMPLETED),
+        ("terminate", ActivityCancellationType.TRY_CANCEL),
+    ],
+    ids=["try-cancel", "wait-cancellation-completed", "terminate"],
+)
+async def test_ending_the_workflow_cancels_the_response(
+    client: Client,
+    api: FakeResponsesAPI,
+    end: str,
+    cancellation_type: ActivityCancellationType,
 ):
-    """With WAIT_CANCELLATION_COMPLETED, the workflow closes after the activity has
-    heard of the cancel and cancelled the response."""
+    """Under TRY_CANCEL, the plugin's default, a cancelled workflow closes before the
+    attempt hears of the cancel, and a terminated one never tells it, so the attempt
+    finds out from the server at its next heartbeat. With WAIT_CANCELLATION_COMPLETED,
+    the workflow closes after the attempt has cancelled the response."""
     api.hold = True
     async with AgentEnvironment(
         model_params=ModelActivityParameters(
             start_to_close_timeout=timedelta(seconds=30),
             heartbeat_timeout=timedelta(seconds=2),
-            cancellation_type=ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+            cancellation_type=cancellation_type,
         )
     ) as env:
         client = env.applied_on_client(client)
-        async with new_worker(client, BackgroundAgentWorkflow) as worker:
+        # Uncached, as in the shutdown test: a terminated workflow still waits in
+        # Runner.run, and evicting it makes the Agents SDK log a ContextVar error.
+        async with new_worker(
+            client, BackgroundAgentWorkflow, max_cached_workflows=0
+        ) as worker:
             handle = await client.start_workflow(
                 BackgroundAgentWorkflow.run,
-                id=f"openai-background-cancel-{uuid.uuid4()}",
+                id=f"openai-background-{end}-{uuid.uuid4()}",
                 task_queue=worker.task_queue,
             )
             await until(lambda: api.reads)
-            await handle.cancel()
+            if end == "cancel":
+                await handle.cancel()
+            else:
+                await handle.terminate()
             with pytest.raises(WorkflowFailureError):
                 await handle.result()
+            if cancellation_type == ActivityCancellationType.TRY_CANCEL:
+                # The attempt hears of the closed workflow at its next heartbeat.
+                await until(lambda: api.cancels)
             assert response_ids(api.cancels) == ["resp_1"]
 
 

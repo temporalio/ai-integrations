@@ -19,6 +19,7 @@ from openai.resources.responses import AsyncResponses
 from openai.types.responses import Response
 
 from temporalio import activity
+from temporalio.api.enums.v1 import PendingActivityState
 from temporalio.exceptions import ApplicationError
 
 # Names the response in the heartbeat details. A retry on a newer Worker reads what an
@@ -33,8 +34,10 @@ _RUNNING = ("queued", "in_progress")
 _FIRST_POLL = 1.0
 _LONGEST_POLL = 5.0
 
-# Seconds that cancelling a response may hold up the end of the attempt.
+# Seconds that cancelling a response, or asking the server whether a retry follows,
+# may hold up the end of the attempt.
 _CANCEL_TIMEOUT = 5.0
+_DESCRIBE_TIMEOUT = 5.0
 
 
 def requests_background(settings: ModelSettings) -> bool:
@@ -103,7 +106,9 @@ class BackgroundResponse:
                 delay = min(delay * 2, _LONGEST_POLL)
                 response = await self._retrieve(response.id, reads)
         except BaseException:
-            if self._response_id is not None and _no_attempt_continues():
+            if self._response_id is not None and await _no_attempt_continues(
+                self._response_id
+            ):
                 await self._cancel(self._response_id, options)
             raise
         if response.status == "cancelled":
@@ -163,16 +168,59 @@ def _recorded_response_id() -> str | None:
     return None
 
 
-def _no_attempt_continues() -> bool:
+async def _no_attempt_continues(response_id: str) -> bool:
     """Whether no later attempt will continue the response after this one ends.
 
     That is so when the workflow asked to cancel the activity, and for a local activity,
-    which can't pass the ID on. Any other end, such as a Worker shutdown, a timeout or
-    a pause, leaves the response for the attempt that follows.
+    which can't pass the ID on. It is also so when the server no longer knows the
+    attempt and the workflow has closed or the activity has ended, as after a cancel
+    under ``TRY_CANCEL`` or a timeout on the last attempt. Any other end, such as a
+    Worker shutdown, a timeout that a retry follows or a pause, leaves the response for
+    the attempt that follows.
     """
+    if activity.info().is_local:
+        return True
     details = activity.cancellation_details()
-    return activity.info().is_local or (
-        details is not None and details.cancel_requested
+    if details is None:
+        return False
+    if details.cancel_requested:
+        return True
+    # Core reports a closed workflow, and an attempt that the server timed out, alike.
+    return details.not_found and await _activity_ended(response_id)
+
+
+async def _activity_ended(response_id: str) -> bool:
+    """Whether the workflow has closed or no longer has the activity pending.
+
+    Asks the server. If it can't be asked, the response is left running.
+    """
+    info = activity.info()
+    if info.workflow_id is None:
+        # Not run by a workflow.
+        return False
+    try:
+        description = await asyncio.wait_for(
+            activity.client()
+            .get_workflow_handle(info.workflow_id, run_id=info.workflow_run_id)
+            .describe(),
+            _DESCRIBE_TIMEOUT,
+        )
+    except Exception:
+        activity.logger.warning(
+            "Could not describe the workflow to tell whether a retry continues OpenAI "
+            "background response %s; it is left running",
+            response_id,
+            exc_info=True,
+        )
+        return False
+    if description.close_time is not None:
+        return True
+    # A pending activity awaits or runs its retry, unless the workflow cancelled it.
+    return not any(
+        pending.activity_id == info.activity_id
+        and pending.state
+        != PendingActivityState.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED
+        for pending in description.raw_description.pending_activities
     )
 
 
