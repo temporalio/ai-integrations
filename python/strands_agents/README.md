@@ -134,6 +134,8 @@ A model activity that fails for good, times out or is cancelled raises its `Acti
 
 `TemporalAgent` disables Strands' built-in `ModelRetryStrategy` so retries are handled exclusively by Temporal. The plugin's default Bedrock model also disables Botocore retries. When supplying your own model factory, disable that provider client's retries as shown in the Bedrock example above.
 
+Strands' models raise their own exceptions only for throttling (`ModelThrottledException`) and context window overflow, and re-raise other provider errors unchanged. The model activities classify those by HTTP status: 408, 409, 429 and 5xx stay retryable, and any other 4xx, such as Bedrock's 403 `AccessDeniedException` for a model without access, a 400 `ValidationException`, or a 401 from a bad API key, fails the activity with a non-retryable `ApplicationError` of the error's type, so the workflow fails instead of retrying a request that cannot succeed. The status comes from a botocore `ClientError`'s response metadata, a google-genai `APIError`'s `code`, or the `status_code` of other SDKs' errors, such as OpenAI's and Anthropic's. Errors without an HTTP status, such as connection errors or an error event in a Bedrock response stream, are left to the retry policy, and so is `ModelThrottledException`.
+
 Configure retries via `retry_policy` on `TemporalAgent`, and on the activity options accepted by `workflow.activity_as_tool`, `workflow.activity_as_hook`, and `TemporalMCPClient`:
 
 ```python
