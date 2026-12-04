@@ -241,6 +241,8 @@ class LangGraphPlugin(SimplePlugin):
             :class:`WorkflowStreamClient` (signal); nodes with
             ``execute_in='workflow'`` publish synchronously to the
             in-workflow stream (no signal).
+        streaming_events_topic: Publish model and tool events from Activity nodes
+            on this topic. The workflow must host a WorkflowStream.
         streaming_batch_interval: How often the activity-side stream
             client flushes buffered publishes into a single
             ``__temporal_workflow_stream_publish`` signal. Has no effect
@@ -273,6 +275,8 @@ class LangGraphPlugin(SimplePlugin):
         default_activity_options: dict[str, Any] | None = None,
         streaming_topic: str | None = None,
         streaming_batch_interval: timedelta = timedelta(milliseconds=100),
+        *,
+        streaming_events_topic: str | None = None,
     ):
         """Initialize the LangGraph plugin with graphs, entrypoints, and tasks.
 
@@ -280,6 +284,14 @@ class LangGraphPlugin(SimplePlugin):
             Streaming support is experimental and may change in
             future versions.
         """
+        if (
+            streaming_events_topic is not None
+            and streaming_events_topic == streaming_topic
+        ):
+            raise ValueError(
+                "streaming_events_topic and streaming_topic must be different"
+            )
+
         if sys.version_info < (3, 11):
             warnings.warn(  # type: ignore[reportUnreachable]
                 "LangGraphPlugin requires Python >= 3.11 for full async support. "
@@ -310,6 +322,7 @@ class LangGraphPlugin(SimplePlugin):
 
         self.activities: list = []
         self._streaming_topic = streaming_topic
+        self._streaming_events_topic = streaming_events_topic
         self._streaming_batch_interval = streaming_batch_interval
         self._context_schemas: dict[str, type[Any]] = {}
         validate_entrypoint_checkpointers(entrypoints or {})
@@ -450,7 +463,10 @@ class LangGraphPlugin(SimplePlugin):
             return runner
 
         self._interceptor = LangGraphInterceptor(
-            graphs or {}, entrypoints or {}, streaming_topic=streaming_topic
+            graphs or {},
+            entrypoints or {},
+            streaming_topic=streaming_topic,
+            streaming_events_topic=streaming_events_topic,
         )
         super().__init__(
             "langchain.LangGraphPlugin",
@@ -547,6 +563,7 @@ class LangGraphPlugin(SimplePlugin):
                 context_schemas=self._context_schemas,
                 value_types=self._value_types,
                 streaming_topic=self._streaming_topic,
+                streaming_events_topic=self._streaming_events_topic,
                 streaming_batch_interval=self._streaming_batch_interval,
             )
             a = activity.defn(name=activity_name)(wrapped)

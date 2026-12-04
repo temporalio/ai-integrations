@@ -1,0 +1,140 @@
+import asyncio
+from collections.abc import AsyncIterator
+from datetime import timedelta
+from typing import Any
+from uuid import uuid4
+
+from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
+from langchain_core.messages import BaseMessage
+from langchain_core.outputs import ChatGenerationChunk
+from langchain_core.tools import tool
+from langgraph.config import get_stream_writer
+from langgraph.graph import START, StateGraph  # pyright: ignore[reportMissingTypeStubs]
+from typing_extensions import TypedDict
+
+from temporalio import workflow
+from temporalio.client import Client
+from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
+from temporalio.langgraph import LangGraphPlugin, graph
+from temporalio.worker import Replayer, Worker
+
+active = asyncio.Event()
+continue_model = asyncio.Event()
+release = asyncio.Event()
+
+
+class State(TypedDict):
+    value: str
+
+
+@tool
+async def uppercase(value: str) -> str:
+    """Uppercase the result."""
+    return value.upper()
+
+
+class GatedModel(FakeListChatModel):
+    async def _astream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        first = True
+        async for chunk in super()._astream(messages, stop, run_manager, **kwargs):
+            yield chunk
+            if first:
+                first = False
+                await continue_model.wait()
+
+
+async def activity_node(state: State) -> State:
+    writer = get_stream_writer()
+    writer({"custom": "before model"})
+    model = GatedModel(responses=["ab"])
+    response = await model.ainvoke(state["value"])
+    result = await uppercase.ainvoke({"value": response.content})
+    writer({"custom": "after tool"})
+    active.set()
+    await release.wait()
+    return {"value": result}
+
+
+@workflow.defn
+class ActivityStreamingProbe:
+    def __init__(self) -> None:
+        self.stream = WorkflowStream()
+        self.graph = graph("activity-streaming-probe").compile()
+
+    @workflow.run
+    async def run(self) -> str:
+        result = await self.graph.ainvoke({"value": "hello"})
+        return result["value"]
+
+
+async def test_activity_streams_callbacks_while_running(client: Client) -> None:
+    active.clear()
+    continue_model.clear()
+    release.clear()
+    builder = StateGraph(State)
+    builder.add_node("node", activity_node, metadata={"execute_in": "activity"})
+    builder.add_edge(START, "node")
+    plugin = LangGraphPlugin(
+        graphs={"activity-streaming-probe": builder},
+        default_activity_options={"start_to_close_timeout": timedelta(seconds=15)},
+        streaming_topic="custom",
+        streaming_events_topic="agent",
+        streaming_batch_interval=timedelta(milliseconds=10),
+    )
+    task_queue = str(uuid4())
+    async with Worker(
+        client,
+        workflows=[ActivityStreamingProbe],
+        task_queue=task_queue,
+        plugins=[plugin],
+    ):
+        handle = await client.start_workflow(
+            ActivityStreamingProbe.run, id=str(uuid4()), task_queue=task_queue
+        )
+        try:
+            topic = WorkflowStreamClient.create(client, handle.id).topic("agent")
+            captured = []
+            async with asyncio.timeout(4):
+                async for item in topic.subscribe(
+                    from_offset=0, poll_cooldown=timedelta(milliseconds=10)
+                ):
+                    captured.append(item.data)
+                    if item.data.get("text") == "a":
+                        assert not active.is_set()
+                        continue_model.set()
+                    if item.data.get("event") == "on_tool_end":
+                        break
+            assert not release.is_set()
+            custom = WorkflowStreamClient.create(client, handle.id).topic("custom")
+            writes = []
+            async with asyncio.timeout(4):
+                async for item in custom.subscribe(from_offset=0):
+                    writes.append(item.data)
+                    if item.data.get("custom") == "after tool":
+                        break
+            assert writes == [{"custom": "before model"}, {"custom": "after tool"}]
+            events = [item["event"] for item in captured if "event" in item]
+            assert events == [
+                "on_chat_model_start",
+                "on_chat_model_stream",
+                "on_chat_model_stream",
+                "on_chat_model_end",
+                "on_tool_start",
+                "on_tool_end",
+            ]
+            assert [item["text"] for item in captured if "text" in item] == ["a", "b"]
+            release.set()
+            assert await asyncio.wait_for(handle.result(), 8) == "AB"
+            await Replayer(
+                workflows=[ActivityStreamingProbe], plugins=[plugin]
+            ).replay_workflow(await handle.fetch_history())
+        finally:
+            continue_model.set()
+            release.set()
