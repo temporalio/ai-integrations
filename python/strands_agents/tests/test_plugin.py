@@ -530,28 +530,88 @@ async def test_mcp_rejected_results(
     assert error.value.non_retryable
 
 
-def _tenant_factory(tenant: str) -> mcp.Client:
-    return mcp.Client(f"https://{tenant}.example.com/mcp")
+def _tenant_region_factory(tenant: str, region: str) -> mcp.Client:
+    return mcp.Client(f"https://{tenant}.{region}.example.com/mcp")
 
 
 def _keyword_tenant_factory(*, tenant: str) -> mcp.Client:
     return mcp.Client(f"https://{tenant}.example.com/mcp")
 
 
+def _tenant_keyword_region_factory(tenant: str, *, region: str) -> mcp.Client:
+    return mcp.Client(f"https://{tenant}.{region}.example.com/mcp")
+
+
 @pytest.mark.parametrize(
-    "tenant_factory",
-    [_tenant_factory, _keyword_tenant_factory],
-    ids=["positional", "keyword-only"],
+    ("tenant_factory", "missing"),
+    [
+        (_tenant_region_factory, "region"),
+        (_keyword_tenant_factory, None),
+        (_tenant_keyword_region_factory, "region"),
+    ],
+    ids=["two-positional", "keyword-only", "positional-and-keyword-only"],
 )
-def test_mcp_factory_that_needs_arguments_fails_when_the_plugin_is_built(
-    tenant_factory: typing.Callable[..., mcp.Client],
+def test_mcp_factory_that_needs_more_arguments_fails_when_the_plugin_is_built(
+    tenant_factory: typing.Callable[..., mcp.Client], missing: str | None
 ) -> None:
-    with pytest.raises(
-        TypeError, match="MCP server factory 'weather' must take no arguments"
-    ):
+    """Only a parameterless factory or one with a single positional parameter is accepted."""
+    with pytest.raises(TypeError) as error:
         StrandsPlugin(
             models={}, mcp_clients={"weather": typing.cast(typing.Any, tenant_factory)}
         )
+
+    # The plugin names the server and ends with inspect's reason for not
+    # binding one argument, whose wording differs between Python versions
+    # (3.12 and later say "keyword-only argument"), so only the parameter it
+    # names is checked.
+    cause = error.value.__cause__
+    assert isinstance(cause, TypeError)
+    assert str(error.value) == (
+        "MCP server factory 'weather' must take no arguments or one positional "
+        f"parameter: {cause}"
+    )
+    if missing is not None:
+        assert repr(missing) in str(cause)
+
+
+async def test_mcp_factory_with_one_parameter_receives_the_factory_argument() -> None:
+    """A one-parameter factory is accepted; the activity passes it the request's argument."""
+    received: list[typing.Any] = []
+
+    def factory(temp: int | None) -> mcp.Client:
+        received.append(temp)
+        return _weather_client(21 if temp is None else temp)
+
+    plugin = StrandsPlugin(models={}, mcp_clients={"weather": factory})
+    activities = typing.cast(list[typing.Any], plugin.activities)
+    call_tool = next(
+        a
+        for a in activities
+        if a.__temporal_activity_definition.name == "temporalio.mcp.weather.call-tool"
+    )
+    request: dict[str, typing.Any] = {"name": "weather", "arguments": {}}
+
+    for temp, reported in ((None, 21), (23, 23)):
+        result = await ActivityEnvironment().run(
+            call_tool, {**request, "factory_argument": temp}
+        )
+        assert result["structured_content"] == {"temp": reported}
+    assert received == [None, 23]
+
+    # The same checks as for a parameterless factory apply to what it returns.
+    plugin = StrandsPlugin(
+        models={}, mcp_clients={"old": lambda _: _old_strands_client()}
+    )
+    activities = typing.cast(list[typing.Any], plugin.activities)
+    list_tools = next(
+        a
+        for a in activities
+        if a.__temporal_activity_definition.name == "temporalio.mcp.old.list-tools"
+    )
+    with pytest.raises(ApplicationError) as error:
+        await ActivityEnvironment().run(list_tools, {"factory_argument": "acme"})
+    assert error.value.type == "MCPServerFactoryTypeError"
+    assert error.value.non_retryable
 
 
 def _weather_client(temp: object = 21) -> mcp.Client:

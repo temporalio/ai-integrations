@@ -652,7 +652,7 @@ uv add "temporalio-strands-agents[mcp]"
 
 `StrandsPlugin(mcp_clients=...)` takes a mapping of `name → mcp.Client factory`. The worker calls a factory each time it opens a connection, so return a new `mcp.Client` and transport from every call, and do not cache it. The plugin registers the `temporalio-mcp` activities for each server, such as `temporalio.mcp.{name}.list-tools` and `temporalio.mcp.{name}.call-tool`. Workflow-side, `TemporalMCPClient(server="name")` is a pure handle: it references the server by name, discovers tools by running `list-tools`, and carries the per-call activity options.
 
-These are the activities that `temporalio.mcp.MCPPlugin` registers, so `temporalio.mcp.TemporalMCPClient` can also use these servers, for prompts and resources for example, as long as it passes no `factory_argument`. Don't register the same server name through `MCPPlugin` or `OpenAIAgentsPlugin` on the same worker: Temporal rejects the duplicate activity types.
+These are the activities that `temporalio.mcp.MCPPlugin` registers, so `temporalio.mcp.TemporalMCPClient` can also use these servers, for prompts and resources for example; its `factory_argument` follows the rules below. Don't register the same server name through `MCPPlugin` or `OpenAIAgentsPlugin` on the same worker: Temporal rejects the duplicate activity types.
 
 ```python
 from mcp import Client, StdioServerParameters, stdio_client
@@ -730,6 +730,46 @@ StrandsPlugin(
     mcp_connection_idle_timeout=timedelta(seconds=30),
 )
 ```
+
+A factory may instead take one required positional parameter. `TemporalMCPClient(server=..., factory_argument=...)` passes its `factory_argument` to it, `None` when the handle sets none. A non-`None` argument creates a fresh client for every activity, closed when the activity ends, instead of sharing the worker-process connection. It is recorded in workflow history, so use only a stable, non-secret identifier, and resolve URLs, tokens and other secrets inside the worker-side factory. The argument must be a JSON value: `None`, `str`, `int`, `float`, `bool`, or a `list` or `str`-keyed `dict` of those, exactly. It reaches the activity through the payload converter, which records any other value as JSON, so the factory would get `bytes` as a `str` and a `tuple` as a `list`; `TemporalMCPClient(...)` raises `TypeError` for such a value, wherever it is nested, and for a `str` with a surrogate code point (what `surrogateescape` decoding leaves for an undecodable byte), which the converter cannot encode at all. The constructor also encodes the value with the payload converter and decodes it again, as the activity will, and raises `TypeError` when that fails or yields another value: pydantic-core's JSON parser, which the plugin's converter uses, stops at an `int` of 4300 characters, sign included, and at 200 nested levels, one of them the activity's request. In a workflow the check uses the worker's converter; elsewhere, the plugin's default. For example, a workflow that acts for a human caller, against an MCP server that authorizes each request with that caller's own credential, passes the caller's id; a shared connection would carry one caller's credential into another caller's run. The factory's transport owns the HTTP client that carries the credential: `streamable_http_client` closes only an HTTP client it creates itself, so one passed in as `http_client=` would keep its connections open after the activity's `mcp.Client` closes. MCP Python SDK v2 uses `httpx2`, not `httpx`:
+
+```python
+from contextlib import asynccontextmanager
+
+import httpx2
+from mcp.client.streamable_http import streamable_http_client
+
+# workflow
+@workflow.defn
+class CallerWorkflow:
+    @workflow.run
+    async def run(self, caller_id: str, prompt: str) -> str:
+        github = TemporalMCPClient(
+            server="github",
+            factory_argument=caller_id,
+            start_to_close_timeout=timedelta(seconds=30),
+        )
+        agent = TemporalAgent(start_to_close_timeout=timedelta(seconds=60), tools=[github])
+        return str(await agent.invoke_async(prompt))
+
+# worker
+@asynccontextmanager
+async def github_transport(token: str):
+    # The HTTP client closes with the transport, when the activity's client closes.
+    async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http_client:
+        async with streamable_http_client(
+            "https://mcp.example.com/github", http_client=http_client
+        ) as streams:
+            yield streams
+
+def github_client(caller_id: str | None) -> Client:
+    # Only caller_id is in workflow history; the credential is resolved here.
+    return Client(github_transport(credentials.token_for(caller_id)))
+
+Worker(..., plugins=[StrandsPlugin(mcp_clients={"github": github_client})])
+```
+
+A handle that passes a non-`None` `factory_argument` to a factory that takes no arguments fails its activity without a retry, with `temporalio-mcp`'s error naming the server. `StrandsPlugin` passes the argument only to a factory that needs it: unlike `MCPPlugin`, which passes it to any positional parameter, it calls a factory whose positional parameters all have defaults, such as `lambda params=params: Client(stdio_client(params))`, with no arguments, as before. `StrandsPlugin(...)` raises `TypeError` for a factory that needs two arguments or a keyword-only one.
 
 Earlier versions used Strands' `MCPClient` factories and the `{name}-list-tools` and `{name}-call-tool` activities. To upgrade:
 
