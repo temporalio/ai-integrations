@@ -580,6 +580,14 @@ recorded in History with the Signals, as the full reply is with the Activity
 result, and middleware that edits the reply in the Workflow, such as
 `PIIMiddleware(apply_to_output=True)`, changes neither.
 
+For Activity-side model and tool events, set `streaming_events_topic="agent-events"`
+and host a `WorkflowStream()` in the Workflow. Call the graph with
+`ainvoke()` as usual and subscribe to `agent-events` using
+`WorkflowStreamClient`. Items contain an event name, a model or tool name,
+and text for textual model chunks. The events topic is separate from
+`streaming_topic`, which keeps its existing payload format.
+
+
 ## Continue-as-new: what carries and what does not
 
 Continue-as-new through `run_deep_agent` is experimental: when it triggers and
