@@ -358,14 +358,20 @@ def wrap_activity(
     context_schemas: dict[str, type[Any]] | None = None,
     value_types: ValueTypes | None = None,
     streaming_topic: str | None = None,
+    streaming_events_topic: str | None = None,
     streaming_batch_interval: timedelta = timedelta(milliseconds=100),
 ) -> Callable[[ActivityInput], Awaitable[ActivityOutput]]:
     """Wrap a function as a Temporal activity that handles LangGraph config and interrupts."""
+    from langchain_core.runnables import RunnableLambda
+
     accepts_runtime = "runtime" in signature(func).parameters
     known = value_types if value_types is not None else ValueTypes()
 
     async def wrapper(input: ActivityInput) -> ActivityOutput:
-        async def run(stream_writer: Callable[[Any], None] | None) -> ActivityOutput:
+        async def run(
+            stream_writer: Callable[[Any], None] | None,
+            event_writer: Callable[[Any], None] | None = None,
+        ) -> ActivityOutput:
             # Sync funcs run on a thread (so the loop keeps flushing the
             # stream client mid-execution); marshal writer calls back to
             # the loop thread because the client's flush event is an
@@ -401,11 +407,34 @@ def wrap_activity(
             if accepts_runtime:
                 kwargs["runtime"] = runtime
 
-            try:
+            async def invoke() -> Any:
                 if iscoroutinefunction(func):
-                    result = await func(*args, **kwargs)
+                    return await func(*args, **kwargs)
+                return await asyncio.to_thread(func, *args, **kwargs)
+
+            try:
+                if event_writer is None:
+                    result = await invoke()
                 else:
-                    result = await asyncio.to_thread(func, *args, **kwargs)
+                    result = None
+
+                    async def invoke_with_events(_: None) -> Any:
+                        nonlocal result
+                        result = await invoke()
+                        return result
+
+                    async for event in RunnableLambda(
+                        invoke_with_events
+                    ).astream_events(
+                        None,
+                        version="v2",
+                        include_types=["chat_model", "tool"],
+                    ):
+                        item = {"event": event["event"], "name": event["name"]}
+                        chunk = event["data"].get("chunk")
+                        if isinstance(text := getattr(chunk, "content", None), str):
+                            item["text"] = text
+                        event_writer(item)
                 # A top-level Command keeps its own field for older Workflows.
                 output = (
                     {"langgraph_command": _command_to_payload(result)}
@@ -418,13 +447,21 @@ def wrap_activity(
             except GraphInterrupt as e:
                 return ActivityOutput(langgraph_interrupts=e.args[0])
 
-        if streaming_topic is None:
+        if streaming_topic is None and streaming_events_topic is None:
             return await run(stream_writer=None)
         async with WorkflowStreamClient.from_within_activity(
             batch_interval=streaming_batch_interval,
         ) as client:
-            topic = client.topic(streaming_topic)
-            return await run(stream_writer=topic.publish)
+            return await run(
+                stream_writer=(
+                    client.topic(streaming_topic).publish if streaming_topic else None
+                ),
+                event_writer=(
+                    client.topic(streaming_events_topic).publish
+                    if streaming_events_topic
+                    else None
+                ),
+            )
 
     return wrapper
 

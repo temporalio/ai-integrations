@@ -89,6 +89,8 @@ class DeepAgentsPlugin(SimplePlugin):
             workflow-streams topic. ``agent.ainvoke(...)`` does not stream.
         streaming_batch_interval: How long the streaming activity coalesces
             chunks before publishing a batch.
+        streaming_events_topic: Publish events from ordinary model and tool Activities
+            on this topic. The Workflow must host a WorkflowStream.
         passthrough_modules: Extra sandbox-passthrough modules, merged with the
             plugin's LangChain/deepagents defaults.
         data_converter: Explicit converter override. ``None`` adapts the client
@@ -106,6 +108,7 @@ class DeepAgentsPlugin(SimplePlugin):
         tool_activity_options: Any = None,
         backends: Mapping[str, Callable[..., Any]] | None = None,
         streaming_topic: str | None = None,
+        streaming_events_topic: str | None = None,
         streaming_batch_interval: timedelta = timedelta(milliseconds=100),
         passthrough_modules: Sequence[str] | None = None,
         data_converter: DataConverter | None = None,
@@ -117,6 +120,14 @@ class DeepAgentsPlugin(SimplePlugin):
                 ">=3.11); the Deep Agents control loop relies on contextvars "
                 "propagation through asyncio that older versions lack.",
                 stacklevel=2,
+            )
+
+        if (
+            streaming_events_topic is not None
+            and streaming_events_topic == streaming_topic
+        ):
+            raise ValueError(
+                "streaming_events_topic and streaming_topic must be different"
             )
 
         self._passthrough_modules = passthrough_modules
@@ -150,12 +161,14 @@ class DeepAgentsPlugin(SimplePlugin):
         self._model_provider = model_provider
         self._backends = dict(backends or {})
         self._streaming_batch_interval = streaming_batch_interval
+        self._streaming_events_topic = streaming_events_topic
 
         # The activities that carry the nondeterministic work. model_provider and
         # the batch interval are captured here so API keys never enter an input.
         self._activities = DeepAgentActivities(
             model_provider=model_provider,
             backends=backends,
+            streaming_events_topic=streaming_events_topic,
             streaming_batch_interval=streaming_batch_interval,
         )
         # Kept apart from the public ``activities`` setting, which callers may change.
@@ -342,6 +355,9 @@ class DeepAgentsPlugin(SimplePlugin):
                 self._model_provider, other._model_provider
             ),
             "backends": same_backends,
+            "streaming_events_topic": (
+                self._streaming_events_topic == other._streaming_events_topic
+            ),
             "streaming_batch_interval": (
                 self._streaming_batch_interval == other._streaming_batch_interval
             ),
