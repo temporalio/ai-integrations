@@ -48,6 +48,16 @@ MCP client factories must resolve to a client with callable `tools()` and
 type `MCPClientFactoryTypeError`. Fix these factories before upgrading: the next
 attempt of an in-flight Activity also runs this check.
 
+An MCP Activity fails without retries when the server answers with a JSON-RPC
+parse error, invalid request, method not found or invalid params error, also on
+`initialize`. The failure type is `MCPProtocolError`, `details` holds the error
+code, and the error `data` of the server is not recorded. Such errors were
+retried before, with type `MCPClientError`. This is a breaking change for retry
+policies and Workflow code that match on that type: update them before upgrading.
+An Activity of an in-flight execution that is retrying one of these errors stops
+at its next attempt on an upgraded Worker. Replay of recorded history does not
+change.
+
 File data given as a `Uint8Array` crosses the Activity boundary as a base64
 string, because Temporal's JSON payload converter does not keep `Uint8Array`
 values. This applies to prompt file parts and to files the model generates. A
