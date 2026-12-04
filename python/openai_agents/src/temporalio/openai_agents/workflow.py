@@ -1,6 +1,7 @@
 """Workflow-specific primitives for working with the OpenAI Agents SDK in a workflow context"""
 
 import asyncio
+import collections.abc
 import dataclasses
 import functools
 import inspect
@@ -22,6 +23,9 @@ from agents import (
     ModelBehaviorError,
     RunContextWrapper,
     Tool,
+    ToolOutputFileContent,
+    ToolOutputImage,
+    ToolOutputText,
     _debug,
     default_tool_error_function,
 )
@@ -34,7 +38,7 @@ from agents.tool import (
     FunctionTool,
     ToolErrorFunction,
 )
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from temporalio import activity
 from temporalio import workflow as temporal_workflow
@@ -118,6 +122,114 @@ async def _tool_argument_error(
     if inspect.isawaitable(result):
         result = await result
     return result
+
+
+_TOOL_OUTPUT_MODELS = (ToolOutputText, ToolOutputImage, ToolOutputFileContent)
+_TOOL_OUTPUT: TypeAdapter[ToolOutputText | ToolOutputImage | ToolOutputFileContent] = (
+    TypeAdapter(ToolOutputText | ToolOutputImage | ToolOutputFileContent)
+)
+
+
+# Workflows that started before tools sent structured outputs got every activity and
+# Nexus tool result as a string, and may have branched on that.
+_STRUCTURED_TOOL_OUTPUT_PATCH = "openai-agents-structured-tool-output"
+
+
+def _annotation_leaves(annotation: Any) -> list[Any]:
+    """Return the types in ``annotation``, looking through unions, lists and tuples."""
+    origin = typing.get_origin(annotation)
+    if origin is typing.Annotated:
+        return _annotation_leaves(typing.get_args(annotation)[0])
+    union = origin is typing.Union or origin is types.UnionType  # pyright: ignore[reportDeprecated]
+    if union or origin in (list, tuple, collections.abc.Sequence):
+        return [
+            leaf
+            for arg in typing.get_args(annotation)
+            if arg is not Ellipsis
+            for leaf in _annotation_leaves(arg)
+        ]
+    return [annotation]
+
+
+def _tool_output_models(annotation: Any) -> tuple[type[BaseModel], ...]:
+    """Return the text, image and file output models that ``annotation`` names.
+
+    Returns no models if ``annotation`` also allows any other value, such as a plain
+    dict, which a dict without ``type`` could then be.
+    """
+    leaves = [leaf for leaf in _annotation_leaves(annotation) if leaf is not type(None)]
+    if not leaves or any(leaf not in _TOOL_OUTPUT_MODELS for leaf in leaves):
+        return ()
+    return tuple(dict.fromkeys(leaves))
+
+
+def _tool_output_item(value: Any, declared: tuple[type[BaseModel], ...]) -> Any | None:
+    """Return ``value`` as one text, image or file tool output, or None if it isn't one.
+
+    A dict with a ``type`` is read as the Agents SDK reads it. A dict decoded from one
+    of these models gets the ``type`` its payload names. A dict without either, as an
+    Activity Worker on an older plugin sends these models, is built as the one
+    declared model it fits, and is not a tool output if it fits several.
+    """
+    if isinstance(value, _TOOL_OUTPUT_MODELS):
+        return value
+    if not isinstance(value, dict):
+        return None
+    # Set by the plugin's payload converter.
+    tool_output_type = getattr(value, "tool_output_type", None)
+    if isinstance(tool_output_type, str):
+        value = {**value, "type": tool_output_type}
+    if "type" in value:
+        try:
+            _TOOL_OUTPUT.validate_python(value)
+        except ValidationError:
+            return None
+        return value
+    fits = []
+    for model in declared:
+        try:
+            fits.append(model.model_validate(value))
+        except ValidationError:
+            pass
+    return fits[0] if len(fits) == 1 else None
+
+
+def _structured_tool_output(result: Any, annotation: Any = None) -> Any | None:
+    """Return a result that is a text, image or file output, or a list of them.
+
+    Returns None for any other result, which the tool sends as its string form.
+    """
+    declared = _tool_output_models(annotation)
+    if isinstance(result, (list, tuple)):
+        items = [_tool_output_item(item, declared) for item in result]
+        if items and all(item is not None for item in items):
+            return items
+        return None
+    return _tool_output_item(result, declared)
+
+
+def _tool_output(result: Any, annotation: Any = None) -> Any:
+    """Return an activity or Nexus operation result as the tool's output.
+
+    A text, image or file output, or a non-empty list of them, goes to the Agents SDK
+    as such, so the model receives it as it would from a ``function_tool``. Any other
+    result, and every result of a run that started before this behavior, is sent as
+    its string form.
+
+    Raises:
+        ToolSerializationError: If the result is sent as a string and ``str()`` fails.
+    """
+    structured = _structured_tool_output(result, annotation)
+    if structured is not None and temporal_workflow.patched(
+        _STRUCTURED_TOOL_OUTPUT_PATCH
+    ):
+        return structured
+    try:
+        return str(result)
+    except Exception as e:
+        raise ToolSerializationError(
+            "You must return a string representation of the tool output, or something we can call str() on"
+        ) from e
 
 
 def _call_function(method: Any) -> Callable | None:
@@ -422,12 +534,7 @@ def activity_as_tool(
             summary=summary or schema.description,
             priority=priority,
         )
-        try:
-            return str(result)
-        except Exception as e:
-            raise ToolSerializationError(
-                "You must return a string representation of the tool output, or something we can call str() on"
-            ) from e
+        return _tool_output(result, ret.ret_type)
 
     return FunctionTool(
         name=schema.name,
@@ -538,12 +645,7 @@ def nexus_operation_as_tool(
                 if tracked.cancelled and isinstance(e.cause, CancelledError):
                     raise asyncio.CancelledError() from e
                 raise
-        try:
-            return str(result)
-        except Exception as e:
-            raise ToolSerializationError(
-                "You must return a string representation of the tool output, or something we can call str() on"
-            ) from e
+        return _tool_output(result)
 
     return FunctionTool(
         name=schema.name,
@@ -779,7 +881,9 @@ class ToolSerializationError(TemporalError):
 
     This exception is raised when a tool (created from an activity or Nexus operation)
     returns a value that cannot be properly serialized for use by the OpenAI agent.
-    All tool outputs must be convertible to strings for the agent to process them.
+    A tool output that is not a text, image or file output (``ToolOutputText``,
+    ``ToolOutputImage``, ``ToolOutputFileContent`` or a dict of one), or a list of them,
+    must be convertible to a string for the agent to process it.
 
     The error typically occurs when:
     - A tool returns a complex object that doesn't have a meaningful string representation
