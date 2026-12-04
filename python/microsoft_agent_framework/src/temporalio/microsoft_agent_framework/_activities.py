@@ -12,7 +12,12 @@ from email.utils import parsedate_to_datetime
 from functools import wraps
 from typing import Any, TypeVar, cast
 
-from agent_framework import SupportsChatGetResponse
+from agent_framework import (
+    ChatResponseUpdate,
+    Content,
+    ResponseStream,
+    SupportsChatGetResponse,
+)
 
 from temporalio import activity
 from temporalio.contrib.workflow_streams import WorkflowStreamClient
@@ -356,25 +361,70 @@ class ChatClientActivities:
         and one entry per run of text (see ``_serde.StreamRecorder``). With
         ``streaming_topic`` set, every provider update is also published to
         that topic on the workflow's ``WorkflowStream`` as it arrives, batched
-        at ``streaming_batch_interval_seconds``.
+        at ``streaming_batch_interval_seconds``, and each update the provider
+        client's finalizer changed afterwards is published again as a
+        correction (``_serde.update_correction``).
         """
         client = self._client(input.model)
         messages = _serde.load_messages(input.messages)
         options = _serde.load_options(input.options, self._hosted_mcp_headers)
-        recorder = _serde.StreamRecorder()
 
-        async def consume(publish: Callable[[dict[str, Any]], None] | None) -> None:
+        async def consume(
+            publish: Callable[[dict[str, Any]], None] | None,
+        ) -> list[dict[str, Any]]:
+            recorder = _serde.StreamRecorder()
             with _classify_provider_errors(input.model):
-                async for update in client.get_response(
+                stream = client.get_response(
                     messages, stream=True, options=options, client_kwargs=input.kwargs
-                ):
+                )
+                # A client may return a plain async iterator. It has no finalizer
+                # to wait for, and it may reuse one update object across yields,
+                # so each update is recorded as it arrives.
+                finalized = isinstance(stream, ResponseStream)
+                held: list[tuple[ChatResponseUpdate, list[tuple[Content, Any]]]] = []
+                # What the topic got for each held update, None for a dropped one.
+                published: list[dict[str, Any] | None] = []
+                async for update in stream:
+                    if finalized:
+                        # Read here: the stream runs its finalizer as it ends.
+                        held.append((update, _serde.merge_modes(update)))
+                        if publish is None:
+                            continue
                     serialized = recorder.add(update)
+                    if finalized:
+                        published.append(serialized)
                     if serialized is not None and publish is not None:
                         publish(serialized)
+                if not finalized:
+                    return recorder.updates
+                # The provider client's finalizer completes the updates in
+                # place (the OpenAI Responses client adds MCP search and Azure
+                # AI Search citation metadata and pairs completed computer
+                # calls). The workflow can only rebuild the response from the
+                # record, so the record is taken after it.
+                await stream.get_final_response()
+            # Building the response also clears ``merge_mode`` in place. The
+            # record keeps the mode each update streamed with, as the topic does.
+            # The topic got each update before the finalizer ran, so an update
+            # it completed goes out again as a correction.
+            record = _serde.StreamRecorder()
+            count = sum(sent is not None for sent in published)
+            index = 0
+            for position, (update, modes) in enumerate(held):
+                with _serde.streamed_merge_modes(modes):
+                    final = record.add(update)
+                if publish is None:
+                    continue
+                sent = published[position]
+                if sent is None:
+                    continue
+                if final is not None and final != sent:
+                    publish(_serde.update_correction(index, count, final))
+                index += 1
+            return record.updates
 
         if input.streaming_topic is None:
-            await consume(None)
-            return recorder.updates
+            return await consume(None)
 
         # A batch goes out on the interval or at 256 updates, whichever comes
         # first, so a burst of token deltas stays under the payload limit.
@@ -389,7 +439,7 @@ class ChatClientActivities:
         # had. A model error, or the Activity's cancellation, stays the error.
         await stream.__aenter__()
         try:
-            await consume(topic.publish)
+            record = await consume(topic.publish)
         except BaseException:
             with suppress(Exception):
                 await stream.__aexit__(None, None, None)
@@ -400,4 +450,4 @@ class ChatClientActivities:
             raise _stream_publish_error(
                 err, input.model, input.streaming_topic
             ) from err
-        return recorder.updates
+        return record

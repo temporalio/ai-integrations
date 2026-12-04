@@ -12,10 +12,24 @@ them and returns the model's calls without executing anything. A Pydantic
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import contextmanager
 from typing import Any
 
-from agent_framework import ChatResponse, ChatResponseUpdate, FunctionTool, Message
+from agent_framework import (
+    ChatResponse,
+    ChatResponseUpdate,
+    Content,
+    FunctionTool,
+    Message,
+)
 from pydantic import BaseModel
 
 from temporalio.microsoft_agent_framework.workflow import (
@@ -141,6 +155,27 @@ def dump_update(update: ChatResponseUpdate) -> dict[str, Any]:
     return data
 
 
+UPDATE_CORRECTION_TYPE = "chat_response_update_correction"
+"""``type`` of a topic item that replaces an update already published."""
+
+
+def update_correction(index: int, count: int, update: dict[str, Any]) -> dict[str, Any]:
+    """Wrap the final form of the ``index``-th of the ``count`` updates one call published.
+
+    A provider client's stream finalizer can complete updates it already
+    yielded (the OpenAI Responses client adds citation metadata). A topic
+    subscriber holds the copy published as the update arrived, so it gets the
+    completed update. The call's corrections follow its last update on the
+    topic, so the corrected update is the ``count - index``-th update back.
+    """
+    return {
+        "type": UPDATE_CORRECTION_TYPE,
+        "index": index,
+        "count": count,
+        "update": update,
+    }
+
+
 def _drop_declaration_markers(contents: list[dict[str, Any]]) -> None:
     # Every tool reaches the provider as declaration-only, so its function
     # invocation layer marks each returned call as needing caller input. The
@@ -259,6 +294,45 @@ class StreamRecorder:
             and content.call_id in self._streamed_calls
             for content in update.contents
         )
+
+
+def walk_contents(contents: Iterable[Any]) -> Iterator[Content]:
+    """Yield every content in ``contents``, with the contents nested inside it."""
+    for content in contents:
+        if not isinstance(content, Content):
+            continue
+        yield content
+        for nested in (content.items, content.inputs, content.outputs):
+            if isinstance(nested, Sequence) and not isinstance(nested, (str, bytes)):
+                yield from walk_contents(nested)
+        yield from walk_contents((content.function_call, content.screenshot))
+
+
+def merge_modes(update: ChatResponseUpdate) -> list[tuple[Content, Any]]:
+    """Return each content of ``update``, nested ones included, with its ``merge_mode``."""
+    return [(content, content.merge_mode) for content in walk_contents(update.contents)]
+
+
+@contextmanager
+def streamed_merge_modes(
+    modes: list[tuple[Content, Any]],
+) -> Generator[None, None, None]:
+    """Give each content the ``merge_mode`` in ``modes`` for the length of the block.
+
+    The framework shares contents between an update and the response it
+    finalizes, so the modes the finalizer left are put back on exit. The block
+    must not await: nothing else may see the contents meanwhile.
+    """
+    finalized: list[tuple[Content, Any]] = [
+        (content, content.merge_mode) for content, _ in modes
+    ]
+    for content, mode in modes:
+        content.merge_mode = mode
+    try:
+        yield
+    finally:
+        for content, mode in finalized:
+            content.merge_mode = mode
 
 
 _TEXT_CONTENT_KEYS = {"type", "text", "merge_mode", "additional_properties"}

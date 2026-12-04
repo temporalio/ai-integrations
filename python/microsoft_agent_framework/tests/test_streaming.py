@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from agent_framework import (
     Agent,
+    Annotation,
     BaseChatClient,
     ChatResponse,
     ChatResponseUpdate,
@@ -27,13 +28,16 @@ from temporalio.exceptions import ApplicationError
 from temporalio.microsoft_agent_framework import (
     MicrosoftAgentFrameworkPlugin,
     TemporalChatClient,
-    _activities,
 )
 from temporalio.microsoft_agent_framework._activities import (
     ChatClientActivities,
     InvokeModelStreamingInput,
 )
-from temporalio.microsoft_agent_framework._serde import load_update
+from temporalio.microsoft_agent_framework._serde import (
+    StreamRecorder,
+    load_update,
+    walk_contents,
+)
 from temporalio.microsoft_agent_framework.testing import (
     FakeChatClient,
     fake_chat_client,
@@ -44,11 +48,13 @@ from temporalio.service import RPCError, RPCStatusCode
 from temporalio.testing import ActivityEnvironment
 from tests.helpers.microsoft_agent_framework import (
     INVOKE_MODEL_STREAMING,
+    FakeWorkflowStream,
     SlowFakeChatClient,
     StatusError,
     contents_summary,
     count_scheduled_activities,
     count_signals,
+    install_fake_stream,
     new_worker,
     workflow_id,
 )
@@ -221,38 +227,6 @@ async def test_streaming_batch_interval(
     assert (signals == 1) is single_batch, signals
 
 
-class _FakeStream:
-    """Stands in for the workflow stream client; records publishes, fails on exit if asked."""
-
-    def __init__(self, error: Exception | None = None) -> None:
-        self.error = error
-        self.published: list[Any] = []
-        self.exits = 0
-
-    def topic(self, _name: str) -> _FakeStream:
-        return self
-
-    def publish(self, value: Any) -> None:
-        self.published.append(value)
-
-    async def __aenter__(self) -> _FakeStream:
-        return self
-
-    async def __aexit__(self, *_exc: object) -> None:
-        self.exits += 1
-        if self.error is not None:
-            raise self.error
-
-
-def _install_fake_stream(monkeypatch: pytest.MonkeyPatch, fake: _FakeStream) -> None:
-    class _StreamClient:
-        @staticmethod
-        def from_within_activity(**_kwargs: Any) -> _FakeStream:
-            return fake
-
-    monkeypatch.setattr(_activities, "WorkflowStreamClient", _StreamClient)
-
-
 def _messages() -> list[dict[str, Any]]:
     return [Message(role="user", contents=["hi"]).to_dict()]
 
@@ -260,8 +234,8 @@ def _messages() -> list[dict[str, Any]]:
 async def test_long_stream_record_stays_small(monkeypatch: pytest.MonkeyPatch) -> None:
     # 300k characters: the scripted client streams 25k updates of 12 characters.
     text = "word " * 60_000
-    fake = _FakeStream()
-    _install_fake_stream(monkeypatch, fake)
+    fake = FakeWorkflowStream()
+    install_fake_stream(monkeypatch, fake)
     activities = ChatClientActivities({"model": lambda: FakeChatClient([text])})
     record = await ActivityEnvironment().run(
         activities.invoke_model_streaming,
@@ -284,8 +258,8 @@ async def test_long_stream_record_stays_small(monkeypatch: pytest.MonkeyPatch) -
 async def test_stream_record_keeps_calls_and_boundaries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake = _FakeStream()
-    _install_fake_stream(monkeypatch, fake)
+    fake = FakeWorkflowStream()
+    install_fake_stream(monkeypatch, fake)
     script = [function_call_response("get_weather", {"city": "Oslo"}, call_id="call-1")]
     activities = ChatClientActivities({"model": lambda: FakeChatClient(script)})
     declared = {
@@ -345,8 +319,8 @@ async def test_stream_record_keeps_calls_and_boundaries(
 async def test_stream_publish_failure_types(
     monkeypatch: pytest.MonkeyPatch, publish_error: Exception, non_retryable: bool
 ) -> None:
-    fake = _FakeStream(publish_error)
-    _install_fake_stream(monkeypatch, fake)
+    fake = FakeWorkflowStream(publish_error)
+    install_fake_stream(monkeypatch, fake)
     activities = ChatClientActivities(
         {"model": lambda: FakeChatClient(["streamed text"])}
     )
@@ -364,11 +338,311 @@ async def test_stream_publish_failure_types(
     assert fake.published
 
 
+class _PlainIteratorClient:
+    """Returns a plain async iterator, which has no finalizer to run."""
+
+    additional_properties: dict[str, Any] = {}
+
+    def get_response(
+        self, *args: Any, **kwargs: Any
+    ) -> AsyncIterator[ChatResponseUpdate]:
+        del args, kwargs
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            yield ChatResponseUpdate(
+                role="assistant", contents=[Content.from_text("streamed text")]
+            )
+
+        return updates()
+
+
+async def test_streamed_call_accepts_a_plain_async_iterator() -> None:
+    client: Any = _PlainIteratorClient()
+    activities = ChatClientActivities({"model": lambda: client})
+    record = await ActivityEnvironment().run(
+        activities.invoke_model_streaming,
+        InvokeModelStreamingInput(model="model", messages=_messages()),
+    )
+    rebuilt = ChatResponse.from_updates([load_update(entry) for entry in record])
+    assert rebuilt.text == "streamed text"
+
+
+class _ReplaceUpdatesClient:
+    """Streams updates that carry ``merge_mode="replace"``, one with a nested call."""
+
+    additional_properties: dict[str, Any] = {}
+
+    def get_response(
+        self, *args: Any, **kwargs: Any
+    ) -> ResponseStream[ChatResponseUpdate, ChatResponse[Any]]:
+        del args, kwargs
+        call = Content.from_function_call(
+            call_id="c1", name="f", arguments="{}", merge_mode="replace"
+        )
+        nested = Content.from_function_call(
+            call_id="c2", name="g", arguments="{}", merge_mode="replace"
+        )
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            yield ChatResponseUpdate(role="assistant", contents=[call])
+            yield ChatResponseUpdate(
+                role="assistant",
+                contents=[
+                    Content.from_function_approval_request(
+                        id="a1", function_call=nested
+                    )
+                ],
+            )
+
+        return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
+
+
+@pytest.mark.parametrize("topic", [None, "events"], ids=["no-topic", "with-topic"])
+async def test_streamed_record_keeps_merge_modes(
+    monkeypatch: pytest.MonkeyPatch, topic: str | None
+) -> None:
+    fake = FakeWorkflowStream()
+    if topic is not None:
+        install_fake_stream(monkeypatch, fake)
+    client: Any = _ReplaceUpdatesClient()
+    activities = ChatClientActivities({"model": lambda: client})
+    record = await ActivityEnvironment().run(
+        activities.invoke_model_streaming,
+        InvokeModelStreamingInput(
+            model="model", messages=_messages(), streaming_topic=topic
+        ),
+    )
+    # Building the response clears merge_mode on these contents in place.
+    (call,), (approval,) = (entry["contents"] for entry in record)
+    assert call["merge_mode"] == "replace"
+    assert approval["function_call"]["merge_mode"] == "replace"
+    # Clearing the modes is not a change a subscriber needs a correction for.
+    assert [item["type"] for item in fake.published] == (
+        [] if topic is None else ["chat_response_update"] * 2
+    )
+
+
+class _ReusedUpdateClient:
+    """Returns a plain async iterator that reuses one update across its yields."""
+
+    additional_properties: dict[str, Any] = {}
+
+    def get_response(
+        self, *args: Any, **kwargs: Any
+    ) -> AsyncIterator[ChatResponseUpdate]:
+        del args, kwargs
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            content = Content.from_text("")
+            update = ChatResponseUpdate(role="assistant", contents=[content])
+            for text in ("hello ", "world"):
+                content.text = text
+                yield update
+
+        return updates()
+
+
+@pytest.mark.parametrize("topic", [None, "events"], ids=["no-topic", "with-topic"])
+async def test_streamed_record_reads_a_reused_update_at_each_yield(
+    monkeypatch: pytest.MonkeyPatch, topic: str | None
+) -> None:
+    fake = FakeWorkflowStream()
+    if topic is not None:
+        install_fake_stream(monkeypatch, fake)
+    client: Any = _ReusedUpdateClient()
+    activities = ChatClientActivities({"model": lambda: client})
+    record = await ActivityEnvironment().run(
+        activities.invoke_model_streaming,
+        InvokeModelStreamingInput(
+            model="model", messages=_messages(), streaming_topic=topic
+        ),
+    )
+    rebuilt = ChatResponse.from_updates([load_update(entry) for entry in record])
+    assert rebuilt.text == "hello world"
+    if topic is not None:
+        assert [item["contents"][0]["text"] for item in fake.published] == [
+            "hello ",
+            "world",
+        ]
+
+
+class _RetainedStreamClient(_ReplaceUpdatesClient):
+    """Keeps the stream it returned, whose final response shares the updates' contents."""
+
+    def __init__(self) -> None:
+        self.stream: ResponseStream[ChatResponseUpdate, ChatResponse[Any]] | None = None
+
+    def get_response(
+        self, *args: Any, **kwargs: Any
+    ) -> ResponseStream[ChatResponseUpdate, ChatResponse[Any]]:
+        self.stream = super().get_response(*args, **kwargs)
+        return self.stream
+
+
+async def test_streamed_record_leaves_the_final_response_alone() -> None:
+    client: Any = _RetainedStreamClient()
+    activities = ChatClientActivities({"model": lambda: client})
+    record = await ActivityEnvironment().run(
+        activities.invoke_model_streaming,
+        InvokeModelStreamingInput(model="model", messages=_messages()),
+    )
+    assert record[0]["contents"][0]["merge_mode"] == "replace"
+    native = await _ReplaceUpdatesClient().get_response().get_final_response()
+    retained = await client.stream.get_final_response()
+    assert [
+        content.merge_mode for content in walk_contents(retained.messages[0].contents)
+    ] == [content.merge_mode for content in walk_contents(native.messages[0].contents)]
+
+
+class _CitingClient:
+    """Streams a call, its pause copy and a cited text; the finalizer completes the citation.
+
+    The finalizer edits the annotation in place, as the OpenAI Responses
+    client does for hosted MCP search and Azure AI Search citations.
+    """
+
+    additional_properties: dict[str, Any] = {}
+
+    def __init__(self, enrich: bool, call: bool = True) -> None:
+        self.enrich = enrich
+        self.call = call
+
+    def get_response(
+        self, *args: Any, **kwargs: Any
+    ) -> ResponseStream[ChatResponseUpdate, ChatResponse[Any]]:
+        del args, kwargs
+        citation = Annotation(type="citation", url="doc_0")
+        pause_copy = Content.from_function_call(call_id="c1", name="f", arguments="{}")
+        pause_copy.user_input_request = True
+        updates = [
+            ChatResponseUpdate(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(call_id="c1", name="f", arguments="{}")
+                ],
+            ),
+            ChatResponseUpdate(role="assistant", contents=[pause_copy]),
+            ChatResponseUpdate(
+                role="assistant",
+                contents=[Content.from_text("see the doc", annotations=[citation])],
+            ),
+        ]
+
+        async def stream() -> AsyncIterator[ChatResponseUpdate]:
+            for update in updates:
+                yield update
+
+        def finalize(streamed: Sequence[ChatResponseUpdate]) -> ChatResponse[Any]:
+            if self.enrich:
+                citation.setdefault("additional_properties", {})["get_url"] = (
+                    "https://x/0"
+                )
+            return ChatResponse.from_updates(streamed)
+
+        if not self.call:
+            updates = updates[2:]
+        return ResponseStream(stream(), finalizer=finalize)
+
+
+def _follow(items: list[Any]) -> list[ChatResponseUpdate]:
+    """The README's ``follow``, over published items."""
+    updates: list[ChatResponseUpdate] = []
+    for data in items:
+        if data["type"] == "chat_response_update_correction":
+            position = len(updates) - data["count"] + data["index"]
+            updates[position] = ChatResponseUpdate.from_dict(data["update"])
+            continue
+        updates.append(ChatResponseUpdate.from_dict(data))
+    return updates
+
+
+def _citation(update: ChatResponseUpdate) -> Any:
+    (content,) = update.contents
+    (annotation,) = content.annotations or []
+    return annotation
+
+
+@pytest.mark.parametrize("enrich", [True, False], ids=["enriched", "unchanged"])
+async def test_streaming_topic_corrects_updates_the_finalizer_completed(
+    monkeypatch: pytest.MonkeyPatch, enrich: bool
+) -> None:
+    fake = FakeWorkflowStream()
+    install_fake_stream(monkeypatch, fake)
+    client: Any = _CitingClient(enrich)
+    activities = ChatClientActivities({"model": lambda: client})
+    record = await ActivityEnvironment().run(
+        activities.invoke_model_streaming,
+        InvokeModelStreamingInput(
+            model="model", messages=_messages(), streaming_topic="events"
+        ),
+    )
+    # The pause copy is not published, so the call published two updates and
+    # the cited text is the second (index 1). The copy sent as it arrived has
+    # no URL; only a finalizer that changed it brings a correction.
+    updates, rest = fake.published[:2], fake.published[2:]
+    assert [u["type"] for u in updates] == ["chat_response_update"] * 2
+    assert "additional_properties" not in updates[1]["contents"][0]["annotations"][0]
+    if enrich:
+        assert [(c["type"], c["index"], c["count"]) for c in rest] == [
+            ("chat_response_update_correction", 1, 2)
+        ]
+        assert rest[0]["update"] == record[-1]
+    else:
+        assert rest == []
+    followed = _follow(fake.published)
+    assert len(followed) == 2
+    assert _citation(followed[1]).get("additional_properties", {}).get("get_url") == (
+        "https://x/0" if enrich else None
+    )
+
+
+async def test_streaming_topic_correction_reaches_a_subscriber(client: Client) -> None:
+    citing = _CitingClient(enrich=True, call=False)
+    plugin = MicrosoftAgentFrameworkPlugin(chat_clients={"model": lambda: citing})
+    async with new_worker(client, StreamingWorkflow, plugin=plugin) as worker:
+        handle = await client.start_workflow(
+            StreamingWorkflow.run,
+            StreamInput(topic="events"),
+            id=workflow_id("stream-topic-correction"),
+            task_queue=worker.task_queue,
+        )
+        stream_client = WorkflowStreamClient.create(client, handle.id)
+        items = [item.data async for item in stream_client.subscribe(["events"])]
+        result = await handle.result()
+    assert result["text"] == "see the doc"
+    assert [item["type"] for item in items] == [
+        "chat_response_update",
+        "chat_response_update_correction",
+    ]
+    (followed,) = _follow(items)
+    assert _citation(followed)["additional_properties"]["get_url"] == "https://x/0"
+
+
+async def test_streamed_call_without_a_topic_records_each_update_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    added: list[ChatResponseUpdate] = []
+    add = StreamRecorder.add
+
+    def counting(self: StreamRecorder, update: ChatResponseUpdate) -> Any:
+        added.append(update)
+        return add(self, update)
+
+    monkeypatch.setattr(StreamRecorder, "add", counting)
+    client: Any = _ReplaceUpdatesClient()
+    activities = ChatClientActivities({"model": lambda: client})
+    await ActivityEnvironment().run(
+        activities.invoke_model_streaming,
+        InvokeModelStreamingInput(model="model", messages=_messages()),
+    )
+    assert len(added) == 2
+
+
 async def test_model_error_with_topic_stays_the_model_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake = _FakeStream()
-    _install_fake_stream(monkeypatch, fake)
+    fake = FakeWorkflowStream()
+    install_fake_stream(monkeypatch, fake)
     error = StatusError(401)
     activities = ChatClientActivities({"model": lambda: FakeChatClient([error])})
     with pytest.raises(ApplicationError) as excinfo:
@@ -494,8 +768,8 @@ async def test_stream_record_merges_argument_deltas(
     )
     updates = build(full, 4)
     assert len(updates) >= 24_000
-    fake = _FakeStream()
-    _install_fake_stream(monkeypatch, fake)
+    fake = FakeWorkflowStream()
+    install_fake_stream(monkeypatch, fake)
     activities = ChatClientActivities({"model": lambda: _DeltaClient(updates)})
     record = await ActivityEnvironment().run(
         activities.invoke_model_streaming,
@@ -564,8 +838,8 @@ async def test_stream_record_merges_provider_text_deltas(
         [{"token": part.strip(), "logprob": -0.1}] if with_logprobs else []
         for part in parts
     ]
-    fake = _FakeStream()
-    _install_fake_stream(monkeypatch, fake)
+    fake = FakeWorkflowStream()
+    install_fake_stream(monkeypatch, fake)
     updates = _provider_text_deltas(parts, logprobs)
     activities = ChatClientActivities({"model": lambda: _DeltaClient(updates)})
     record = await ActivityEnvironment().run(
