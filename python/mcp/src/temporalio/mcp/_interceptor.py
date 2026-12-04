@@ -1,0 +1,35 @@
+"""Interceptor that maps an MCP alias (key) to a function
+that resolves how we can route to the MCP server.
+
+For activity-backed MCP (towards an upstream remote URL),
+_nexus_route(...) returns None.
+
+For MCP servers that are actually Nexus services, _nexus_route(...)
+reutrns the service and endpoint to the that Nexus service.
+"""
+
+from collections.abc import Mapping
+from functools import partial
+
+from temporalio.mcp._nexus import NexusService, _registration_key
+from temporalio.worker import Interceptor, WorkflowInterceptorClassInput
+
+
+def _nexus_route(config: NexusService | None) -> dict[str, str] | None:
+    if config is None:
+        return None
+    return {"service": config.service, "endpoint": config.endpoint}
+
+
+class _MCPRegistrations(Interceptor):  # pyright: ignore[reportUnusedClass]
+    def __init__(self, registrations: Mapping[str, NexusService | None]) -> None:
+        self._registrations = dict(registrations)
+
+    def workflow_interceptor_class(self, input: WorkflowInterceptorClassInput) -> None:
+        # The extern functions are pure configuration readers. In particular,
+        # they cannot invoke factories, perform I/O or mutate worker state.
+        for name, config in self._registrations.items():
+            key = _registration_key(name)
+            if key in input.unsafe_extern_functions:
+                raise ValueError(f"MCP client {name!r} is registered more than once")
+            input.unsafe_extern_functions[key] = partial(_nexus_route, config)

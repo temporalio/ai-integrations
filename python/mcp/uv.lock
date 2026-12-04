@@ -1182,6 +1182,7 @@ dependencies = [
     { name = "mcp-types" },
     { name = "pydantic" },
     { name = "temporalio" },
+    { name = "temporalio-nexus-mcp" },
 ]
 
 [package.dev-dependencies]
@@ -1206,6 +1207,7 @@ requires-dist = [
     { name = "mcp-types", specifier = ">=2,<3" },
     { name = "pydantic", specifier = ">=2,<3" },
     { name = "temporalio", specifier = ">=1.36.0,<2" },
+    { name = "temporalio-nexus-mcp", git = "https://github.com/temporalio/nexus-connector-mcp?subdirectory=python&rev=462f34de438ac9c176e46f78d8d5233488798da1" },
 ]
 
 [package.metadata.requires-dev]
@@ -1222,6 +1224,15 @@ dev = [
     { name = "pytest-xdist", specifier = ">=3.6,<4" },
     { name = "ruff", specifier = ">=0.15.12,<0.16" },
     { name = "uvicorn", specifier = ">=0.31,<1" },
+]
+
+[[package]]
+name = "temporalio-nexus-mcp"
+version = "0.0.0"
+source = { git = "https://github.com/temporalio/nexus-connector-mcp?subdirectory=python&rev=462f34de438ac9c176e46f78d8d5233488798da1#462f34de438ac9c176e46f78d8d5233488798da1" }
+dependencies = [
+    { name = "mcp" },
+    { name = "temporalio" },
 ]
 
 [[package]]

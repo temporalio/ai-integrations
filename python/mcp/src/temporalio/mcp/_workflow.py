@@ -4,7 +4,7 @@
 
 import dataclasses
 from datetime import timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mcp.types import (
     CallToolResult,
@@ -18,6 +18,7 @@ from mcp.types import (
 )
 
 from temporalio import workflow
+from temporalio.exceptions import ApplicationError
 from temporalio.mcp._activity import (
     _activity_name,
     _CallToolRequest,
@@ -25,7 +26,11 @@ from temporalio.mcp._activity import (
     _MCPRequest,
     _ReadResourceRequest,
 )
+from temporalio.mcp._nexus import _registration_key
 from temporalio.workflow import ActivityConfig
+
+if TYPE_CHECKING:
+    from temporalio.nexusmcp.workflow import NexusMCPClient
 
 
 class TemporalMCPClient:
@@ -33,7 +38,7 @@ class TemporalMCPClient:
 
     This class is experimental and may change in future versions.
 
-    Each operation executes as an Activity with ``activity_config``; a one-minute
+    Factory registrations execute as Activities with ``activity_config``; a one-minute
     ``start_to_close_timeout`` is added when the config sets neither
     ``start_to_close_timeout`` nor ``schedule_to_close_timeout``, and a
     10-second ``heartbeat_timeout`` when the config leaves it out. Set
@@ -42,6 +47,11 @@ class TemporalMCPClient:
     A non-None ``factory_argument`` selects a fresh worker-side client for every
     Activity. The argument is recorded in workflow history and must not contain
     secrets.
+
+    A ``NexusService`` registration delegates tool discovery and calls directly
+    to ``NexusMCPClient`` in the workflow. It supports the same tool-list cache,
+    but refuses Activity options, factory arguments, request metadata, prompts
+    and resources. Construct one client per workflow execution.
 
     This class intentionally does not inherit from ``mcp.Client`` or
     ``mcp.ClientSession``. It exposes the request/response operations that can
@@ -73,10 +83,31 @@ class TemporalMCPClient:
         self._cache_tools_list = cache_tools_list
         self._tools: ListToolsResult | None = None
         self._factory_argument = factory_argument
+        self._explicit_activity_config = bool(activity_config)
+        self._nexus: NexusMCPClient | None = None
+
+    def _nexus_client(self) -> "NexusMCPClient | None":
+        if self._nexus is not None:
+            return self._nexus
+        registration = workflow.extern_functions().get(_registration_key(self._name))
+        destination = registration() if registration else None
+        if destination is None:
+            return None
+        if self._explicit_activity_config or self._factory_argument is not None:
+            raise ApplicationError(
+                f"Nexus MCP client {self._name!r} does not support activity_config "
+                "or factory_argument",
+                type="MCPUnsupportedOption",
+                non_retryable=True,
+            )
+        from temporalio.nexusmcp.workflow import NexusMCPClient
+
+        self._nexus = NexusMCPClient(**destination)
+        return self._nexus
 
     @property
     def name(self) -> str:
-        """Return the registered worker-side client name."""
+        """Return the registered MCP client name."""
         return self._name
 
     @property
@@ -90,6 +121,12 @@ class TemporalMCPClient:
     async def _execute(
         self, operation: str, request: _MCPRequest, result_type: Any
     ) -> Any:
+        if self._nexus_client() is not None:
+            raise ApplicationError(
+                f"Nexus MCP clients do not support {operation}; only tools are supported",
+                type="MCPUnsupportedOperation",
+                non_retryable=True,
+            )
         return await workflow.execute_activity(
             _activity_name(self._name, operation),
             dataclasses.asdict(request),
@@ -98,11 +135,15 @@ class TemporalMCPClient:
         )
 
     async def list_tools(self) -> ListToolsResult:
-        """List all tools in one Activity, following every pagination cursor."""
+        """List tools through the registered transport, caching when configured."""
         if self._cache_tools_list and self._tools is not None:
             return self._tools
-        value = await self._execute("list-tools", self._request(), dict[str, Any])
-        tools = ListToolsResult.model_validate(value)
+        nexus = self._nexus_client()
+        if nexus is not None:
+            tools = ListToolsResult(tools=await nexus.list_tools())
+        else:
+            value = await self._execute("list-tools", self._request(), dict[str, Any])
+            tools = ListToolsResult.model_validate(value)
         if self._cache_tools_list:
             self._tools = tools
         return tools
@@ -119,6 +160,15 @@ class TemporalMCPClient:
         ``meta`` is the only request metadata carried by this client, because
         ``call_tool`` is the only operation with a caller that supplies it.
         """
+        nexus = self._nexus_client()
+        if nexus is not None:
+            if meta is not None:
+                raise ApplicationError(
+                    "Nexus MCP clients do not support request metadata",
+                    type="MCPUnsupportedOption",
+                    non_retryable=True,
+                )
+            return await nexus.call_tool(name, arguments)
         request = _CallToolRequest(
             factory_argument=self._factory_argument,
             meta=meta,
