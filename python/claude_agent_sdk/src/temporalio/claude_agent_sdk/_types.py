@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol, TypedDict
 
 from claude_agent_sdk import Transport
+
 from temporalio import workflow
 
 Output = dict[str, Any]

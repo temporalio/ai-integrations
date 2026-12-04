@@ -7,9 +7,8 @@ import logging
 from typing import Any
 
 from claude_agent_sdk import Transport
-from temporalio import activity
-from temporalio.exceptions import ApplicationError
 
+from temporalio import activity
 from temporalio.claude_agent_sdk._constants import (
     CLOSE,
     CONNECT,
@@ -28,6 +27,7 @@ from temporalio.claude_agent_sdk._types import (
     ReadActivityInput,
     WriteActivityInput,
 )
+from temporalio.exceptions import ApplicationError
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +42,7 @@ class TemporalTransportActivities:
         max_connections: int,
         connection_hooks: type[ConnectionHooks],
     ) -> None:
+        """Route Activities to connections started with ``connector``."""
         self.private_task_queue = private_task_queue
         self.max_connections = max_connections
         self._connector = connector
@@ -63,32 +64,39 @@ class TemporalTransportActivities:
                     non_retryable=True,
                 )
 
-            self._connections[connection_id] = _ClaudeCodeConnection(self._connector, self._connection_hooks())
+            self._connections[connection_id] = _ClaudeCodeConnection(
+                self._connector, self._connection_hooks()
+            )
             return self.private_task_queue
 
     @activity.defn(name=CONNECT)
     @auto_heartbeater
     async def connect(self, connection_id: str, request: ConnectActivityInput) -> None:
+        """Start Claude Code for the reserved connection."""
         await self._get_connection(connection_id).connect(request)
 
     @activity.defn(name=WRITE)
     @auto_heartbeater
     async def write(self, connection_id: str, request: WriteActivityInput) -> None:
+        """Write to Claude Code's stdin."""
         await self._get_connection(connection_id).write(request)
 
     @activity.defn(name=END_INPUT)
     @auto_heartbeater
     async def end_input(self, connection_id: str) -> None:
+        """Close Claude Code's stdin."""
         await self._get_connection(connection_id).end_input()
 
     @activity.defn(name=READ)
     @auto_heartbeater
     async def read(self, connection_id: str, request: ReadActivityInput) -> None:
+        """Signal each message from Claude Code to the Workflow."""
         await self._get_connection(connection_id).read(request)
 
     @activity.defn(name=CLOSE)
     @auto_heartbeater
     async def close(self, connection_id: str) -> None:
+        """Close Claude Code and release its slot."""
         connection = self._connections.get(connection_id)
         if connection is None:
             return
@@ -97,6 +105,7 @@ class TemporalTransportActivities:
         self._connections.pop(connection_id, None)
 
     async def close_all(self) -> None:
+        """Close every connection, logging each failure."""
         results = await asyncio.gather(
             *(self.close(connection_id) for connection_id in self._connections),
             return_exceptions=True,
@@ -104,12 +113,16 @@ class TemporalTransportActivities:
         for result in results:
             if isinstance(result, BaseException):
                 # Log rather than raise, so the Worker's own error isn't hidden.
-                logger.error("Failed to close a Claude Code connection.", exc_info=result)
+                logger.error(
+                    "Failed to close a Claude Code connection.", exc_info=result
+                )
 
     def _get_connection(self, connection_id: str) -> _ClaudeCodeConnection:
         connection = self._connections.get(connection_id)
         if connection is None:
-            raise ApplicationError("Claude Code connection is not reserved.", non_retryable=True)
+            raise ApplicationError(
+                "Claude Code connection is not reserved.", non_retryable=True
+            )
         return connection
 
 
@@ -142,14 +155,20 @@ class _ClaudeCodeConnection:
         """Signal each message from Claude Code to the Workflow, and fail when its output ends."""
         info = activity.info()
         if info.workflow_id is None:
-            raise ApplicationError("The read Activity must be started by a Workflow.", non_retryable=True)
+            raise ApplicationError(
+                "The read Activity must be started by a Workflow.", non_retryable=True
+            )
 
-        handle = activity.client().get_workflow_handle(info.workflow_id, run_id=info.workflow_run_id)
+        handle = activity.client().get_workflow_handle(
+            info.workflow_id, run_id=info.workflow_run_id
+        )
 
         transport = self._running_transport()
 
         async for message in transport.read_messages():
-            await asyncio.shield(self._connection_hooks.on_message(message, self._query_context))
+            await asyncio.shield(
+                self._connection_hooks.on_message(message, self._query_context)
+            )
             await handle.signal(request.signal_name, [message])
 
         raise ApplicationError("Claude Code's output ended.")
@@ -163,5 +182,7 @@ class _ClaudeCodeConnection:
 
     def _running_transport(self) -> Transport:
         if self._transport is None:
-            raise ApplicationError("No Claude Code connection established.", non_retryable=True)
+            raise ApplicationError(
+                "No Claude Code connection established.", non_retryable=True
+            )
         return self._transport

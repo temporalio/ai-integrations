@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from datetime import timedelta
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from datetime import timedelta
 from typing import Any
 
 from claude_agent_sdk import ClaudeAgentOptions, Transport
@@ -17,9 +17,8 @@ from claude_agent_sdk._internal.transport.subprocess_cli import (
     SubprocessCLITransport,
 )
 from claude_agent_sdk.types import _configure_can_use_tool
-from temporalio import workflow
-from temporalio.exceptions import ActivityError, ApplicationError, CancelledError, TimeoutError, TimeoutType
 
+from temporalio import workflow
 from temporalio.claude_agent_sdk._constants import (
     CLOSE,
     CLOSE_OPTIONS,
@@ -43,6 +42,13 @@ from temporalio.claude_agent_sdk._types import (
     TransportActivityOptions,
     TransportHooks,
     WriteActivityInput,
+)
+from temporalio.exceptions import (
+    ActivityError,
+    ApplicationError,
+    CancelledError,
+    TimeoutError,
+    TimeoutType,
 )
 
 
@@ -130,7 +136,10 @@ class TemporalTransport(Transport):
                     **self._activity_options.get("reserve", {}),
                 }
                 self._task_queue = await workflow.execute_activity(
-                    RESERVE_PRIVATE_TASK_QUEUE, self._connection_id, result_type=str, **queue_options
+                    RESERVE_PRIVATE_TASK_QUEUE,
+                    self._connection_id,
+                    result_type=str,
+                    **queue_options,
                 )
                 assert self._task_queue is not None
 
@@ -142,7 +151,9 @@ class TemporalTransport(Transport):
                     "task_queue": self._task_queue,
                 }
                 await workflow.execute_activity(
-                    CONNECT, args=[self._connection_id, self._connect_input()], **options
+                    CONNECT,
+                    args=[self._connection_id, self._connect_input()],
+                    **options,
                 )
 
                 self._connected = True
@@ -166,7 +177,9 @@ class TemporalTransport(Transport):
     async def write(self, data: str) -> None:
         """Send the Claude Agent SDK's prompts, requests, and answers to the CLI."""
         if not self._connected or not self._task_queue:
-            raise ApplicationError("A connection to a Claude Code process must be established before writing.")
+            raise ApplicationError(
+                "A connection to a Claude Code process must be established before writing."
+            )
 
         async with self._write_lock:
             message = json.loads(data)
@@ -193,7 +206,12 @@ class TemporalTransport(Transport):
             try:
                 await workflow.execute_activity(
                     WRITE,
-                    args=[self._connection_id, WriteActivityInput(text=data, query_context=self._query_context)],
+                    args=[
+                        self._connection_id,
+                        WriteActivityInput(
+                            text=data, query_context=self._query_context
+                        ),
+                    ],
                     **options,
                 )
             except ActivityError:
@@ -201,12 +219,16 @@ class TemporalTransport(Transport):
                     raise
                 # The Claude Agent SDK doesn't handle errors raised while writing a control
                 # response, so catch it here to avoid an uncaught error.
-                workflow.logger.warning("Dropped an answer to Claude Code: its connection is unreachable.")
+                workflow.logger.warning(
+                    "Dropped an answer to Claude Code: its connection is unreachable."
+                )
 
     async def read_messages(self) -> AsyncIterator[dict[str, Any]]:
         """Yield messages from Claude Code as they arrive."""
         if not self._connected or not self._task_queue:
-            raise ApplicationError("A connection to a Claude Code process must be established before reading.")
+            raise ApplicationError(
+                "A connection to a Claude Code process must be established before reading."
+            )
 
         signal_name = f"{READ}-{self._connection_id}"
         workflow.set_signal_handler(signal_name, self._receive_output)
@@ -217,7 +239,9 @@ class TemporalTransport(Transport):
             "task_queue": self._task_queue,
         }
         read = workflow.start_activity(
-            READ, args=[self._connection_id, ReadActivityInput(signal_name=signal_name)], **read_options
+            READ,
+            args=[self._connection_id, ReadActivityInput(signal_name=signal_name)],
+            **read_options,
         )
 
         while True:
@@ -274,7 +298,10 @@ class TemporalTransport(Transport):
             await workflow.execute_activity(CLOSE, self._connection_id, **options)
             await self._hooks.after_close(self._task_queue)
         except ActivityError as e:
-            if isinstance(e.cause, TimeoutError) and e.cause.type == TimeoutType.SCHEDULE_TO_START:
+            if (
+                isinstance(e.cause, TimeoutError)
+                and e.cause.type == TimeoutType.SCHEDULE_TO_START
+            ):
                 workflow.logger.warning("The dedicated Worker is no longer available.")
             else:
                 raise
@@ -284,6 +311,7 @@ class TemporalTransport(Transport):
         self._connected = False
 
     async def after_turn(self) -> None:
+        """Run the ``after_turn`` hook after a successful turn."""
         if self._task_queue:
             await self._hooks.after_turn(self._task_queue)
 

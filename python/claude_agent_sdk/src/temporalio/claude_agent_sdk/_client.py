@@ -3,9 +3,18 @@
 import dataclasses
 from collections.abc import AsyncIterable, AsyncIterator
 from typing import Any
-from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, Message, ResultMessage
+
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    ClaudeSDKClient,
+    Message,
+    ResultMessage,
+)
+
 from temporalio.claude_agent_sdk._transport import TemporalTransport
 from temporalio.exceptions import ActivityError, ApplicationError
+
 
 class TemporalClaudeSDKClient(ClaudeSDKClient):
     """A ``ClaudeSDKClient`` that reconnects and repeats the turn when Claude Code is lost."""
@@ -35,16 +44,25 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
     ) -> None:
         """Start Claude Code after the last finished turn, retrying if it fails to start."""
         # Resume after the last finished turn, or start a new session if none finished.
-        self.options = dataclasses.replace(self.options, resume=self._session_id, resume_session_at=self._reply_id)
+        self.options = dataclasses.replace(
+            self.options, resume=self._session_id, resume_session_at=self._reply_id
+        )
         self._temporal_transport.set_options(self.options)
         await super().connect(prompt)
 
     async def query(
-        self, prompt: str | AsyncIterable[dict[str, Any]], session_id: str = "default", *, query_context: Any = None
+        self,
+        prompt: str | AsyncIterable[dict[str, Any]],
+        session_id: str = "default",
+        *,
+        query_context: Any = None,
     ) -> None:
         """Send a prompt, reconnecting and sending it again if Claude Code is lost."""
         if not isinstance(prompt, str):
-            raise ApplicationError("Streamed prompts are not currently supported. Pass the prompt as a string.", non_retryable=True)
+            raise ApplicationError(
+                "Streamed prompts are not currently supported. Pass the prompt as a string.",
+                non_retryable=True,
+            )
 
         self._prompt = prompt  # Sent again if Claude Code is lost before the result
         self._temporal_transport.set_query_context(query_context)
@@ -63,7 +81,10 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         while True:
             try:
                 async for message in super().receive_messages():
-                    if isinstance(message, AssistantMessage) and message.parent_tool_use_id is None:
+                    if (
+                        isinstance(message, AssistantMessage)
+                        and message.parent_tool_use_id is None
+                    ):
                         reply_id = message.uuid
                     elif isinstance(message, ResultMessage):
                         self._session_id = message.session_id

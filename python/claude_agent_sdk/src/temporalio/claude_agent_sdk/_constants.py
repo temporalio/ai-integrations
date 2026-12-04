@@ -43,14 +43,14 @@ CONNECT_OPTIONS: Final[workflow.ActivityConfig] = {
     "heartbeat_timeout": timedelta(seconds=10),
     "start_to_close_timeout": timedelta(minutes=5),
     "schedule_to_start_timeout": timedelta(seconds=10),
-    "retry_policy": RetryPolicy(maximum_attempts=3)
+    "retry_policy": RetryPolicy(maximum_attempts=3),
 }
 
 WRITE_OPTIONS: Final[workflow.ActivityConfig] = {
     "start_to_close_timeout": timedelta(minutes=5),
     "heartbeat_timeout": timedelta(seconds=10),
     "schedule_to_start_timeout": timedelta(seconds=10),
-    "retry_policy": RetryPolicy(maximum_attempts=3)
+    "retry_policy": RetryPolicy(maximum_attempts=3),
 }
 
 READ_OPTIONS: Final[workflow.ActivityConfig] = {
@@ -66,7 +66,7 @@ END_INPUT_OPTIONS: Final[workflow.ActivityConfig] = {
     "heartbeat_timeout": timedelta(seconds=10),
     "start_to_close_timeout": timedelta(minutes=5),
     "schedule_to_start_timeout": timedelta(seconds=10),
-    "retry_policy": RetryPolicy(maximum_attempts=3)
+    "retry_policy": RetryPolicy(maximum_attempts=3),
 }
 
 CLOSE_OPTIONS: Final[workflow.ActivityConfig] = {
@@ -74,5 +74,5 @@ CLOSE_OPTIONS: Final[workflow.ActivityConfig] = {
     "heartbeat_timeout": timedelta(seconds=10),
     "start_to_close_timeout": timedelta(minutes=5),
     "schedule_to_start_timeout": timedelta(seconds=10),
-    "retry_policy": RetryPolicy(maximum_attempts=3)
+    "retry_policy": RetryPolicy(maximum_attempts=3),
 }

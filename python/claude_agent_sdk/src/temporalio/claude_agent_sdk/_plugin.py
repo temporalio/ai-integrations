@@ -10,14 +10,13 @@ from collections.abc import Awaitable, Callable, Sequence
 from types import MethodType
 from typing import Any
 
-from temporalio.plugin import SimplePlugin
-from temporalio.worker import Worker, WorkerConfig, WorkflowRunner
-from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
-
 from temporalio.claude_agent_sdk._activities import TemporalTransportActivities
 from temporalio.claude_agent_sdk._constants import DEFAULT_MAX_CONNECTIONS
 from temporalio.claude_agent_sdk._subprocess import SubprocessConnector
 from temporalio.claude_agent_sdk._types import ConnectionHooks, Connector
+from temporalio.plugin import SimplePlugin
+from temporalio.worker import Worker, WorkerConfig, WorkflowRunner
+from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
 
 class ClaudeAgentSDKPlugin(SimplePlugin):
@@ -61,7 +60,9 @@ class ClaudeAgentSDKPlugin(SimplePlugin):
         self._hook_activities = hook_activities
         self._connector = connector if connector is not None else SubprocessConnector()
         self._max_connections = max_connections
-        self._connection_hooks: type[ConnectionHooks] = connection_hooks or ConnectionHooks
+        self._connection_hooks: type[ConnectionHooks] = (
+            connection_hooks or ConnectionHooks
+        )
 
         def workflow_runner(runner: WorkflowRunner | None) -> WorkflowRunner:
             if runner is None:
@@ -101,7 +102,10 @@ class ClaudeAgentSDKPlugin(SimplePlugin):
         """Register the task queue reservation Activity on the application Worker Entity."""
         if _get_private_worker_entity_activities(config) is None:
             activities = TemporalTransportActivities(
-                self._connector, f"claude-agent-sdk-{uuid.uuid4()}", self._max_connections, self._connection_hooks
+                self._connector,
+                f"claude-agent-sdk-{uuid.uuid4()}",
+                self._max_connections,
+                self._connection_hooks,
             )
             config["activities"] = [
                 *config.get("activities", []),
@@ -134,8 +138,9 @@ class ClaudeAgentSDKPlugin(SimplePlugin):
             async with Worker(
                 worker.client,
                 task_queue=activities.private_task_queue,
-                max_concurrent_activities=activities.max_connections * len(transport_activities),
-                activities=[*transport_activities, *self._hook_activities],
+                max_concurrent_activities=activities.max_connections
+                * len(transport_activities),
+                activities=[*transport_activities, *self._hook_activities],  # type: ignore[list-item]
                 interceptors=config.get("interceptors", []),
             ):
                 await super().run_worker(worker, next)
@@ -147,6 +152,8 @@ def _get_private_worker_entity_activities(
     config: WorkerConfig,
 ) -> TemporalTransportActivities | None:
     for activity in config.get("activities", ()):
-        if isinstance(activity, MethodType) and isinstance(activity.__self__, TemporalTransportActivities):
+        if isinstance(activity, MethodType) and isinstance(
+            activity.__self__, TemporalTransportActivities
+        ):
             return activity.__self__
     return None

@@ -15,7 +15,7 @@ class SubprocessConnector:
 
     def __init__(self, *, stderr: Callable[[str], None] | None = None) -> None:
         """Optionally log Claude Code's stderr output on the Worker."""
-        self._stderr = stderr # https://code.claude.com/docs/en/agent-sdk/troubleshooting#processerror-command-failed-with-exit-code
+        self._stderr = stderr  # https://code.claude.com/docs/en/agent-sdk/troubleshooting#processerror-command-failed-with-exit-code
 
     async def connect(self, request: ConnectActivityInput) -> Transport:
         """Start Claude Code."""
@@ -29,7 +29,7 @@ class SubprocessConnector:
         )
         transport = SubprocessCLITransport(prompt="", options=options)
         # Run the command line the Workflow built, in place of one built from these options.
-        transport._build_command = lambda: [str(transport._cli_path), *request.args]
+        transport._build_command = lambda: [str(transport._cli_path), *request.args]  # type: ignore[method-assign]
 
         await transport.connect()
         return transport
