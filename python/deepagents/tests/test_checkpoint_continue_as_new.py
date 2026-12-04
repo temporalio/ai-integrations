@@ -17,6 +17,7 @@ from temporalio.deepagents import (
     DeepAgentsWorkflowError,
     run_deep_agent,
 )
+from temporalio.deepagents._checkpoint import SNAPSHOT_KEY
 from temporalio.deepagents.testing import mock_model_provider
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
@@ -458,7 +459,7 @@ async def test_caller_breakpoint_is_not_automatically_resumed(
 async def test_incompatible_checkpoint_is_rejected(
     snapshot: dict, message: str
 ) -> None:
-    from temporalio.deepagents._checkpoint import SNAPSHOT_KEY, run
+    from temporalio.deepagents._checkpoint import run
     from temporalio.deepagents.testing import FakeModel
 
     agent = create_deep_agent(name="test-agent", model=FakeModel(["unused"]))
