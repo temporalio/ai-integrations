@@ -721,9 +721,14 @@ def temporal_mcp_server(
     """Create a durable MCP v2 server proxy for an OpenAI agent in a workflow.
 
     MCP operations execute as Activities using the server factory registered as
-    ``OpenAIAgentsPlugin(mcp_servers={name: factory})``. The tool list is cached
-    in workflow state by default. Set ``cache_tools_list=False`` to list tools on
-    every OpenAI Agents turn.
+    ``OpenAIAgentsPlugin(mcp_servers={name: factory})``.
+
+    To connect the plugin to a Nexus-backed MCP server, use:
+    ``OpenAIAgentsPlugin(mcp_servers={name: NexusService(service=svc, endpoint=endpoint)})``
+    which will use Nexus operations to call tools at a service called ``svc`` at ``endpoint``.
+
+    The tool list is cached in workflow state by default. Set ``cache_tools_list=False``
+    to list tools on every OpenAI Agents turn.
 
     .. warning::
         Do not pass secrets, credentials, or API keys through ``factory_argument``. It is an
