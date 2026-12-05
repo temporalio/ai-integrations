@@ -18,7 +18,7 @@ from typing import (
     get_type_hints,
 )
 
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import AIMessageChunk, BaseMessage
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command, Interrupt, Send, TimeoutPolicy
 from pydantic import BaseModel
@@ -357,15 +357,21 @@ def wrap_activity(
     context_schema: type[Any] | None = None,
     context_schemas: dict[str, type[Any]] | None = None,
     value_types: ValueTypes | None = None,
-    streaming_topic: str | None = None,
+    stream_writer_topic: str | None = None,
+    stream_events_topic: str | None = None,
     streaming_batch_interval: timedelta = timedelta(milliseconds=100),
 ) -> Callable[[ActivityInput], Awaitable[ActivityOutput]]:
     """Wrap a function as a Temporal activity that handles LangGraph config and interrupts."""
+    from langchain_core.runnables import RunnableLambda
+
     accepts_runtime = "runtime" in signature(func).parameters
     known = value_types if value_types is not None else ValueTypes()
 
     async def wrapper(input: ActivityInput) -> ActivityOutput:
-        async def run(stream_writer: Callable[[Any], None] | None) -> ActivityOutput:
+        async def run(
+            stream_writer: Callable[[Any], None] | None,
+            event_writer: Callable[[Any], None] | None = None,
+        ) -> ActivityOutput:
             # Sync funcs run on a thread (so the loop keeps flushing the
             # stream client mid-execution); marshal writer calls back to
             # the loop thread because the client's flush event is an
@@ -401,11 +407,34 @@ def wrap_activity(
             if accepts_runtime:
                 kwargs["runtime"] = runtime
 
-            try:
+            async def invoke() -> Any:
                 if iscoroutinefunction(func):
-                    result = await func(*args, **kwargs)
+                    return await func(*args, **kwargs)
+                return await asyncio.to_thread(func, *args, **kwargs)
+
+            try:
+                if event_writer is None:
+                    result = await invoke()
                 else:
-                    result = await asyncio.to_thread(func, *args, **kwargs)
+                    result = None
+
+                    async def invoke_with_events(_: None) -> Any:
+                        nonlocal result
+                        result = await invoke()
+                        return result
+
+                    async for event in RunnableLambda(
+                        invoke_with_events
+                    ).astream_events(
+                        None,
+                        version="v2",
+                        include_types=["chat_model", "tool"],
+                    ):
+                        item = {"event": event["event"], "name": event["name"]}
+                        chunk = event["data"].get("chunk")
+                        if isinstance(chunk, AIMessageChunk) and chunk.text:
+                            item["text"] = chunk.text
+                        event_writer(item)
                 # A top-level Command keeps its own field for older Workflows.
                 output = (
                     {"langgraph_command": _command_to_payload(result)}
@@ -418,13 +447,23 @@ def wrap_activity(
             except GraphInterrupt as e:
                 return ActivityOutput(langgraph_interrupts=e.args[0])
 
-        if streaming_topic is None:
+        if stream_writer_topic is None and stream_events_topic is None:
             return await run(stream_writer=None)
         async with WorkflowStreamClient.from_within_activity(
             batch_interval=streaming_batch_interval,
         ) as client:
-            topic = client.topic(streaming_topic)
-            return await run(stream_writer=topic.publish)
+            return await run(
+                stream_writer=(
+                    client.topic(stream_writer_topic).publish
+                    if stream_writer_topic is not None
+                    else None
+                ),
+                event_writer=(
+                    client.topic(stream_events_topic).publish
+                    if stream_events_topic is not None
+                    else None
+                ),
+            )
 
     return wrapper
 
