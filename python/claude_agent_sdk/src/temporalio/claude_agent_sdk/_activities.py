@@ -136,6 +136,7 @@ class _ClaudeCodeConnection:
         self._transport: Transport | None = None
         self._query_context: Any = None
         self._input_ended = False
+        self._closing = False
 
     async def connect(self, request: ConnectActivityInput) -> None:
         """Start Claude Code for the reservation."""
@@ -167,14 +168,20 @@ class _ClaudeCodeConnection:
 
         transport = self._running_transport()
 
-        async for message in transport.read_messages():
-            # TODO: Remove the shield once https://github.com/temporalio/sdk-python/pull/2214 is released.
-            await asyncio.shield(
-                self._connection_hooks.on_message(message, self._query_context)
-            )
-            await handle.signal(request.signal_name, [message])
+        try:
+            async for message in transport.read_messages():
+                # TODO: Remove the shield once https://github.com/temporalio/sdk-python/pull/2214 is released.
+                await asyncio.shield(
+                    self._connection_hooks.on_message(message, self._query_context)
+                )
+                await handle.signal(request.signal_name, [message])
+        except Exception:
+            if self._closing:
+                return
 
-        if self._input_ended:
+            raise
+
+        if self._input_ended or self._closing:
             return
 
         raise ApplicationError("Claude Code's output ended.")
@@ -183,7 +190,7 @@ class _ClaudeCodeConnection:
         """Close the process if it has started."""
         async with self._close_lock:
             if self._transport is not None:
-                self._input_ended = True
+                self._closing = True
                 await self._transport.close()
                 self._transport = None
 

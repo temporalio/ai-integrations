@@ -113,6 +113,21 @@ async def test_closing_a_connection_ends_its_read(cli: LocalCli) -> None:
     await read
 
 
+async def test_closing_a_connection_ends_its_read_when_claude_code_must_be_stopped(
+    cli: LocalCli,
+) -> None:
+    run = ActivityEnvironment(client=create_autospec(Client, instance=True)).run
+    connection = activities()
+    await run(connection.reserve_private_task_queue, "a")
+    await run(connection.connect, "a", request(cli, "exec sleep 60"))
+    read = asyncio.ensure_future(run(connection.read, "a", ReadActivityInput("read")))
+    await asyncio.sleep(0.5)
+
+    await run(connection.close, "a")
+
+    await read
+
+
 async def test_an_activity_for_a_connection_never_reserved_fails_for_good() -> None:
     with pytest.raises(ApplicationError) as raised:
         await ActivityEnvironment().run(activities().end_input, "missing")
