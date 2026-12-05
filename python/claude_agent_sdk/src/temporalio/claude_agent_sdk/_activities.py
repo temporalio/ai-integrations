@@ -151,8 +151,9 @@ class _ClaudeCodeConnection:
 
     async def end_input(self) -> None:
         """Close Claude Code's stdin."""
-        await self._running_transport().end_input()
+        transport = self._running_transport()
         self._input_ended = True
+        await transport.end_input()
 
     async def read(self, request: ReadActivityInput) -> None:
         """Signal each message from Claude Code to the Workflow, and fail if Claude Code exits while its input is still open."""

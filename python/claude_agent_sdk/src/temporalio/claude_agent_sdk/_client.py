@@ -34,6 +34,12 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         """
         options = options if options is not None else ClaudeAgentOptions()
 
+        if "no-session-persistence" in options.extra_args:
+            raise ApplicationError(
+                "no-session-persistence is not supported: recovery resumes from the session's transcript.",
+                non_retryable=True,
+            )
+
         self._session_id = options.resume
         self._reply_id = options.resume_session_at
         self._prompt: str | None = None
@@ -138,12 +144,14 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
                         self._reply_id = reply_id or self._reply_id
 
                         # The session now exists, so a reconnect only resumes it. Clear the flags
-                        # that start a new session, fork one, or continue the latest one.
+                        # that start a new session, fork one, continue the latest one, or guard the
+                        # first resume.
                         self.options = dataclasses.replace(
                             self.options,
                             session_id=None,
                             fork_session=False,
                             continue_conversation=False,
+                            resume_drops_turn=None,
                         )
 
                         self._prompt = None

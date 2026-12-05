@@ -26,6 +26,7 @@ from temporalio.claude_agent_sdk import (
     ConnectionHooks,
     Output,
     SubprocessConnector,
+    TemporalClaudeSDKClient,
     TemporalTransport,
 )
 from temporalio.client import Client, WorkflowFailureError
@@ -123,6 +124,13 @@ def test_stderr_goes_to_the_connector_not_the_options() -> None:
     options = ClaudeAgentOptions(stderr=print)
     with pytest.raises(ValueError, match="connector"):
         TemporalTransport(options)
+
+
+def test_the_recovering_client_rejects_no_session_persistence() -> None:
+    options = ClaudeAgentOptions(extra_args={"no-session-persistence": None})
+
+    with pytest.raises(ApplicationError, match="no-session-persistence"):
+        TemporalClaudeSDKClient(options)
 
 
 def test_settings_are_json_not_a_file_path() -> None:
