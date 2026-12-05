@@ -14,8 +14,8 @@ from typing import Any
 import pytest
 from claude_agent_sdk import (
     ClaudeAgentOptions,
-    CLINotFoundError,
     ClaudeSDKError,
+    CLINotFoundError,
     Transport,
 )
 
