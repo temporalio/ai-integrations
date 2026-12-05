@@ -43,7 +43,7 @@ class TransportHooks(TypedDict, total=False):
     on_message: Callable[[str], Awaitable[None]]
     """Runs before the Claude Agent SDK receives each message from Claude Code, given the reserved private Task Queue."""
     after_turn: Callable[[str], Awaitable[None]]
-    """Runs after each successful turn, given the reserved private Task Queue (for example, to upload files to S3)."""
+    """Runs after each turn, given the reserved private Task Queue (for example, to upload files to S3)."""
     after_close: Callable[[str], Awaitable[None]]
     """Runs after the close Activity succeeds, given the private Task Queue that was reserved. It does not run if the dedicated Worker is gone."""
 

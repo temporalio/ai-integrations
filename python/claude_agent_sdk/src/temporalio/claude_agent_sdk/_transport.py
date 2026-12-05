@@ -312,7 +312,7 @@ class TemporalTransport(Transport):
         self._connected = False
 
     async def after_turn(self) -> None:
-        """Run the ``after_turn`` hook after a successful turn."""
+        """Run the ``after_turn`` hook after each turn."""
         if self._task_queue:
             await self._hooks.after_turn(self._task_queue)
 
