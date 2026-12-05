@@ -524,6 +524,7 @@ async def test_a_workflow_reset_to_its_start_runs_a_new_claude_code(
     assert len(harness.cli_pids()) == 2
 
 
+@pytest.mark.timeout(120)
 async def test_a_workflow_reset_after_its_claude_code_closed_starts_a_new_one(
     harness: Harness,
 ) -> None:

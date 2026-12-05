@@ -54,7 +54,7 @@ class ConnectionHooks:
     The plugin creates one for each Claude Code connection, and calls it in that connection's Activities.
     """
 
-    async def on_message(self, message: Output, query_context: Any) -> None:
+    async def on_message(self, message: Output, query_context: Any) -> None:  # pyright: ignore[reportUnusedParameter]
         """Run for each message from Claude Code, with the context of the query in progress, before the read Activity signals it to the Workflow."""
 
 

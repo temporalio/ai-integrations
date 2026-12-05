@@ -52,7 +52,7 @@ from temporalio.exceptions import (
 )
 
 
-async def _no_hook(task_queue: str) -> None:
+async def _no_hook(task_queue: str) -> None:  # pyright: ignore[reportUnusedParameter]
     """Do nothing. Stands in for each hook the caller doesn't pass."""
 
 
