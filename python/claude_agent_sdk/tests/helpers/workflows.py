@@ -59,6 +59,7 @@ class Chat:
     close_after: float = 0
     """Seconds to wait after the last turn before closing, so the next read is running."""
     recover: bool = False
+    session_id: str | None = None
     """Chat through a :class:`TemporalClaudeSDKClient`, which repeats a turn Claude Code was lost in."""
 
 
@@ -89,6 +90,7 @@ class ChatWorkflow:
             tools=chat.tools,
             hooks=hooks,
             mcp_servers={"app": self.app_server()} if chat.sdk_tools else {},
+            session_id=chat.session_id,
         )
         if chat.recover:
             client: sdk.ClaudeSDKClient = TemporalClaudeSDKClient(options)

@@ -9,9 +9,11 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
     Message,
+    PermissionMode,
     ResultMessage,
 )
 
+from temporalio.claude_agent_sdk._constants import MAX_WORKER_CONNECT_ATTEMPTS
 from temporalio.claude_agent_sdk._transport import TemporalTransport
 from temporalio.exceptions import ActivityError, ApplicationError
 
@@ -57,7 +59,15 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
             self.options, resume=self._session_id, resume_session_at=self._reply_id
         )
         self._temporal_transport.set_options(self.options)
-        await super().connect(prompt)
+
+        # Catch Worker errors that occur after Transport.connect, such as during the SDK's initialize handshake.
+        for attempt in range(MAX_WORKER_CONNECT_ATTEMPTS):
+            try:
+                await super().connect(prompt)
+                return
+            except ActivityError:
+                if attempt == MAX_WORKER_CONNECT_ATTEMPTS - 1:
+                    raise
 
     async def query(
         self,
@@ -84,6 +94,16 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
                 await self.disconnect()
                 await self.connect()
 
+    async def set_permission_mode(self, mode: PermissionMode) -> None:
+        """Change the permission mode, and start Claude Code with it if it is lost."""
+        await super().set_permission_mode(mode)
+        self.options = dataclasses.replace(self.options, permission_mode=mode)
+
+    async def set_model(self, model: str | None = None) -> None:
+        """Change the model, and start Claude Code with it if it is lost."""
+        await super().set_model(model)
+        self.options = dataclasses.replace(self.options, model=model)
+
     async def receive_messages(self) -> AsyncIterator[Message]:
         """Yield Claude Code's messages, reconnecting and repeating the turn if Claude Code is lost."""
         reply_id = None  # The latest top-level reply of the turn in progress
@@ -98,6 +118,16 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
                     elif isinstance(message, ResultMessage):
                         self._session_id = message.session_id
                         self._reply_id = reply_id or self._reply_id
+
+                        # The session now exists, so a reconnect only resumes it. Clear the flags
+                        # that start a new session, fork one, or continue the latest one.
+                        self.options = dataclasses.replace(
+                            self.options,
+                            session_id=None,
+                            fork_session=False,
+                            continue_conversation=False,
+                        )
+
                         self._prompt = None
                         reply_id = None
                         await self._temporal_transport.after_turn()

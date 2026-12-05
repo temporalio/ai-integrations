@@ -10,6 +10,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from types import MethodType
 from typing import Any
 
+from claude_agent_sdk import ClaudeSDKError
+
 from temporalio.claude_agent_sdk._activities import TemporalTransportActivities
 from temporalio.claude_agent_sdk._constants import DEFAULT_MAX_CONNECTIONS
 from temporalio.claude_agent_sdk._subprocess import SubprocessConnector
@@ -89,6 +91,7 @@ class ClaudeAgentSDKPlugin(SimplePlugin):
         super().__init__(
             name="ClaudeAgentSDKPlugin",
             workflow_runner=workflow_runner,
+            workflow_failure_exception_types=[ClaudeSDKError],
         )
 
     def version(self) -> str:

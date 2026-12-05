@@ -15,6 +15,7 @@ import pytest
 from claude_agent_sdk import (
     ClaudeAgentOptions,
     CLINotFoundError,
+    ClaudeSDKError,
     Transport,
 )
 
@@ -70,6 +71,13 @@ class TransportWorkflow:
                 break
         await transport.close()
         return messages
+
+
+@workflow.defn
+class SdkErrorWorkflow:
+    @workflow.run
+    async def run(self) -> None:
+        raise ClaudeSDKError("Missing content")
 
 
 @pytest.fixture
@@ -238,6 +246,12 @@ async def test_the_plugin_can_be_registered_on_the_client(
         )
 
     assert result == [RESULT]
+
+
+async def test_an_sdk_error_in_the_workflow_fails_it(env: WorkflowEnvironment) -> None:
+    async with start_workflow(env.client, SdkErrorWorkflow) as handle:
+        with pytest.raises(WorkflowFailureError):
+            await asyncio.wait_for(handle.result(), timeout=30)
 
 
 async def test_a_worker_stopping_leaves_other_workers_claude_code_running(

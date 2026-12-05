@@ -146,7 +146,7 @@ class _LosesTheFirstPromptWrite(ActivityInboundInterceptor):
 
     async def execute_activity(self, input: ExecuteActivityInput) -> Any:
         result = await self.next.execute_activity(input)
-        is_prompt = '"type": "user"' in getattr(input.args[0], "text", "")
+        is_prompt = '"type": "user"' in getattr(input.args[-1], "text", "")
         if activity.info().activity_type == WRITE and is_prompt and not self.root.lost:
             self.root.lost = True
             raise ApplicationError("The write's result was lost")
@@ -154,13 +154,84 @@ class _LosesTheFirstPromptWrite(ActivityInboundInterceptor):
 
 
 async def test_a_prompt_whose_write_is_retried_runs_once(harness: Harness) -> None:
-    harness.interceptors = [LosesTheFirstPromptWrite()]
+    lost = LosesTheFirstPromptWrite()
+    harness.interceptors = [lost]
 
     messages = await harness.run({"hello": "Hi.", "bye": "Bye."}, ["hello", "bye"])
 
+    assert lost.lost
     # A second "hello" would run before "bye".
     assert results(messages) == [["Hi."], ["Bye."]]
     assert harness.asked == ["hello", "bye"]
+
+
+class LosesTheFirstHandshake(Interceptor):
+    def __init__(self) -> None:
+        self.lost = False
+
+    def intercept_activity(
+        self, next: ActivityInboundInterceptor
+    ) -> ActivityInboundInterceptor:
+        return _LosesTheFirstHandshake(next, self)
+
+
+class _LosesTheFirstHandshake(ActivityInboundInterceptor):
+    def __init__(
+        self, next: ActivityInboundInterceptor, root: LosesTheFirstHandshake
+    ) -> None:
+        super().__init__(next)
+        self.root = root
+
+    async def execute_activity(self, input: ExecuteActivityInput) -> Any:
+        is_write = activity.info().activity_type == WRITE
+        if is_write and not self.root.lost and '"initialize"' in input.args[1].text:
+            self.root.lost = True
+            raise ApplicationError("Claude Code's Worker is gone", non_retryable=True)
+
+        return await self.next.execute_activity(input)
+
+
+async def test_losing_claude_code_during_the_handshake_starts_it_again(
+    harness: Harness,
+) -> None:
+    lost = LosesTheFirstHandshake()
+    harness.interceptors = [lost]
+
+    messages = await harness.run({"hello": "Hi."}, ["hello"], recover=True)
+
+    assert lost.lost
+    assert results(messages) == [["Hi."]]
+    assert harness.asked == ["hello"]
+    assert len(harness.cli_pids()) == 2
+
+
+async def test_a_session_started_with_its_own_id_resumes_after_losing_claude_code(
+    harness: Harness,
+) -> None:
+    reached, release = threading.Event(), threading.Event()
+
+    def answer_after_the_crash(_: dict[str, Any]) -> str:
+        if not reached.is_set():
+            reached.set()
+            release.wait(30)
+        return "Bye."
+
+    async def crash_during_the_call() -> None:
+        await until(reached.is_set)
+        harness.kill_processes()
+        release.set()
+
+    crash = asyncio.create_task(crash_during_the_call())
+    messages = await harness.run(
+        {"hello": "Hi.", "bye": answer_after_the_crash},
+        ["hello", "bye"],
+        recover=True,
+        session_id=str(uuid.uuid4()),
+    )
+    await crash
+
+    assert results(messages) == [["Hi."], ["Bye."]]
+    assert harness.asked == ["hello", "bye", "bye"]
 
 
 async def test_a_denied_tool_does_not_run_and_the_model_reads_why(
