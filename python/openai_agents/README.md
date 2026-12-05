@@ -1142,6 +1142,79 @@ the same topic, the event can land among those events. Set
 to make the run raise only after the activity has published it, which
 keeps the event ahead of the next model call's events.
 
+## Model Calls in Background Mode
+
+⚠️ **Experimental** - This functionality is subject to change prior to General Availability.
+
+Temporal retries a model call that is interrupted by a worker crash/shutdown, a retryable
+error, or an attempt timeout. By default, the retry sends the same request again and starts a
+new response. This gets expensive at scale, especially for long-running or high-effort
+reasoning calls. To have the retry continue the original response instead, set OpenAI's
+[background mode](https://developers.openai.com/api/docs/guides/background) with
+`background=True` in `ModelSettings.extra_args` or `extra_body`.
+
+```python
+from agents import Agent, ModelSettings, Runner
+from temporalio import workflow
+
+@workflow.defn
+class ReviewAgent:
+    @workflow.run
+    async def run(self, findings: str) -> str:
+        agent = Agent(
+            name="Reviewer",
+            instructions="Review the findings and reach a conclusion.",
+            model_settings=ModelSettings(
+                # Or extra_body={"background": True}
+                extra_args={"background": True},
+                store=True,
+            ),
+        )
+        result = await Runner.run(agent, findings)
+        return result.final_output
+```
+
+Set `store=True` so that the response stays available. Without it, OpenAI can
+[delete a background response after about 10 minutes](https://developers.openai.com/api/docs/guides/your-data#v1responses),
+which fails any call that is polling it or refers to it in `previous_response_id`. Under Zero
+Data Retention, OpenAI ignores `store=True`.
+
+Set `start_to_close_timeout` (60 seconds by default) in `ModelActivityParameters` to cover the
+whole call. A longer call still finishes on a later attempt, but each timeout adds a retry
+delay and counts toward the retry policy's `maximum_attempts`.
+
+Set `schedule_to_close_timeout` (no limit by default) to cap the whole call, including retries.
+Without it, a call can potentially wait indefinitely for a response that OpenAI never
+finishes.
+
+**How it works:**
+The model activity records the response's ID in its heartbeat details and polls the response
+until it finishes. When an attempt ends early, the retry reads the ID and resumes polling, so an
+interrupted call is billed once rather than on every retry. However, the retry starts a new
+response if the original failed or was incomplete, cancelled or deleted.
+
+The activity cancels the response at OpenAI when the workflow cancels the model call, the
+workflow closes, or the last attempt times out. The activity learns of these through its
+heartbeat, so it needs a `heartbeat_timeout` (10 seconds by default). The Worker's client also
+needs permission to describe the workflow (`DescribeWorkflowExecution`) to check that no retry
+will follow.
+
+The response still runs to the end, and is billed, if no attempt is running at that moment,
+such as during a retry delay, if the last attempt's Worker crashes, or if an attempt fails with
+an error that isn't retryable.
+
+Background mode is supported only for non-streaming Responses API calls over HTTP, through the
+plugin's [default model provider](#model-providers). Streamed calls, Chat Completions, the
+websocket transport and a custom `model_provider` pass `background` to the model unchanged,
+and a retry sends the request again. With a custom `model_provider`, a non-streaming Responses
+call can also return an unfinished response with no output.
+
+A local activity (`use_local_activity=True`) waits for the response but can't record its ID,
+so when an attempt ends early, it cancels the response and the retry starts a new one.
+
+Earlier versions of the plugin return the response unfinished, with no output, so upgrade every
+Worker that runs model activities before you set `background`.
+
 ## Feature Support
 
 This integration is presently subject to certain limitations.
@@ -1183,10 +1256,11 @@ client's own retries turned off. Set them before you create the Worker.
 
 ### Model Response format
 
-| Model Response | Supported            |
-| :------------- | :------------------: |
-| Get Response   |         Yes          |
-| Streaming      | Yes (experimental)   |
+| Model Response  | Supported                         |
+| :-------------- | :-------------------------------: |
+| Get Response    |                Yes                |
+| Streaming       |        Yes (experimental)         |
+| Background mode | Yes (experimental, non-streaming) |
 
 ### Tools
 
