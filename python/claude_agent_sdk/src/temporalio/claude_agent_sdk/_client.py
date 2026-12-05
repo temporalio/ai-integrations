@@ -43,6 +43,15 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         self, prompt: str | AsyncIterable[dict[str, Any]] | None = None
     ) -> None:
         """Start Claude Code after the last finished turn, retrying if it fails to start."""
+        if prompt is not None and not isinstance(prompt, str):
+            raise ApplicationError(
+                "Streamed prompts are not currently supported. Pass the prompt as a string.",
+                non_retryable=True,
+            )
+
+        if isinstance(prompt, str):
+            self._prompt = prompt
+
         # Resume after the last finished turn, or start a new session if none finished.
         self.options = dataclasses.replace(
             self.options, resume=self._session_id, resume_session_at=self._reply_id

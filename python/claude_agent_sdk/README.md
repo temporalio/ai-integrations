@@ -2,7 +2,7 @@
 
 > Release stage: [Pre-release](https://docs.temporal.io/develop/python/integrations/claude-agent-sdk).
 
-Run Claude Code agents from Temporal Workflows with the
+Drive Claude Code agents from Temporal Workflows with the
 [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview). `TemporalTransport` carries
 Claude Code's input and output through Activities, so approvals, hooks, and custom tools run in the
 Workflow and survive Worker restarts.
@@ -15,22 +15,21 @@ uv add temporalio-claude-agent-sdk
 
 ## Usage
 
-Use the Claude Agent SDK in the Workflow as usual, and pass it a `TemporalTransport` with the same
-options as the client:
+Use the Claude Agent SDK in the Workflow as usual, with `TemporalClaudeSDKClient` in place of
+`ClaudeSDKClient`. If Claude Code or its Worker is lost, it starts Claude Code again and repeats the
+turn in progress:
 
 ```python
-from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, ResultMessage
+from claude_agent_sdk import ClaudeAgentOptions, ResultMessage
 from temporalio import workflow
-from temporalio.claude_agent_sdk import TemporalTransport
+from temporalio.claude_agent_sdk import TemporalClaudeSDKClient
 
 
 @workflow.defn
 class ReviewWorkflow:
     @workflow.run
     async def run(self) -> str:
-        options = ClaudeAgentOptions()
-        transport = TemporalTransport(options)
-        async with ClaudeSDKClient(options=options, transport=transport) as client:
+        async with TemporalClaudeSDKClient(ClaudeAgentOptions()) as client:
             await client.query("Review utils.py for bugs that would cause crashes.")
             async for message in client.receive_response():
                 if isinstance(message, ResultMessage):
@@ -51,32 +50,6 @@ worker = Worker(
     plugins=[ClaudeAgentSDKPlugin()],
 )
 ```
-
-## Recover from losing Claude Code
-
-`TemporalClaudeSDKClient` is a `ClaudeSDKClient` that survives losing Claude Code or its Worker.
-It starts Claude Code again after the last finished turn and repeats the turn in progress:
-
-```python
-from temporalio.claude_agent_sdk import TemporalClaudeSDKClient
-
-async with TemporalClaudeSDKClient(ClaudeAgentOptions()) as client:
-    await client.query("Review utils.py for bugs that would cause crashes.")
-    async for message in client.receive_response():
-        ...
-```
-
-## Worker-side hooks
-
-Claude Code's stderr goes to the connector on the Worker, not `ClaudeAgentOptions.stderr`:
-
-```python
-ClaudeAgentSDKPlugin(connector=SubprocessConnector(stderr=logger.info))
-```
-
-To act on each message from Claude Code on the Worker, such as publishing stream events to a
-Workflow Stream, subclass `ConnectionHooks` and pass it as `connection_hooks`. Its `on_message`
-gets each message with the context passed to `TemporalClaudeSDKClient.query(..., query_context=...)`.
 
 ## Documentation
 
