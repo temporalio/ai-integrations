@@ -18,7 +18,7 @@ from typing import (
     get_type_hints,
 )
 
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import AIMessageChunk, BaseMessage
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command, Interrupt, Send, TimeoutPolicy
 from pydantic import BaseModel
@@ -357,8 +357,8 @@ def wrap_activity(
     context_schema: type[Any] | None = None,
     context_schemas: dict[str, type[Any]] | None = None,
     value_types: ValueTypes | None = None,
-    streaming_topic: str | None = None,
-    streaming_events_topic: str | None = None,
+    stream_writer_topic: str | None = None,
+    stream_events_topic: str | None = None,
     streaming_batch_interval: timedelta = timedelta(milliseconds=100),
 ) -> Callable[[ActivityInput], Awaitable[ActivityOutput]]:
     """Wrap a function as a Temporal activity that handles LangGraph config and interrupts."""
@@ -432,8 +432,8 @@ def wrap_activity(
                     ):
                         item = {"event": event["event"], "name": event["name"]}
                         chunk = event["data"].get("chunk")
-                        if isinstance(text := getattr(chunk, "content", None), str):
-                            item["text"] = text
+                        if isinstance(chunk, AIMessageChunk) and chunk.text:
+                            item["text"] = chunk.text
                         event_writer(item)
                 # A top-level Command keeps its own field for older Workflows.
                 output = (
@@ -447,18 +447,20 @@ def wrap_activity(
             except GraphInterrupt as e:
                 return ActivityOutput(langgraph_interrupts=e.args[0])
 
-        if streaming_topic is None and streaming_events_topic is None:
+        if stream_writer_topic is None and stream_events_topic is None:
             return await run(stream_writer=None)
         async with WorkflowStreamClient.from_within_activity(
             batch_interval=streaming_batch_interval,
         ) as client:
             return await run(
                 stream_writer=(
-                    client.topic(streaming_topic).publish if streaming_topic else None
+                    client.topic(stream_writer_topic).publish
+                    if stream_writer_topic is not None
+                    else None
                 ),
                 event_writer=(
-                    client.topic(streaming_events_topic).publish
-                    if streaming_events_topic
+                    client.topic(stream_events_topic).publish
+                    if stream_events_topic is not None
                     else None
                 ),
             )

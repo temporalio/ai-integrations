@@ -580,13 +580,17 @@ recorded in History with the Signals, as the full reply is with the Activity
 result, and middleware that edits the reply in the Workflow, such as
 `PIIMiddleware(apply_to_output=True)`, changes neither.
 
-For Activity-side model and tool events, set `streaming_events_topic="agent-events"`
-and host a `WorkflowStream()` in the Workflow. Call the graph with
-`ainvoke()` as usual and subscribe to `agent-events` using
-`WorkflowStreamClient`. Items contain an event name, a model or tool name,
-and text for textual model chunks. The events topic is separate from
-`streaming_topic`, which keeps its existing payload format.
+For Activity-side model and tool events, set `stream_events_topic="agent-events"`
+on `DeepAgentsPlugin` and construct `WorkflowStream()` in the Workflow. Call the
+agent normally with `ainvoke()` and subscribe with `WorkflowStreamClient`. Items
+contain `event` and `name` fields, plus `text` on textual model chunks. Model and
+tool inputs and tool results are omitted. Text chunks are recorded in Workflow
+History through stream Signals. Enable this only where those chunks are safe
+to record.
 
+`streaming_topic` continues to carry serialized message chunks from the
+existing explicit model-streaming path. Set both options to the same topic
+name to receive both kinds of payloads. Activity retries can publish duplicates.
 
 ## Continue-as-new: what carries and what does not
 

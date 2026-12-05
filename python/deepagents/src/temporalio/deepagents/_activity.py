@@ -348,7 +348,7 @@ class DeepAgentActivities:
         *,
         model_provider: Callable[[str], Any] | None = None,
         backends: Mapping[str, Callable[..., Any]] | None = None,
-        streaming_events_topic: str | None = None,
+        stream_events_topic: str | None = None,
         streaming_batch_interval: timedelta = timedelta(milliseconds=100),
     ) -> None:
         """Store worker-side model and backend factories and streaming settings."""
@@ -358,7 +358,7 @@ class DeepAgentActivities:
             for name, factory in (backends or {}).items()
         }
         self._streaming_batch_interval = streaming_batch_interval
-        self._streaming_events_topic = streaming_events_topic
+        self._stream_events_topic = stream_events_topic
 
     def _build_bound_model(self, input: ModelActivityInput) -> Any:
         model = self._model_provider(input.model_name)
@@ -373,31 +373,32 @@ class DeepAgentActivities:
         return model
 
     async def _invoke_with_events(self, runnable: Any, value: Any, config: Any) -> Any:
-        if self._streaming_events_topic is None:
+        if self._stream_events_topic is None:
             return await runnable.ainvoke(value, config=config)
 
-        from langchain_core.runnables import RunnableLambda
+        from langchain_core.messages import AIMessageChunk
+        from langchain_core.runnables import RunnableConfig, RunnableLambda
 
         from temporalio.contrib.workflow_streams import WorkflowStreamClient
 
         result: Any = None
 
-        async def invoke(_: None) -> Any:
+        async def invoke(_: None, config: RunnableConfig) -> Any:
             nonlocal result
-            result = await runnable.ainvoke(value)
+            result = await runnable.ainvoke(value, config=config)
             return result
 
         async with WorkflowStreamClient.from_within_activity(
             batch_interval=self._streaming_batch_interval,
         ) as client:
-            topic = client.topic(self._streaming_events_topic)
+            topic = client.topic(self._stream_events_topic)
             async for event in RunnableLambda(invoke).astream_events(
                 None, config=config, version="v2", include_types=["chat_model", "tool"]
             ):
                 item = {"event": event["event"], "name": event["name"]}
                 chunk = event["data"].get("chunk")
-                if isinstance(text := getattr(chunk, "content", None), str):
-                    item["text"] = text
+                if isinstance(chunk, AIMessageChunk) and chunk.text:
+                    item["text"] = chunk.text
                 topic.publish(item)
         return result
 

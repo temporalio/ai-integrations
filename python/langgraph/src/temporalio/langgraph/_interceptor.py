@@ -34,14 +34,14 @@ class LangGraphInterceptor(Interceptor):
         self,
         graphs: dict[str, StateGraph[Any, Any, Any, Any]],
         entrypoints: dict[str, Pregel[Any, Any, Any, Any]],
-        streaming_topic: str | None = None,
-        streaming_events_topic: str | None = None,
+        stream_writer_topic: str | None = None,
+        stream_events_topic: str | None = None,
     ) -> None:
         """Initialize with the graphs and entrypoints to scope to each workflow run."""
         self._graphs = graphs
         self._entrypoints = entrypoints
-        self._streaming_topic = streaming_topic
-        self._streaming_events_topic = streaming_events_topic
+        self._stream_writer_topic = stream_writer_topic
+        self._stream_events_topic = stream_events_topic
 
     def workflow_interceptor_class(
         self, input: WorkflowInterceptorClassInput
@@ -49,8 +49,8 @@ class LangGraphInterceptor(Interceptor):
         """Return the inbound interceptor class used to scope graphs per run."""
         graphs = self._graphs
         entrypoints = self._entrypoints
-        streaming_topic = self._streaming_topic
-        streaming_events_topic = self._streaming_events_topic
+        stream_writer_topic = self._stream_writer_topic
+        stream_events_topic = self._stream_events_topic
 
         class Inbound(WorkflowInboundInterceptor):
             def init(self, outbound: WorkflowOutboundInterceptor) -> None:
@@ -62,12 +62,12 @@ class LangGraphInterceptor(Interceptor):
             async def execute_workflow(self, input: ExecuteWorkflowInput) -> Any:
                 _run_langchain_sync_calls_inline(asyncio.get_running_loop())
                 if (
-                    streaming_topic is not None or streaming_events_topic is not None
+                    stream_writer_topic is not None or stream_events_topic is not None
                 ) and workflow.get_signal_handler(_PUBLISH_SIGNAL) is None:
                     raise RuntimeError(
                         f"LangGraphPlugin was configured with "
-                        f"streaming_topic={streaming_topic!r}, streaming_events_topic="
-                        f"{streaming_events_topic!r}, but workflow "
+                        f"stream_writer_topic={stream_writer_topic!r}, stream_events_topic="
+                        f"{stream_events_topic!r}, but workflow "
                         f"{workflow.info().workflow_type!r} did not register a "
                         f"WorkflowStream. Construct WorkflowStream() in the "
                         f"workflow's @workflow.init (i.e. __init__) method so "
