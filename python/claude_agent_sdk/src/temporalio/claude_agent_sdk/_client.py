@@ -37,6 +37,7 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         self._session_id = options.resume
         self._reply_id = options.resume_session_at
         self._prompt: str | None = None
+        self._mcp_servers = options.mcp_servers
 
         self._temporal_transport = TemporalTransport(options, **transport_kwargs)
         super().__init__(options, transport=self._temporal_transport)
@@ -103,6 +104,23 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         """Change the model, and start Claude Code with it if it is lost."""
         await super().set_model(model)
         self.options = dataclasses.replace(self.options, model=model)
+
+    async def toggle_mcp_server(self, server_name: str, enabled: bool) -> None:
+        """Turn an MCP server on or off, and start Claude Code that way if it is lost."""
+        await super().toggle_mcp_server(server_name, enabled)
+
+        if not isinstance(self.options.mcp_servers, dict) or not isinstance(
+            self._mcp_servers, dict
+        ):
+            return
+
+        servers = dict(self.options.mcp_servers)
+        if not enabled:
+            servers.pop(server_name, None)
+        elif server_name in self._mcp_servers:
+            servers[server_name] = self._mcp_servers[server_name]
+
+        self.options = dataclasses.replace(self.options, mcp_servers=servers)
 
     async def receive_messages(self) -> AsyncIterator[Message]:
         """Yield Claude Code's messages, reconnecting and repeating the turn if Claude Code is lost."""

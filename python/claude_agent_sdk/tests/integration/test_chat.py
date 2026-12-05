@@ -721,6 +721,39 @@ async def test_an_sdk_mcp_tool_runs_once_in_the_workflow(harness: Harness) -> No
     assert harness.asked == ["echo it", "tool_result:toolu_1"]
 
 
+async def test_an_mcp_server_turned_off_stays_off_after_losing_claude_code(
+    harness: Harness,
+) -> None:
+    reached, release = threading.Event(), threading.Event()
+    tools_seen: list[list[str]] = []
+
+    def answer_after_the_crash(request: dict[str, Any]) -> str:
+        tools_seen.append([tool["name"] for tool in request.get("tools", [])])
+        if not reached.is_set():
+            reached.set()
+            release.wait(30)
+        return "Hi."
+
+    async def crash_during_the_call() -> None:
+        await until(reached.is_set)
+        harness.kill_processes()
+        release.set()
+
+    crash = asyncio.create_task(crash_during_the_call())
+    messages = await harness.run(
+        {"hello": answer_after_the_crash},
+        ["hello"],
+        recover=True,
+        sdk_tools=True,
+        disabled_mcp_servers=["app"],
+    )
+    await crash
+
+    assert results(messages) == [["Hi."]]
+    assert len(tools_seen) == 2
+    assert all("mcp__app__echo" not in tools for tools in tools_seen)
+
+
 def background(command: str) -> dict[str, Any]:
     """Answers for "start it", which runs ``command`` in the background; its end wakes the agent."""
     return {

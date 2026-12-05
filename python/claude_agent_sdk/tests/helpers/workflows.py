@@ -60,6 +60,7 @@ class Chat:
     """Seconds to wait after the last turn before closing, so the next read is running."""
     recover: bool = False
     session_id: str | None = None
+    disabled_mcp_servers: list[str] = dataclasses.field(default_factory=list[str])
     """Chat through a :class:`TemporalClaudeSDKClient`, which repeats a turn Claude Code was lost in."""
 
 
@@ -98,6 +99,8 @@ class ChatWorkflow:
             client = sdk.ClaudeSDKClient(options, transport=TemporalTransport(options))
         async with client:
             self.client = client
+            for server in chat.disabled_mcp_servers:
+                await client.toggle_mcp_server(server, False)
             for prompt in chat.prompts:
                 await client.query(prompt)
                 await self.receive(client)
