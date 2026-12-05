@@ -1175,8 +1175,9 @@ class ReviewAgent:
 ```
 
 Set `store=True` so that the response stays available. Without it, OpenAI can
-[delete a background response after about 10 minutes](https://developers.openai.com/api/docs/guides/your-data#v1responses).
-This fails any call that is polling the response or refers to it in `previous_response_id`.
+[delete a background response after about 10 minutes](https://developers.openai.com/api/docs/guides/your-data#v1responses),
+which fails any call that is polling it or refers to it in `previous_response_id`. Under Zero
+Data Retention, OpenAI ignores `store=True`.
 
 Set `start_to_close_timeout` (60 seconds by default) in `ModelActivityParameters` to cover the
 whole call. A longer call still finishes on a later attempt, but each timeout adds a retry
@@ -1188,9 +1189,9 @@ finishes.
 
 **How it works:**
 The model activity records the response's ID in its heartbeat details and polls the response
-until it finishes. When an attempt ends early, the retry reads the ID and resumes polling; an
-interrupted call is thus billed once rather than on every retry. However, the retry starts a
-new response if the original failed or was incomplete, cancelled or deleted.
+until it finishes. When an attempt ends early, the retry reads the ID and resumes polling, so an
+interrupted call is billed once rather than on every retry. However, the retry starts a new
+response if the original failed or was incomplete, cancelled or deleted.
 
 The activity cancels the response at OpenAI when the workflow cancels the model call, the
 workflow closes, or the last attempt times out. The activity learns of these through its
@@ -1199,7 +1200,8 @@ needs permission to describe the workflow (`DescribeWorkflowExecution`) to check
 will follow.
 
 The response still runs to the end, and is billed, if no attempt is running at that moment,
-such as during a retry delay, or if the last attempt fails with an error or its Worker stops.
+such as during a retry delay, if the last attempt's Worker crashes, or if an attempt fails with
+an error that isn't retryable.
 
 Background mode is supported only for non-streaming Responses API calls over HTTP, through the
 plugin's [default model provider](#model-providers). Streamed calls, Chat Completions, the

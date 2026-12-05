@@ -13,8 +13,14 @@ import asyncio
 from collections.abc import Mapping
 from typing import Any, cast
 
-from agents import ModelSettings
-from openai import AsyncOpenAI, NotFoundError
+from agents import ModelBehaviorError, ModelSettings
+from openai import (
+    APIConnectionError,
+    AsyncOpenAI,
+    InternalServerError,
+    NotFoundError,
+    RateLimitError,
+)
 from openai.resources.responses import AsyncResponses
 from openai.types.responses import Response
 
@@ -33,6 +39,11 @@ _RUNNING = ("queued", "in_progress")
 # the longest.
 _FIRST_POLL = 1.0
 _LONGEST_POLL = 5.0
+
+# Seconds for which reads of the response may keep failing before the attempt fails too.
+# Well below the default attempt timeout of 60 s, so that an outage that lasts ends the
+# attempt with OpenAI's error, not with a timeout.
+_LONGEST_OUTAGE = 30.0
 
 # Seconds that cancelling a response, or asking the server whether a retry follows,
 # may hold up the end of the attempt.
@@ -119,30 +130,67 @@ class BackgroundResponse:
                 "finished",
                 type="OpenAIBackgroundResponseCancelled",
             )
+        if response.error is not None and _refused(response):
+            # The Agents SDK raises any failed response as this type, with only text, so
+            # the activity couldn't tell that this one is final.
+            raise ApplicationError(
+                f"Non retryable OpenAI error code: {response.error.code}",
+                type=ModelBehaviorError.__name__,
+                non_retryable=True,
+            )
         # Completed, or failed or incomplete, which the Agents SDK raises as it does
         # without background mode.
         return response
 
     async def _continue(self, reads: dict[str, Any]) -> Response | None:
-        """The recorded response, if it's still running or has completed."""
+        """The recorded response, unless only a new one can answer."""
         if self._response_id is None:
             return None
         try:
             response = await self._retrieve(self._response_id, reads)
         except NotFoundError:
             # Deleted, or another project's.
-            response = None
-        if response is not None and (
-            response.status in _RUNNING or response.status == "completed"
-        ):
-            return response
+            status: str | None = "not found"
+        else:
+            if response.status in (*_RUNNING, "completed") or _refused(response):
+                return response
+            status = response.status
         # Failed, incomplete, cancelled or gone: start a new response, as a retry
         # without background mode does.
+        activity.logger.warning(
+            "Can't continue OpenAI background response %s (%s); starting a new one",
+            self._response_id,
+            status,
+        )
         self._response_id = None
         return None
 
     async def _retrieve(self, response_id: str, reads: dict[str, Any]) -> Response:
-        return cast(Response, await self._responses.retrieve(response_id, **reads))
+        """Read the response, and read it again while OpenAI can't answer.
+
+        The response runs on meanwhile. Failing at once would use up one of the attempts
+        that the retry policy allows for the call, and after the last one the response is
+        cancelled.
+        """
+        loop = asyncio.get_running_loop()
+        # Set by the first failure, because a read can take long to fail.
+        give_up: float | None = None
+        while True:
+            try:
+                return cast(
+                    Response, await self._responses.retrieve(response_id, **reads)
+                )
+            except (APIConnectionError, InternalServerError, RateLimitError) as e:
+                if give_up is None:
+                    give_up = loop.time() + _LONGEST_OUTAGE
+                if loop.time() >= give_up:
+                    raise
+                activity.logger.warning(
+                    "Could not read OpenAI background response %s; reading it again: %s",
+                    response_id,
+                    e,
+                )
+            await asyncio.sleep(_LONGEST_POLL)
 
     async def _cancel(self, response_id: str, options: dict[str, Any]) -> None:
         try:
@@ -155,6 +203,20 @@ class BackgroundResponse:
                 response_id,
                 exc_info=True,
             )
+
+
+def _refused(response: Response) -> bool:
+    """Whether the response failed because OpenAI refuses its input.
+
+    The input is over the context window, or a policy check flagged it. OpenAI accepts
+    such a request in background mode and fails the response later. Without background
+    mode it answers with a 400, which isn't retried either.
+    """
+    return response.error is not None and cast(str, response.error.code) in (
+        # The openai package's type doesn't list this code.
+        "context_length_exceeded",
+        "invalid_prompt",
+    )
 
 
 def _recorded_response_id() -> str | None:
@@ -172,17 +234,23 @@ async def _no_attempt_continues(response_id: str) -> bool:
     """Whether no later attempt will continue the response after this one ends.
 
     That is so when the workflow asked to cancel the activity, and for a local activity,
-    which can't pass the ID on. It is also so when the server no longer knows the
-    attempt and the workflow has closed or the activity has ended, as after a cancel
-    under ``TRY_CANCEL`` or a timeout on the last attempt. Any other end, such as a
-    Worker shutdown, a timeout that a retry follows or a pause, leaves the response for
-    the attempt that follows.
+    which can't pass the ID on. It is also so when an error, a Worker shutdown or a reset
+    ends the last attempt that the retry policy allows, and when the server no longer
+    knows the attempt and the workflow has closed or the activity has ended, as after a
+    cancel under ``TRY_CANCEL`` or a timeout on the last attempt. Any other end, such as
+    a timeout that a retry follows or a pause, leaves the response for the attempt that
+    follows.
     """
-    if activity.info().is_local:
+    info = activity.info()
+    if info.is_local:
         return True
     details = activity.cancellation_details()
-    if details is None:
-        return False
+    if details is None or details.worker_shutdown or details.reset:
+        # The server can't be asked, because it doesn't know yet that the attempt ended.
+        # A reset restarts the count, but only an attempt with the number 1 hears of it.
+        # If the limit was raised during the attempt, the next one starts a new response.
+        policy = info.retry_policy
+        return policy is not None and 0 < policy.maximum_attempts <= info.attempt
     if details.cancel_requested:
         return True
     # Core reports a closed workflow, and an attempt that the server timed out, alike.

@@ -7,12 +7,15 @@ import dataclasses
 import itertools
 import json
 import re
+import sys
 import uuid
 from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 import pytest_asyncio
@@ -26,6 +29,7 @@ from agents import (
     OpenAIResponsesWSModel,
     Runner,
     Usage,
+    set_default_openai_client,
 )
 from agents.exceptions import ModelBehaviorError
 from agents.models import _openai_shared
@@ -37,7 +41,11 @@ from temporalio.api.enums.v1 import PendingActivityState
 from temporalio.client import Client, WorkflowFailureError, WorkflowHandle
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
-from temporalio.openai_agents import ModelActivityParameters, _background_responses
+from temporalio.openai_agents import (
+    ModelActivityParameters,
+    OpenAIAgentsPlugin,
+    _background_responses,
+)
 from temporalio.openai_agents._invoke_model_activity import (
     ActivityModelInput,
     ModelActivity,
@@ -64,6 +72,7 @@ class Job:
     # A held response stays in_progress. Otherwise the next read finds it final.
     held: bool = False
     final: str = "completed"
+    error_code: str = "server_error"
 
     def advance(self) -> None:
         if self.status == "queued":
@@ -93,7 +102,7 @@ class Job:
                 else []
             ),
             "error": (
-                {"code": "server_error", "message": "The response failed."}
+                {"code": self.error_code, "message": "The response failed."}
                 if self.status == "failed"
                 else None
             ),
@@ -127,8 +136,15 @@ class FakeResponsesAPI:
         # For the responses that creates start.
         self.hold = False
         self.final = "completed"
+        # For every response that fails.
+        self.error_code = "server_error"
+        # Reads wait for this before they are answered.
+        self.answering = asyncio.Event()
+        self.answering.set()
         # Status codes to answer the next reads with.
         self.read_errors: list[int] = []
+        # How cancels are answered: as OpenAI does, with a 500, or never.
+        self.cancel_answer: Literal["as-openai", "error", "never"] = "as-openai"
         self._ids = itertools.count(1)
         self.http_client = httpx2.AsyncClient(
             transport=httpx2.MockTransport(self.handle)
@@ -142,7 +158,9 @@ class FakeResponsesAPI:
 
     def add(self, response_id: str, status: str, *, held: bool = False) -> None:
         """A response that an earlier attempt started."""
-        self.jobs[response_id] = Job(response_id, status, held=held)
+        self.jobs[response_id] = Job(
+            response_id, status, held=held, error_code=self.error_code
+        )
 
     def release(self) -> None:
         """Let every response finish, including any that creates start later."""
@@ -150,7 +168,7 @@ class FakeResponsesAPI:
         for job in self.jobs.values():
             job.held = False
 
-    def handle(self, request: httpx2.Request) -> httpx2.Response:
+    async def handle(self, request: httpx2.Request) -> httpx2.Response:
         import httpx2
 
         def error(status: int) -> httpx2.Response:
@@ -162,7 +180,12 @@ class FakeResponsesAPI:
         if request.method == "POST" and request.url.path == "/v1/responses":
             body = json.loads(request.content)
             self.creates.append(body)
-            created = Job(f"resp_{next(self._ids)}", held=self.hold, final=self.final)
+            created = Job(
+                f"resp_{next(self._ids)}",
+                held=self.hold,
+                final=self.final,
+                error_code=self.error_code,
+            )
             if not body.get("background"):
                 created.status = "completed"
             self.jobs[created.id] = created
@@ -172,17 +195,23 @@ class FakeResponsesAPI:
         job = self.jobs.get(match[1])
         if match[2]:
             self.cancels.append(request)
+            if self.cancel_answer == "error":
+                return error(500)
+            if self.cancel_answer == "never":
+                await asyncio.Event().wait()
             if job and job.status in ("queued", "in_progress"):
                 job.status = "cancelled"
         else:
             self.reads.append(request)
+            await self.answering.wait()
             if self.read_errors:
                 return error(self.read_errors.pop(0))
-            if job:
-                job.advance()
         if job is None:
             return error(404)
-        return httpx2.Response(200, json=job.body())
+        response = httpx2.Response(200, json=job.body())
+        # After the answer, so that a read can find a response queued.
+        job.advance()
+        return response
 
 
 class FakeTemporalClient:
@@ -207,13 +236,14 @@ class FakeTemporalClient:
         return self
 
     async def describe(self) -> Any:
-        # The activity ID is ActivityEnvironment's.
-        pending = [SimpleNamespace(activity_id="test", state=self.state)]
+        # Another model call that the workflow makes at the same time.
+        pending = [SimpleNamespace(activity_id="another", state=SCHEDULED)]
+        if self.state is not None:
+            # The activity ID is ActivityEnvironment's.
+            pending.append(SimpleNamespace(activity_id="test", state=self.state))
         return SimpleNamespace(
             close_time=datetime.now(timezone.utc) if self.closed else None,
-            raw_description=SimpleNamespace(
-                pending_activities=pending if self.state is not None else []
-            ),
+            raw_description=SimpleNamespace(pending_activities=pending),
         )
 
 
@@ -224,6 +254,8 @@ async def api(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[FakeResponsesAP
     monkeypatch.setattr(_openai_shared, "_default_openai_client", fake.client)
     monkeypatch.setattr(_background_responses, "_FIRST_POLL", 0.01)
     monkeypatch.setattr(_background_responses, "_LONGEST_POLL", 0.05)
+    # A failed read ends the attempt at once, except in the tests of outages.
+    monkeypatch.setattr(_background_responses, "_LONGEST_OUTAGE", 0.0)
     yield fake
     await fake.http_client.aclose()
 
@@ -238,12 +270,14 @@ def attempt(
     recorded: str | None = None,
     is_local: bool = False,
     heartbeat_timeout: timedelta | None = None,
+    maximum_attempts: int | None = None,
     client: Any = None,
 ) -> tuple[ActivityEnvironment, list[tuple[Any, ...]]]:
     """An activity environment for one attempt, and the heartbeats it sends.
 
-    ``recorded`` is the response that an earlier attempt recorded. ``client`` stands in
-    for the Temporal client that ``activity.client()`` returns.
+    It is the first attempt, so ``maximum_attempts=1`` makes it the last. ``recorded`` is
+    the response that an earlier attempt recorded. ``client`` stands in for the Temporal
+    client that ``activity.client()`` returns.
     """
     env = ActivityEnvironment(client=client)
     env.info = dataclasses.replace(
@@ -251,6 +285,9 @@ def attempt(
         heartbeat_details=list(details(recorded)) if recorded else [],
         is_local=is_local,
         heartbeat_timeout=heartbeat_timeout,
+        retry_policy=(
+            RetryPolicy(maximum_attempts=maximum_attempts) if maximum_attempts else None
+        ),
     )
     heartbeats: list[tuple[Any, ...]] = []
     env.on_heartbeat = lambda *details: heartbeats.append(details)
@@ -348,10 +385,11 @@ async def test_retry_continues_the_recorded_response(
     ids=["failed", "incomplete", "cancelled", "deleted"],
 )
 async def test_retry_starts_over_when_the_recorded_response_cant_answer(
-    api: FakeResponsesAPI, status: str | None
+    api: FakeResponsesAPI, caplog: pytest.LogCaptureFixture, status: str | None
 ):
     """A recorded response that ended without an answer, or is gone, gets a new
-    response, as a retry without background mode does."""
+    response, as a retry without background mode does. The log names the old one,
+    whose ID the new one's replaces in the heartbeat details."""
     if status:
         api.add("resp_earlier", status)
     env, heartbeats = attempt(recorded="resp_earlier")
@@ -360,6 +398,11 @@ async def test_retry_starts_over_when_the_recorded_response_cant_answer(
     assert ItemHelpers.extract_text(response.output[0]) == "Done."
     assert len(api.creates) == 1
     assert heartbeats == [details("resp_1")]
+    assert [
+        record.levelname
+        for record in caplog.records
+        if f"resp_earlier ({status or 'not found'})" in record.getMessage()
+    ] == ["WARNING"]
 
 
 @pytest.mark.parametrize(
@@ -425,20 +468,26 @@ async def test_not_found_asks_the_server_whether_a_retry_follows(
 
 
 @pytest.mark.parametrize(
-    "reason",
+    ("reason", "maximum_attempts"),
     [
-        ActivityCancellationDetails(worker_shutdown=True),
-        ActivityCancellationDetails(paused=True),
-        ActivityCancellationDetails(reset=True),
+        (ActivityCancellationDetails(worker_shutdown=True), None),
+        # The limit doesn't tell: a paused activity runs again even after its last
+        # attempt.
+        (ActivityCancellationDetails(paused=True), 1),
+        (ActivityCancellationDetails(reset=True), 2),
     ],
     ids=["worker-shutdown", "paused", "reset"],
 )
 async def test_other_cancels_leave_the_response_for_the_retry(
-    api: FakeResponsesAPI, reason: ActivityCancellationDetails
+    api: FakeResponsesAPI,
+    reason: ActivityCancellationDetails,
+    maximum_attempts: int | None,
 ):
     """The attempt doesn't ask the server, which would say that the workflow closed."""
     api.hold = True
-    env, heartbeats = attempt(client=FakeTemporalClient(closed=True))
+    env, heartbeats = attempt(
+        maximum_attempts=maximum_attempts, client=FakeTemporalClient(closed=True)
+    )
     task = start(env)
     await until(lambda: api.reads)
     env.cancel(reason)
@@ -449,20 +498,141 @@ async def test_other_cancels_leave_the_response_for_the_retry(
     assert heartbeats == [details("resp_1")]
 
 
-async def test_a_failed_read_fails_the_attempt_and_leaves_the_response(
-    api: FakeResponsesAPI,
+@pytest.mark.parametrize("end", ["failed-read", "worker-shutdown", "reset"])
+async def test_the_last_allowed_attempt_cancels_the_response(
+    api: FakeResponsesAPI, end: str
 ):
+    """No retry follows, and the server can't say so before the attempt has ended. Only a
+    first attempt hears of a reset, which then counts as the first of the limit."""
     api.hold = True
-    env, heartbeats = attempt()
+    env, _ = attempt(maximum_attempts=1)
     task = start(env)
     await until(lambda: api.reads)
-    api.read_errors.append(500)
-    with pytest.raises(ApplicationError) as error:
-        await task
+    if end == "failed-read":
+        api.read_errors.append(500)
+        with pytest.raises(ApplicationError):
+            await task
+    else:
+        env.cancel(
+            ActivityCancellationDetails(reset=True)
+            if end == "reset"
+            else ActivityCancellationDetails(worker_shutdown=True)
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert response_ids(api.cancels) == ["resp_1"]
+
+
+@pytest.mark.parametrize("answer", ["error", "never"])
+async def test_a_cancel_that_fails_changes_nothing_else(
+    api: FakeResponsesAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    answer: Any,
+):
+    """The attempt ends with its own error, soon, and the log names the response."""
+    monkeypatch.setattr(_background_responses, "_CANCEL_TIMEOUT", 0.1)
+    api.hold = True
+    api.cancel_answer = answer
+    env, _ = attempt(maximum_attempts=1)
+    task = start(env)
+    await until(lambda: api.reads)
+    api.read_errors.append(503)
+    with pytest.raises(ApplicationError, match="503"):
+        await asyncio.wait_for(task, 5)
+
+    assert "Could not cancel OpenAI background response resp_1" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "recorded", [None, "resp_earlier"], ids=["started", "continued"]
+)
+async def test_a_short_outage_costs_no_attempt(
+    api: FakeResponsesAPI, monkeypatch: pytest.MonkeyPatch, recorded: str | None
+):
+    """The response runs on while OpenAI can't answer a read."""
+    monkeypatch.setattr(_background_responses, "_LONGEST_OUTAGE", 10.0)
+    api.hold = True
+    if recorded:
+        api.add(recorded, "in_progress", held=True)
+    api.read_errors += [500, 429, 503]
+    env, _ = attempt(maximum_attempts=1, recorded=recorded)
+    task = start(env)
+    await until(lambda: len(api.reads) >= 6)
+    api.release()
+
+    assert ItemHelpers.extract_text((await task).output[0]) == "Done."
+    assert len(api.creates) == (0 if recorded else 1)
+    assert api.cancels == []
+
+
+async def test_one_read_that_is_slow_to_fail_costs_no_attempt(
+    api: FakeResponsesAPI, monkeypatch: pytest.MonkeyPatch
+):
+    """As behind a gateway that times out. The read takes longer to fail than an outage
+    may last."""
+    monkeypatch.setattr(_background_responses, "_LONGEST_OUTAGE", 0.2)
+    api.answering.clear()
+    api.read_errors.append(504)
+    env, _ = attempt(maximum_attempts=1)
+    task = start(env)
+    await until(lambda: api.reads)
+    await asyncio.sleep(0.4)
+    api.answering.set()
+
+    assert ItemHelpers.extract_text((await task).output[0]) == "Done."
+    assert len(api.creates) == 1
+    assert api.cancels == []
+
+
+async def test_a_lasting_outage_fails_the_attempt(
+    api: FakeResponsesAPI, monkeypatch: pytest.MonkeyPatch
+):
+    """So that Temporal shows the error, and the retry policy applies."""
+    monkeypatch.setattr(_background_responses, "_LONGEST_OUTAGE", 0.2)
+    api.hold = True
+    api.read_errors += [503] * 1000
+    env, heartbeats = attempt(maximum_attempts=2)
+    with pytest.raises(ApplicationError, match="503") as error:
+        await asyncio.wait_for(start(env), 5)
 
     assert not error.value.non_retryable
+    assert len(api.reads) > 2
     assert api.cancels == []
     assert heartbeats == [details("resp_1")]
+
+
+@pytest.mark.parametrize("status", [401, 404])
+async def test_an_error_that_stays_ends_the_attempt_at_once(
+    api: FakeResponsesAPI, monkeypatch: pytest.MonkeyPatch, status: int
+):
+    monkeypatch.setattr(_background_responses, "_LONGEST_OUTAGE", 10.0)
+    api.hold = True
+    env, _ = attempt()
+    task = start(env)
+    await until(lambda: api.reads)
+    api.read_errors.append(status)
+    with pytest.raises(ApplicationError, match=str(status)) as error:
+        await asyncio.wait_for(task, 5)
+
+    assert error.value.non_retryable
+
+
+async def test_a_cancel_is_heard_during_an_outage(
+    api: FakeResponsesAPI, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(_background_responses, "_LONGEST_OUTAGE", 10.0)
+    api.hold = True
+    api.read_errors += [500] * 1000
+    env, _ = attempt()
+    task = start(env)
+    await until(lambda: len(api.reads) > 2)
+    env.cancel(ActivityCancellationDetails(cancel_requested=True))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert response_ids(api.cancels) == ["resp_1"]
 
 
 @pytest.mark.parametrize("end", ["cancel", "failed-read"])
@@ -493,8 +663,10 @@ async def test_a_local_activity_cancels_the_response_whenever_it_ends_early(
 async def test_timer_heartbeats_keep_the_response_id(
     api: FakeResponsesAPI, recorded: str | None
 ):
-    """Each heartbeat replaces the details that the next attempt reads."""
+    """Each heartbeat replaces the details that the next attempt reads. A retry knows
+    the ID before its first read is answered."""
     api.hold = True
+    api.answering.clear()
     if recorded:
         api.add(recorded, "in_progress", held=True)
     response_id = recorded or "resp_1"
@@ -502,11 +674,16 @@ async def test_timer_heartbeats_keep_the_response_id(
         recorded=recorded, heartbeat_timeout=timedelta(milliseconds=100)
     )
     task = start(env)
-    await until(lambda: heartbeats.count(details(response_id)) >= 3)
+    await until(lambda: len(heartbeats) >= 3)
+    api.answering.set()
+    await until(lambda: len(heartbeats) >= 6)
     api.release()
     await task
 
-    assert () not in heartbeats[heartbeats.index(details(response_id)) :]
+    if recorded is None:
+        # Until the response has started, there is no ID.
+        heartbeats = heartbeats[heartbeats.index(details(response_id)) :]
+    assert () not in heartbeats
 
 
 async def test_reads_and_cancels_repeat_the_request_options(api: FakeResponsesAPI):
@@ -554,6 +731,29 @@ async def test_a_failed_response_fails_as_without_background_mode(
     env, _ = attempt()
     with pytest.raises(ModelBehaviorError):
         await start(env)
+
+
+@pytest.mark.parametrize("code", ["context_length_exceeded", "invalid_prompt"])
+@pytest.mark.parametrize(
+    "recorded", [None, "resp_earlier"], ids=["started", "recorded"]
+)
+async def test_an_input_that_openai_refuses_is_final(
+    api: FakeResponsesAPI, recorded: str | None, code: str
+):
+    """The same request gets the same answer, so neither this attempt nor a retry that
+    finds the response failed may lead to a new one."""
+    api.final = "failed"
+    api.error_code = code
+    if recorded:
+        api.add(recorded, "failed")
+    env, _ = attempt(recorded=recorded)
+    with pytest.raises(ApplicationError) as error:
+        await start(env)
+
+    assert error.value.non_retryable
+    assert error.value.type == "ModelBehaviorError"
+    assert error.value.message == f"Non retryable OpenAI error code: {code}"
+    assert len(api.creates) == (0 if recorded else 1)
 
 
 @pytest.mark.parametrize("call", ["without-background", "custom-provider"])
@@ -665,6 +865,109 @@ async def test_another_worker_continues_the_response_after_a_shutdown(
             max_cached_workflows=0,
         ):
             await until(lambda: len(api.reads) > reads)
+            api.release()
+            assert await handle.result() == "Done."
+
+    assert len(api.creates) == 1
+    assert set(response_ids(api.reads)) == {"resp_1"}
+    assert api.cancels == []
+
+
+CRASH_PARAMS = ModelActivityParameters(
+    start_to_close_timeout=timedelta(seconds=60), heartbeat_timeout=timedelta(seconds=2)
+)
+
+
+@asynccontextmanager
+async def served(api: FakeResponsesAPI) -> AsyncGenerator[str]:
+    """``api`` over HTTP, for a Worker in another process."""
+    import httpx2
+
+    async def answer(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        head = (await reader.readuntil(b"\r\n\r\n")).decode()
+        request_line, *lines = head.strip().split("\r\n")
+        headers = dict(line.lower().split(": ", 1) for line in lines)
+        body = await reader.readexactly(int(headers.get("content-length", 0)))
+        method, path, _ = request_line.split(" ")
+        response = await api.handle(
+            httpx2.Request(method, f"http://openai.invalid{path}", content=body)
+        )
+        writer.write(
+            f"HTTP/1.1 {response.status_code} \r\ncontent-type: application/json\r\n"
+            "connection: close\r\n"
+            f"content-length: {len(response.content)}\r\n\r\n".encode()
+            + response.content
+        )
+        writer.close()
+
+    async with await asyncio.start_server(answer, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        yield f"http://127.0.0.1:{port}/v1"
+
+
+async def run_worker(address: str, task_queue: str, base_url: str) -> None:
+    """Run a Worker until this process is killed."""
+    set_default_openai_client(
+        AsyncOpenAI(api_key="not-a-real-key", base_url=base_url, max_retries=0)
+    )
+    client = await Client.connect(
+        address, plugins=[OpenAIAgentsPlugin(model_params=CRASH_PARAMS)]
+    )
+    await new_worker(client, BackgroundAgentWorkflow, task_queue=task_queue).run()
+
+
+@pytest.mark.timeout(120)
+async def test_another_worker_continues_the_response_after_a_crash(
+    client: Client, api: FakeResponsesAPI
+):
+    """A killed Worker tells nobody. The server misses its heartbeats and gives the
+    recorded ID to the retry."""
+    api.hold = True
+    task_queue = str(uuid.uuid4())
+    async with (
+        served(api) as base_url,
+        AgentEnvironment(model_params=CRASH_PARAMS) as env,
+    ):
+        client = env.applied_on_client(client)
+
+        async def recorded() -> None:
+            assert await recorded_on_server(client, handle) == list(details("resp_1"))
+
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import asyncio, sys\n"
+            f"from {__name__} import run_worker\n"
+            "asyncio.run(run_worker(*sys.argv[1:]))",
+            client.service_client.config.target_host,
+            task_queue,
+            base_url,
+            cwd=Path(__file__).resolve().parents[1],
+        )
+        try:
+            handle = await client.start_workflow(
+                BackgroundAgentWorkflow.run,
+                id=f"openai-background-crash-{uuid.uuid4()}",
+                task_queue=task_queue,
+            )
+            # The process imports the Agents SDK first. By the second read, 3 s after the
+            # create, a timer heartbeat has replaced the first one.
+            await until(lambda: len(api.reads) >= 2, timeout=timedelta(seconds=60))
+            await assert_eventually(recorded)
+        finally:
+            process.kill()
+            await process.wait()
+
+        reads = len(api.reads)
+        async with new_worker(
+            client,
+            BackgroundAgentWorkflow,
+            task_queue=task_queue,
+            max_cached_workflows=0,
+        ):
+            await until(lambda: len(api.reads) > reads, timeout=timedelta(seconds=20))
             api.release()
             assert await handle.result() == "Done."
 
