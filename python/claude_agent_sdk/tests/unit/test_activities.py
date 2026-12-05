@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import create_autospec
 
 import pytest
 from claude_agent_sdk import CLIConnectionError, CLINotFoundError
@@ -15,7 +17,8 @@ from temporalio.claude_agent_sdk import (
     SubprocessConnector,
 )
 from temporalio.claude_agent_sdk._activities import TemporalTransportActivities
-from temporalio.claude_agent_sdk._types import WriteActivityInput
+from temporalio.claude_agent_sdk._types import ReadActivityInput, WriteActivityInput
+from temporalio.client import Client
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 from tests.helpers.harness import CLAUDE, LocalCli
@@ -95,6 +98,19 @@ async def test_a_connection_runs_one_claude_code_until_it_closes(
     assert stdin.read_text() == '{"n": 1}\n'
     assert len(cli.cli_pids()) == 1
     assert cli.running() == []
+
+
+async def test_closing_a_connection_ends_its_read(cli: LocalCli) -> None:
+    run = ActivityEnvironment(client=create_autospec(Client, instance=True)).run
+    connection = activities()
+    await run(connection.reserve_private_task_queue, "a")
+    await run(connection.connect, "a", request(cli, "exec cat > /dev/null"))
+    read = asyncio.ensure_future(run(connection.read, "a", ReadActivityInput("read")))
+    await asyncio.sleep(0.5)
+
+    await run(connection.close, "a")
+
+    await read
 
 
 async def test_an_activity_for_a_connection_never_reserved_fails_for_good() -> None:

@@ -183,6 +183,7 @@ class _ClaudeCodeConnection:
         """Close the process if it has started."""
         async with self._close_lock:
             if self._transport is not None:
+                self._input_ended = True
                 await self._transport.close()
                 self._transport = None
 
