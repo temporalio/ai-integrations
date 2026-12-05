@@ -85,13 +85,13 @@ class TemporalTransport(Transport):
             activity_options: Options for each Activity.
         """
         if options.stderr is not None:
-            raise ValueError(
+            raise ApplicationError(
                 "Configure stderr through the plugin's connector. "
                 "Leave ClaudeAgentOptions.stderr unset in the Workflow."
             )
 
         if not self._is_json_object(options.settings):
-            raise ValueError(
+            raise ApplicationError(
                 f"{type(self).__name__} needs options.settings to be a JSON "
                 "object, not a file path"
             )
@@ -163,8 +163,7 @@ class TemporalTransport(Transport):
 
                 if attempt == MAX_WORKER_CONNECT_ATTEMPTS - 1:
                     raise ApplicationError(
-                        f"Could not connect to Claude Code after {MAX_WORKER_CONNECT_ATTEMPTS} attempts.",
-                        non_retryable=True,
+                        f"Could not connect to Claude Code after {MAX_WORKER_CONNECT_ATTEMPTS} attempts."
                     ) from error
 
                 # Try a different private Worker Entity

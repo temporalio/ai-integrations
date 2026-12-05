@@ -11,6 +11,7 @@ from claude_agent_sdk import (
     Message,
     PermissionMode,
     ResultMessage,
+    UserMessage,
 )
 
 from temporalio.claude_agent_sdk._constants import MAX_WORKER_CONNECT_ATTEMPTS
@@ -36,14 +37,13 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
 
         if "no-session-persistence" in options.extra_args:
             raise ApplicationError(
-                "no-session-persistence is not supported: recovery resumes from the session's transcript.",
-                non_retryable=True,
+                "no-session-persistence is not supported: recovery resumes from the session's transcript."
             )
 
         self._session_id = options.resume
         self._reply_id = options.resume_session_at
         self._prompt: str | None = None
-        self._mcp_servers = options.mcp_servers
+        self._disabled_mcp_servers: dict[str, None] = {}
 
         self._temporal_transport = TemporalTransport(options, **transport_kwargs)
         super().__init__(options, transport=self._temporal_transport)
@@ -54,8 +54,7 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         """Start Claude Code after the last finished turn, retrying if it fails to start."""
         if prompt is not None and not isinstance(prompt, str):
             raise ApplicationError(
-                "Streamed prompts are not currently supported. Pass the prompt as a string.",
-                non_retryable=True,
+                "Streamed prompts are not currently supported. Pass the prompt as a string."
             )
 
         if isinstance(prompt, str):
@@ -70,11 +69,20 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         # Catch Worker errors that occur after Transport.connect, such as during the SDK's initialize handshake.
         for attempt in range(MAX_WORKER_CONNECT_ATTEMPTS):
             try:
-                await super().connect(prompt)
+                await super().connect()
+
+                for server in self._disabled_mcp_servers:
+                    await super().toggle_mcp_server(server, False)
+
+                if prompt is not None:
+                    await super().query(prompt)
+
                 return
             except ActivityError:
                 if attempt == MAX_WORKER_CONNECT_ATTEMPTS - 1:
                     raise
+
+                await self.disconnect()
 
     async def query(
         self,
@@ -86,8 +94,7 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         """Send a prompt, reconnecting and sending it again if Claude Code is lost."""
         if not isinstance(prompt, str):
             raise ApplicationError(
-                "Streamed prompts are not currently supported. Pass the prompt as a string.",
-                non_retryable=True,
+                "Streamed prompts are not currently supported. Pass the prompt as a string."
             )
 
         self._prompt = prompt  # Sent again if Claude Code is lost before the result
@@ -112,30 +119,22 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         self.options = dataclasses.replace(self.options, model=model)
 
     async def toggle_mcp_server(self, server_name: str, enabled: bool) -> None:
-        """Turn an MCP server on or off, and start Claude Code that way if it is lost."""
+        """Turn an MCP server on or off, and keep it that way if Claude Code is lost."""
         await super().toggle_mcp_server(server_name, enabled)
 
-        if not isinstance(self.options.mcp_servers, dict) or not isinstance(
-            self._mcp_servers, dict
-        ):
-            return
-
-        servers = dict(self.options.mcp_servers)
-        if not enabled:
-            servers.pop(server_name, None)
-        elif server_name in self._mcp_servers:
-            servers[server_name] = self._mcp_servers[server_name]
-
-        self.options = dataclasses.replace(self.options, mcp_servers=servers)
+        if enabled:
+            self._disabled_mcp_servers.pop(server_name, None)
+        else:
+            self._disabled_mcp_servers[server_name] = None
 
     async def receive_messages(self) -> AsyncIterator[Message]:
         """Yield Claude Code's messages, reconnecting and repeating the turn if Claude Code is lost."""
-        reply_id = None  # The latest top-level reply of the turn in progress
+        reply_id = None  # The latest top-level transcript entry of the turn in progress
         while True:
             try:
                 async for message in super().receive_messages():
                     if (
-                        isinstance(message, AssistantMessage)
+                        isinstance(message, (AssistantMessage, UserMessage))
                         and message.parent_tool_use_id is None
                     ):
                         reply_id = message.uuid

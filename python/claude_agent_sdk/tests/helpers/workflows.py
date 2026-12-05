@@ -61,6 +61,7 @@ class Chat:
     recover: bool = False
     session_id: str | None = None
     disabled_mcp_servers: list[str] = dataclasses.field(default_factory=list[str])
+    output_format: dict[str, Any] | None = None
     """Chat through a :class:`TemporalClaudeSDKClient`, which repeats a turn Claude Code was lost in."""
 
 
@@ -92,6 +93,7 @@ class ChatWorkflow:
             hooks=hooks,
             mcp_servers={"app": self.app_server()} if chat.sdk_tools else {},
             session_id=chat.session_id,
+            output_format=chat.output_format,
         )
         if chat.recover:
             client: sdk.ClaudeSDKClient = TemporalClaudeSDKClient(options)
@@ -101,7 +103,10 @@ class ChatWorkflow:
             self.client = client
             for server in chat.disabled_mcp_servers:
                 await client.toggle_mcp_server(server, False)
-            for prompt in chat.prompts:
+            for index, prompt in enumerate(chat.prompts):
+                if index and index == len(chat.prompts) - 1:
+                    for server in chat.disabled_mcp_servers:
+                        await client.toggle_mcp_server(server, True)
                 await client.query(prompt)
                 await self.receive(client)
             for _ in range(chat.follow_ups):

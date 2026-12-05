@@ -739,19 +739,66 @@ async def test_an_mcp_server_turned_off_stays_off_after_losing_claude_code(
         harness.kill_processes()
         release.set()
 
+    def answer_bye(request: dict[str, Any]) -> str:
+        tools_seen.append([tool["name"] for tool in request.get("tools", [])])
+        return "Bye."
+
     crash = asyncio.create_task(crash_during_the_call())
     messages = await harness.run(
-        {"hello": answer_after_the_crash},
-        ["hello"],
+        {"hello": answer_after_the_crash, "bye": answer_bye},
+        ["hello", "bye"],
         recover=True,
         sdk_tools=True,
         disabled_mcp_servers=["app"],
     )
     await crash
 
-    assert results(messages) == [["Hi."]]
-    assert len(tools_seen) == 2
-    assert all("mcp__app__echo" not in tools for tools in tools_seen)
+    assert results(messages) == [["Hi."], ["Bye."]]
+    assert len(tools_seen) == 3
+    assert all("mcp__app__echo" not in tools for tools in tools_seen[:2])
+    assert "mcp__app__echo" in tools_seen[2]
+
+
+async def test_a_reconnect_keeps_the_structured_output_of_the_last_turn(
+    harness: Harness,
+) -> None:
+    reached, release = threading.Event(), threading.Event()
+    histories: list[str] = []
+
+    def answer_after_the_crash(request: dict[str, Any]) -> str:
+        histories.append(json.dumps(request["messages"]))
+        if not reached.is_set():
+            reached.set()
+            release.wait(30)
+        return "Bye."
+
+    async def crash_during_the_call() -> None:
+        await until(reached.is_set)
+        harness.kill_processes()
+        release.set()
+
+    crash = asyncio.create_task(crash_during_the_call())
+    await harness.run(
+        {
+            "hello": tool_use("toolu_1", "StructuredOutput", answer="hi"),
+            "bye": answer_after_the_crash,
+        },
+        ["hello", "bye"],
+        recover=True,
+        output_format={
+            "type": "json_schema",
+            "schema": {
+                "type": "object",
+                "properties": {"answer": {"type": "string"}},
+                "required": ["answer"],
+            },
+        },
+    )
+    await crash
+
+    assert len(histories) == 2
+    assert all("Tool result missing" not in history for history in histories)
+    assert "Structured output provided successfully" in histories[1]
 
 
 def background(command: str) -> dict[str, Any]:
