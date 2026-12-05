@@ -266,7 +266,8 @@ sets timeouts and retries; the default is a one-minute start-to-close timeout an
 retry policy.
 
 The worker creates each client once, on first use, and closes it when the last worker factory
-using the plugin shuts down, after any in-flight call has completed; calls that arrive during
+using the plugin shuts down, after any in-flight call has completed (on its own thread, so a
+slow close doesn't delay that call's result); calls that arrive during
 shutdown fail with a retryable error and move to another worker. Tool calls use the client's
 cancellable `executeToolAsync` when it has one (LangChain4j's `DefaultMcpClient` does), so a
 cancelled Activity with a heartbeat timeout, or one interrupted by `WorkerFactory.shutdownNow()`,
@@ -388,7 +389,8 @@ model or MCP call runs, so a dead worker is detected early. A heartbeat that rep
 also cancels a streaming model's stream, through its `StreamingHandle` when the provider supports
 that, and an MCP tool call; so does an interruption of the Activity thread, as
 `WorkerFactory.shutdownNow()` does. The cancellation runs on its own thread, so a provider that is
-slow to cancel delays neither other Activities' heartbeats nor the worker's shutdown. A
+slow to cancel delays neither other Activities' heartbeats, the Activity's end, nor the worker's
+shutdown. A
 cancellation that arrives while the registered model or MCP client is still being created stops
 the Activity before it sends the request.
 

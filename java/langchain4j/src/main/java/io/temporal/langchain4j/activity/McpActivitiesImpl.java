@@ -162,8 +162,10 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
         client.executeToolAsync(McpCodec.decode(input), null);
     call.set(future);
     if (heartbeats.completion() != null) {
-      // Cancelled before the future was published to the heartbeat callback.
-      future.cancel(true);
+      // Cancelled before the future was published to the heartbeat callback. Cancelling notifies
+      // the server and can block, so it runs off this thread, which then stops waiting.
+      Cancellations.dispatch(() -> future.cancel(true));
+      throw new CancellationException("Cancelled while the MCP tool call was being sent");
     }
     try {
       return future.get();
@@ -230,7 +232,9 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
       release = closed && client.inFlight == 0 && clients.remove(client.name, client);
     }
     if (release) {
-      release(client);
+      // Closing can wait on the server or process; doing it here would hold back this call's
+      // result, and a result that arrives late can make a call that succeeded run again.
+      Cancellations.dispatch(() -> release(client));
     }
   }
 

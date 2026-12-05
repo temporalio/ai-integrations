@@ -6,9 +6,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Runs provider cancellations on their own threads. Cancelling a stream or an MCP call can block,
- * for example on a cancellation notification to the server, so it must not hold up a heartbeat
- * thread that other activities share, or an activity thread that a worker shutdown waits for.
+ * Runs provider cancellations, and closes of MCP clients after their last call, on their own
+ * threads. Cancelling a stream or an MCP call can block, for example on a cancellation notification
+ * to the server, and so can closing a client, so neither must hold up a heartbeat thread that other
+ * activities share, or an activity thread whose result, or a worker shutdown, waits for it.
  */
 public final class Cancellations {
 
@@ -30,7 +31,7 @@ public final class Cancellations {
           try {
             cancellation.run();
           } catch (RuntimeException e) {
-            log.debug("Cancelling the call failed", e);
+            log.debug("Cancelling the call or closing the client failed", e);
           }
         });
   }

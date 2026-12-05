@@ -63,6 +63,9 @@ class McpActivitiesImplTest {
         }
       };
   private final AtomicInteger asyncCalls = new AtomicInteger();
+  private volatile long asyncDelayMillis;
+  private final CountDownLatch releaseClose = new CountDownLatch(1);
+  private volatile boolean blockClose;
   private volatile boolean asyncSupported = true;
   private final CountDownLatch callStarted = new CountDownLatch(1);
   private volatile Thread activityThread;
@@ -95,6 +98,8 @@ class McpActivitiesImplTest {
                     asyncCalls.incrementAndGet();
                     activityThread = Thread.currentThread();
                     callStarted.countDown();
+                    // A slow dispatch, during which the cancellation arrives.
+                    sleep(asyncDelayMillis);
                     yield asyncSupported
                         ? pending
                         : AsyncNotSupported.failedFuture(McpClient.class, "executeToolAsync");
@@ -102,6 +107,10 @@ class McpActivitiesImplTest {
                   case "executeTool" ->
                       ToolExecutionResult.builder().resultText("blocking").build();
                   case "close" -> {
+                    if (blockClose) {
+                      // As a client that waits for its server or process to stop.
+                      releaseClose.await(10, TimeUnit.SECONDS);
+                    }
                     closed.incrementAndGet();
                     yield null;
                   }
@@ -240,6 +249,49 @@ class McpActivitiesImplTest {
     assertEquals(McpCodec.UNSUPPORTED_RESULT, cause.getType());
     assertTrue(cause.isNonRetryable());
     assertTrue(cause.getOriginalMessage().contains("byte[]"), cause.getOriginalMessage());
+  }
+
+  @Test
+  void aCancellationDuringDispatchReleasesTheActivityWhileTheCancellationBlocks() throws Exception {
+    blockCancel = true;
+    asyncDelayMillis = 1_000;
+    McpActivities activities = register(new McpActivitiesImpl(Map.of("fake", this::newClient)));
+    environment.requestCancelActivity();
+    Thread caller =
+        new Thread(
+            () -> {
+              try {
+                activities.callMcpTool(new CallMcpToolInput("fake", "call-1", "wait", "{}"));
+              } catch (RuntimeException expected) {
+                // The cancelled attempt fails.
+              }
+            });
+    caller.start();
+    caller.join(5_000);
+    assertFalse(caller.isAlive(), "the activity ends although cancelling the call still blocks");
+    assertEquals(1, asyncCalls.get(), "the cancellation arrived while the call was dispatched");
+    releaseCancel.countDown();
+    awaitTrue(pending::isCancelled, "the call is still cancelled");
+  }
+
+  @Test
+  void aSlowClientCloseDoesNotDelayTheLastCallsResult() throws Exception {
+    blockClose = true;
+    McpActivitiesImpl impl = new McpActivitiesImpl(Map.of("fake", this::newClient));
+    McpActivities activities = register(impl);
+    CompletableFuture<CallMcpToolOutput> result =
+        CompletableFuture.supplyAsync(
+            () -> activities.callMcpTool(new CallMcpToolInput("fake", "call-1", "wait", "{}")));
+    assertTrue(callStarted.await(10, TimeUnit.SECONDS));
+    // The worker shuts down while the call runs, so the call's end closes the client.
+    impl.close();
+    pending.complete(ToolExecutionResult.builder().resultText("done").build());
+
+    CallMcpToolOutput output = result.get(5, TimeUnit.SECONDS);
+    assertTrue(output.contents().contains("done"), output.contents());
+    assertEquals(0, closed.get(), "the result came back while the client was still closing");
+    releaseClose.countDown();
+    awaitTrue(() -> closed.get() == 1, "the client is still closed");
   }
 
   private static void sleep(long millis) {
