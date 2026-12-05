@@ -1,4 +1,4 @@
-"""Local probe for Activity-side events and legacy stream compatibility."""
+"""Tests for Activity-side events and legacy stream compatibility."""
 
 import asyncio
 from collections.abc import AsyncIterator
@@ -23,7 +23,7 @@ with workflow.unsafe.imports_passed_through():
     from langchain_core.messages import HumanMessage
 
     from temporalio.deepagents import DeepAgentsPlugin, TemporalModel
-    from tests.helpers.activity_streaming_spike import (
+    from tests.helpers.activity_streaming import (
         release_tool,
         tool_finished,
         uppercase_tool,
@@ -104,7 +104,7 @@ async def test_ordinary_calls_stream_from_activities(env: WorkflowEnvironment) -
 
     plugin = DeepAgentsPlugin(
         model_provider=lambda _: GatedModel(responses=["ab"]),
-        streaming_events_topic="events",
+        stream_events_topic="events",
         streaming_batch_interval=timedelta(milliseconds=10),
         model_activity_options={"start_to_close_timeout": TIMEOUT},
     )
@@ -165,7 +165,7 @@ async def test_existing_chunk_subscribers_still_decode(
     plugin = DeepAgentsPlugin(
         model_provider=lambda _: FakeListChatModel(responses=["ab"]),
         streaming_topic="legacy",
-        streaming_events_topic="events",
+        stream_events_topic="events",
         streaming_batch_interval=timedelta(milliseconds=10),
     )
     queue = str(uuid4())

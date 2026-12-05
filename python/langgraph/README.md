@@ -475,15 +475,21 @@ class AstreamBridge:
 
 Bridge `"updates"`, `"values"` or `"debug"`. In workflow code `astream()` yields nothing for `"messages"`.
 
+### Model and tool events from Activities
+
+Set `stream_events_topic="agent-events"` on `LangGraphPlugin` and construct
+`WorkflowStream()` in the Workflow. Call the graph normally with `ainvoke()`
+and subscribe to `agent-events` with `WorkflowStreamClient`. Events from Activity
+nodes and tasks contain `event` and `name` fields, plus `text` on textual model
+chunks. Model and tool inputs and tool results are omitted. Text chunks are
+recorded in Workflow History through stream Signals. Enable this only where
+those chunks are safe to record.
+
+Use `stream_writer_topic` for raw `get_stream_writer()` values.
+`streaming_topic` is an alias for that setting. Give `stream_events_topic` and
+`stream_writer_topic` the same name to receive both kinds of payloads on one topic.
+
 ### Retry semantics
-
-
-For Activity-side model and tool events, set `streaming_events_topic="agent-events"`
-and host a `WorkflowStream()` in the Workflow. Call the graph with
-`ainvoke()` as usual and subscribe to `agent-events` using
-`WorkflowStreamClient`. Items contain an event name, a model or tool name,
-and text for textual model chunks. The events topic is separate from
-`streaming_topic`, which keeps its existing payload format.
 
 Streaming has **at-least-once** delivery per activity attempt. When an activity-wrapped node retries (transient failure, worker crash, etc.), the user function re-runs from scratch and re-publishes its writes — earlier publishes from the failed attempt are not rolled back. Subscribers should be ready to see duplicates and recover idempotently (e.g. dedupe on a sequence id you include in each chunk, or treat the stream as advisory and rely on the workflow's final result for state).
 

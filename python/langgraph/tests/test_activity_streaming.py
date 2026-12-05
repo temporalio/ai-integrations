@@ -4,6 +4,7 @@ from datetime import timedelta
 from typing import Any
 from uuid import uuid4
 
+import pytest
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import BaseMessage
@@ -44,7 +45,10 @@ class GatedModel(FakeListChatModel):
     ) -> AsyncIterator[ChatGenerationChunk]:
         first = True
         async for chunk in super()._astream(messages, stop, run_manager, **kwargs):
-            yield chunk
+            message = chunk.message.model_copy(
+                update={"content": [{"type": "text", "text": chunk.message.text}]}
+            )
+            yield ChatGenerationChunk(message=message)
             if first:
                 first = False
                 await continue_model.wait()
@@ -55,7 +59,7 @@ async def activity_node(state: State) -> State:
     writer({"custom": "before model"})
     model = GatedModel(responses=["ab"])
     response = await model.ainvoke(state["value"])
-    result = await uppercase.ainvoke({"value": response.content})
+    result = await uppercase.ainvoke({"value": response.text})
     writer({"custom": "after tool"})
     active.set()
     await release.wait()
@@ -74,20 +78,47 @@ class ActivityStreamingProbe:
         return result["value"]
 
 
-async def test_activity_streams_callbacks_while_running(client: Client) -> None:
-    active.clear()
-    continue_model.clear()
-    release.clear()
+def build_plugin(
+    writer_topic: str | None = None, events_topic: str | None = None
+) -> LangGraphPlugin:
     builder = StateGraph(State)
     builder.add_node("node", activity_node, metadata={"execute_in": "activity"})
     builder.add_edge(START, "node")
-    plugin = LangGraphPlugin(
+    return LangGraphPlugin(
         graphs={"activity-streaming-probe": builder},
         default_activity_options={"start_to_close_timeout": timedelta(seconds=15)},
-        streaming_topic="custom",
-        streaming_events_topic="agent",
+        stream_writer_topic=writer_topic,
+        stream_events_topic=events_topic,
         streaming_batch_interval=timedelta(milliseconds=10),
     )
+
+
+@pytest.mark.parametrize("writer_topic", ["custom", "agent"])
+async def test_activity_streams_callbacks_while_running(
+    client: Client, writer_topic: str
+) -> None:
+    before_history = None
+    if writer_topic == "custom":
+        continue_model.set()
+        release.set()
+        baseline = build_plugin()
+        baseline_queue = str(uuid4())
+        async with Worker(
+            client,
+            workflows=[ActivityStreamingProbe],
+            task_queue=baseline_queue,
+            plugins=[baseline],
+        ):
+            before = await client.start_workflow(
+                ActivityStreamingProbe.run, id=str(uuid4()), task_queue=baseline_queue
+            )
+            assert await asyncio.wait_for(before.result(), 8) == "AB"
+            before_history = await before.fetch_history()
+
+    active.clear()
+    continue_model.clear()
+    release.clear()
+    plugin = build_plugin(writer_topic=writer_topic, events_topic="agent")
     task_queue = str(uuid4())
     async with Worker(
         client,
@@ -109,16 +140,22 @@ async def test_activity_streams_callbacks_while_running(client: Client) -> None:
                     if item.data.get("text") == "a":
                         assert not active.is_set()
                         continue_model.set()
-                    if item.data.get("event") == "on_tool_end":
+                    if writer_topic == "agent":
+                        if item.data.get("custom") == "after tool":
+                            break
+                    elif item.data.get("event") == "on_tool_end":
                         break
             assert not release.is_set()
-            custom = WorkflowStreamClient.create(client, handle.id).topic("custom")
-            writes = []
-            async with asyncio.timeout(4):
-                async for item in custom.subscribe(from_offset=0):
-                    writes.append(item.data)
-                    if item.data.get("custom") == "after tool":
-                        break
+            writes = [item for item in captured if "custom" in item]
+            if writer_topic != "agent":
+                custom = WorkflowStreamClient.create(client, handle.id).topic(
+                    writer_topic
+                )
+                async with asyncio.timeout(4):
+                    async for item in custom.subscribe(from_offset=0):
+                        writes.append(item.data)
+                        if item.data.get("custom") == "after tool":
+                            break
             assert writes == [{"custom": "before model"}, {"custom": "after tool"}]
             events = [item["event"] for item in captured if "event" in item]
             assert events == [
@@ -132,9 +169,15 @@ async def test_activity_streams_callbacks_while_running(client: Client) -> None:
             assert [item["text"] for item in captured if "text" in item] == ["a", "b"]
             release.set()
             assert await asyncio.wait_for(handle.result(), 8) == "AB"
-            await Replayer(
-                workflows=[ActivityStreamingProbe], plugins=[plugin]
-            ).replay_workflow(await handle.fetch_history())
+            replayer = Replayer(workflows=[ActivityStreamingProbe], plugins=[plugin])
+            if before_history is not None:
+                await replayer.replay_workflow(before_history)
+            await replayer.replay_workflow(await handle.fetch_history())
         finally:
             continue_model.set()
             release.set()
+
+
+def test_stream_writer_topic_conflicts_with_legacy_alias() -> None:
+    with pytest.raises(ValueError, match="must match"):
+        LangGraphPlugin(streaming_topic="legacy", stream_writer_topic="custom")
