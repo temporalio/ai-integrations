@@ -7,6 +7,7 @@ string form. ``activity_as_tool`` and ``nexus_operation_as_tool`` follow the sam
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import timedelta
 from typing import Any, NamedTuple
@@ -99,6 +100,12 @@ class CaptionedChart(NamedTuple):
 
 
 @activity.defn
+async def file_and_image_untagged() -> tuple[ToolOutputFileContent, ToolOutputImage]:
+    # The dicts an Activity Worker on an older plugin sends for these models.
+    return ({"file_id": "file-abc"}, {"file_id": "file-img"})  # type: ignore[return-value]
+
+
+@activity.defn
 async def captioned_chart_tuple() -> CaptionedChart:
     return CaptionedChart(
         ToolOutputText(text="Sales"), ToolOutputImage(image_url=IMAGE_URL)
@@ -116,12 +123,14 @@ ACTIVITIES = {
     "captioned_file_or_image": captioned_file_or_image,
     "scored_caption": scored_caption,
     "captioned_chart_tuple": captioned_chart_tuple,
+    "file_and_image_untagged": file_and_image_untagged,
 }
 
 
 @nexusrpc.service
 class ChartService:
     chart: nexusrpc.Operation[str, ToolOutputImage]
+    report: nexusrpc.Operation[str, ToolOutputImage | ToolOutputFileContent]
 
 
 @nexusrpc.handler.service_handler(service=ChartService)
@@ -134,16 +143,26 @@ class ChartServiceHandler:
     ) -> ToolOutputImage:
         return ToolOutputImage(image_url=IMAGE_URL)
 
+    @nexusrpc.handler.sync_operation
+    async def report(
+        self,
+        ctx: nexusrpc.handler.StartOperationContext,  # type: ignore[reportUnusedParameter]
+        input: str,  # type: ignore[reportUnusedParameter]
+    ) -> ToolOutputImage | ToolOutputFileContent:
+        return ToolOutputFileContent(file_id="file-abc")
+
 
 @workflow.defn
 class ToolOutputWorkflow:
     @workflow.run
     async def run(self, tool: str) -> list[Any]:
         tools: list[Tool]
-        if tool == "nexus":
+        if tool in ("chart_nexus", "report_nexus"):
             tools = [
                 openai_agents.workflow.nexus_operation_as_tool(
-                    ChartService.chart,
+                    ChartService.chart
+                    if tool == "chart_nexus"
+                    else ChartService.report,
                     service=ChartService,
                     endpoint=make_nexus_endpoint_name(workflow.info().task_queue),
                     schedule_to_close_timeout=timedelta(seconds=10),
@@ -223,6 +242,14 @@ def _model(tool_name: str, arguments: str = "{}") -> TestModel:
             "captioned_chart_tuple",
             [{"type": "input_text", "text": "Sales"}, IMAGE_ITEM],
         ),
+        # Without a recorded type, each tuple position's annotation decides.
+        (
+            "file_and_image_untagged",
+            [
+                {"type": "input_file", "file_id": "file-abc"},
+                {"type": "input_image", "file_id": "file-img"},
+            ],
+        ),
     ],
 )
 async def test_activity_tool_output(client: Client, tool: str, expected: Any):
@@ -247,11 +274,21 @@ async def test_activity_tool_output(client: Client, tool: str, expected: Any):
 
 
 @pytest.mark.requires_local_server
-async def test_nexus_tool_output(client: Client, env: WorkflowEnvironment):
+@pytest.mark.parametrize(
+    "operation,expected",
+    [
+        ("chart", [IMAGE_ITEM]),
+        # Decoded as the declared union, a file with only a file_id fits the image too.
+        ("report", [{"type": "input_file", "file_id": "file-abc"}]),
+    ],
+)
+async def test_nexus_tool_output(
+    client: Client, env: WorkflowEnvironment, operation: str, expected: Any
+):
     if env.supports_time_skipping:
         pytest.skip("Nexus tests don't work with time-skipping server")
     async with AgentEnvironment(
-        model=_model("chart", '{"input": "sales"}'),
+        model=_model(operation, '{"input": "sales"}'),
         model_params=ModelActivityParameters(
             start_to_close_timeout=timedelta(seconds=30)
         ),
@@ -265,12 +302,12 @@ async def test_nexus_tool_output(client: Client, env: WorkflowEnvironment):
             )
             outputs = await client.execute_workflow(
                 ToolOutputWorkflow.run,
-                "nexus",
+                f"{operation}_nexus",
                 id=f"nexus-tool-output-{uuid.uuid4()}",
                 task_queue=worker.task_queue,
                 execution_timeout=timedelta(seconds=30),
             )
-    assert outputs == [[IMAGE_ITEM]]
+    assert outputs == [expected]
 
 
 def test_tool_output_payload_data_is_unchanged():
@@ -295,4 +332,6 @@ def test_tool_output_payload_data_is_unchanged():
         (payload,) = converter.to_payloads([value])
         assert payload.data == data
         (decoded,) = converter.from_payloads([payload])
+        # Workflow code that decodes the result itself gets the same plain value.
+        assert type(decoded) is type(json.loads(data))
         assert str(decoded) == text

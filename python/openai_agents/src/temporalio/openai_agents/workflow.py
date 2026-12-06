@@ -53,6 +53,11 @@ from temporalio.openai_agents._errors import (
     AgentsWorkflowError as AgentsWorkflowError,
 )
 from temporalio.openai_agents._openai_runner import _track_tool_operation
+from temporalio.openai_agents._tool_outputs import (
+    TOOL_OUTPUT_MODELS,
+    ToolResult,
+    tool_result_hint,
+)
 from temporalio.openai_agents.sandbox._temporal_sandbox_client import (
     TemporalSandboxClient,
 )
@@ -124,7 +129,6 @@ async def _tool_argument_error(
     return result
 
 
-_TOOL_OUTPUT_MODELS = (ToolOutputText, ToolOutputImage, ToolOutputFileContent)
 _TOOL_OUTPUT: TypeAdapter[ToolOutputText | ToolOutputImage | ToolOutputFileContent] = (
     TypeAdapter(ToolOutputText | ToolOutputImage | ToolOutputFileContent)
 )
@@ -158,27 +162,66 @@ def _tool_output_models(annotation: Any) -> tuple[type[BaseModel], ...]:
     dict, which a dict without ``type`` could then be.
     """
     leaves = [leaf for leaf in _annotation_leaves(annotation) if leaf is not type(None)]
-    if not leaves or any(leaf not in _TOOL_OUTPUT_MODELS for leaf in leaves):
+    if not leaves or any(leaf not in TOOL_OUTPUT_MODELS for leaf in leaves):
         return ()
     return tuple(dict.fromkeys(leaves))
 
 
-def _tool_output_item(value: Any, declared: tuple[type[BaseModel], ...]) -> Any | None:
+def _item_annotations(annotation: Any, count: int) -> list[Any]:
+    """Return the annotation of each item of a list or tuple result of ``count`` items."""
+    origin = typing.get_origin(annotation)
+    if origin is typing.Annotated:
+        return _item_annotations(typing.get_args(annotation)[0], count)
+    args = typing.get_args(annotation)
+    if origin is tuple and args and Ellipsis not in args:
+        if len(args) == count:
+            return list(args)
+    elif origin in (list, tuple, collections.abc.Sequence) and args:
+        return [args[0]] * count
+    elif (
+        isinstance(annotation, type)
+        and issubclass(annotation, tuple)
+        and hasattr(annotation, "_fields")
+    ):
+        # A named tuple: one annotation per field.
+        try:
+            hints = typing.get_type_hints(annotation)
+        except Exception:
+            hints = {}
+        fields = [hints.get(name) for name in annotation._fields]  # type: ignore[attr-defined]
+        if len(fields) == count and all(field is not None for field in fields):
+            return fields
+    return [annotation] * count
+
+
+def _tool_output_item(
+    value: Any, declared: tuple[type[BaseModel], ...], tool_output_type: Any = None
+) -> Any | None:
     """Return ``value`` as one text, image or file tool output, or None if it isn't one.
 
-    A dict with a ``type`` is read as the Agents SDK reads it. A dict decoded from one
-    of these models gets the ``type`` its payload names. A dict without either, as an
-    Activity Worker on an older plugin sends these models, is built as the one
-    declared model it fits, and is not a tool output if it fits several.
+    ``tool_output_type`` is the ``type`` the result's payload names for it, which
+    decides between models a value fits equally, such as a file and an image that
+    only have a ``file_id``. Otherwise a dict with a ``type`` is read as the Agents
+    SDK reads it. A dict without one, as an Activity Worker on an older plugin sends
+    these models, is built as the one declared model it fits, and is not a tool output
+    if it fits several.
     """
-    if isinstance(value, _TOOL_OUTPUT_MODELS):
+    if isinstance(tool_output_type, str):
+        fields = (
+            value.model_dump(exclude_unset=True)
+            if isinstance(value, BaseModel)
+            else value
+        )
+        if not isinstance(fields, dict):
+            return None
+        try:
+            return _TOOL_OUTPUT.validate_python({**fields, "type": tool_output_type})
+        except ValidationError:
+            return None
+    if isinstance(value, TOOL_OUTPUT_MODELS):
         return value
     if not isinstance(value, dict):
         return None
-    # Set by the plugin's payload converter.
-    tool_output_type = getattr(value, "tool_output_type", None)
-    if isinstance(tool_output_type, str):
-        value = {**value, "type": tool_output_type}
     if "type" in value:
         try:
             _TOOL_OUTPUT.validate_python(value)
@@ -194,38 +237,61 @@ def _tool_output_item(value: Any, declared: tuple[type[BaseModel], ...]) -> Any 
     return fits[0] if len(fits) == 1 else None
 
 
-def _structured_tool_output(result: Any, annotation: Any = None) -> Any | None:
+def _structured_tool_output(
+    result: Any, annotation: Any = None, types: Any = None
+) -> Any | None:
     """Return a result that is a text, image or file output, or a list of them.
 
-    Returns None for any other result, which the tool sends as its string form.
+    ``types`` is what the result's payload names: a type, or one type or None per
+    item. Returns None for any other result, which the tool sends as its string form.
     """
-    declared = _tool_output_models(annotation)
     if isinstance(result, (list, tuple)):
-        items = [_tool_output_item(item, declared) for item in result]
+        count = len(result)
+        item_types = types if isinstance(types, list) and len(types) == count else []
+        items = [
+            _tool_output_item(
+                item,
+                _tool_output_models(item_annotation),
+                item_types[index] if item_types else None,
+            )
+            for index, (item, item_annotation) in enumerate(
+                zip(result, _item_annotations(annotation, count))
+            )
+        ]
         if items and all(item is not None for item in items):
             return items
         return None
-    return _tool_output_item(result, declared)
+    return _tool_output_item(
+        result,
+        _tool_output_models(annotation),
+        types if isinstance(types, str) else None,
+    )
 
 
 def _tool_output(result: Any, annotation: Any = None) -> Any:
     """Return an activity or Nexus operation result as the tool's output.
 
-    A text, image or file output, or a non-empty list of them, goes to the Agents SDK
-    as such, so the model receives it as it would from a ``function_tool``. Any other
-    result, and every result of a run that started before this behavior, is sent as
-    its string form.
+    ``result`` is the ``ToolResult`` the plugin's converter decodes for the tool, or a
+    plain value. A text, image or file output, or a non-empty list of them, goes to the
+    Agents SDK as such, so the model receives it as it would from a ``function_tool``.
+    Any other result, and every result of a run that started before this behavior, is
+    sent as its string form.
 
     Raises:
         ToolSerializationError: If the result is sent as a string and ``str()`` fails.
     """
-    structured = _structured_tool_output(result, annotation)
+    value, types = (
+        (result.value, result.types)
+        if isinstance(result, ToolResult)
+        else (result, None)
+    )
+    structured = _structured_tool_output(value, annotation, types)
     if structured is not None and temporal_workflow.patched(
         _STRUCTURED_TOOL_OUTPUT_PATCH
     ):
         return structured
     try:
-        return str(result)
+        return str(value)
     except Exception as e:
         raise ToolSerializationError(
             "You must return a string representation of the tool output, or something we can call str() on"
@@ -533,6 +599,7 @@ def activity_as_tool(
             versioning_intent=versioning_intent,
             summary=summary or schema.description,
             priority=priority,
+            result_type=tool_result_hint(None),
         )
         return _tool_output(result, ret.ret_type)
 
@@ -632,9 +699,12 @@ def nexus_operation_as_tool(
         # Workflow itself is cancelled.
         with _track_tool_operation() as tracked:
             try:
+                # Started by name, as an operation object would replace output_type
+                # with its own. The command Temporal records is the same.
                 handle = await nexus_client.start_operation(
-                    operation,
+                    operation.name,
                     arg,
+                    output_type=tool_result_hint(operation.output_type),
                     schedule_to_close_timeout=schedule_to_close_timeout,
                     cancellation_type=cancellation_type,
                 )
@@ -645,7 +715,7 @@ def nexus_operation_as_tool(
                 if tracked.cancelled and isinstance(e.cause, CancelledError):
                     raise asyncio.CancelledError() from e
                 raise
-        return _tool_output(result)
+        return _tool_output(result, operation.output_type)
 
     return FunctionTool(
         name=schema.name,
