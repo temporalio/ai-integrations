@@ -4851,21 +4851,21 @@ async def test_mcp_server(client: Client, mode: str):
             ]
 
 
-async def test_auto_heartbeater_interval_heartbeats_without_timeout():
-    from temporalio.openai_agents._heartbeat_decorator import auto_heartbeater
+async def test_heartbeating_interval_heartbeats_without_timeout():
+    from temporalio.openai_agents._heartbeat_decorator import heartbeating
     from temporalio.testing import ActivityEnvironment
 
     heartbeats: list[Any] = []
     env = ActivityEnvironment()  # no heartbeat timeout
     env.on_heartbeat = lambda *details: heartbeats.append(details)
 
-    @auto_heartbeater(interval=0.01)
     async def fixed_interval() -> None:
-        await asyncio.sleep(0.1)
+        async with heartbeating(interval=0.01):
+            await asyncio.sleep(0.1)
 
-    @auto_heartbeater
     async def from_timeout() -> None:
-        await asyncio.sleep(0.1)
+        async with heartbeating():
+            await asyncio.sleep(0.1)
 
     # A fixed interval heartbeats whatever the timeout, as the stateful MCP
     # session needs; the default heartbeats only with a heartbeat timeout.
