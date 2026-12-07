@@ -5,7 +5,7 @@ resolution-markers = [
     "python_full_version >= '3.15'",
     "python_full_version == '3.14.*'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten'",
-    "python_full_version < '3.12' or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten')",
+    "(python_full_version < '3.14' and sys_platform != 'emscripten') or (python_full_version < '3.12' and sys_platform == 'emscripten')",
 ]
 
 [options]
@@ -502,7 +502,7 @@ wheels = [
 
 [[package]]
 name = "locus-sdk"
-version = "6.8.0"
+version = "6.8.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
@@ -510,9 +510,9 @@ dependencies = [
     { name = "pydantic-settings" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c1/de/e176f6976d7e557fc1e8591b193597da5e2199c9a10f3e52f9b6c0c8c088/locus_sdk-6.8.0.tar.gz", hash = "sha256:beb64766b1229dfe56b4a04d1d67a5665c1d023e95ad8d7ae4360574d1433cd6", size = 3251951, upload-time = "2026-11-26T01:18:29.974Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1a/04/c000d6079376fa361c1f95dce652c46b078e4b3c42b304904dd42f92bcfd/locus_sdk-6.8.6.tar.gz", hash = "sha256:931f249588424b0f0aea8d84d479272eaacdc6d2f82c1d3cfc33e48597345bd7", size = 3264845, upload-time = "2026-12-07T20:20:49.849Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f0/01/9d6c68d4759b6f5d57fe8e96320bc9fa7237815eaa831f164210a47b5ef0/locus_sdk-6.8.0-py3-none-any.whl", hash = "sha256:50aaa873d287e9df6fa9ead47201f4274eabeb51c6b60c1d8aa3e996d439562c", size = 1996862, upload-time = "2026-11-26T01:18:28.219Z" },
+    { url = "https://files.pythonhosted.org/packages/51/52/778ae0469e10364ef4537730dcc19bba5824b6058027a5e2cbf16ee861e5/locus_sdk-6.8.6-py3-none-any.whl", hash = "sha256:87b81721919083e72d7b48e786be8f71c9f027eb140433863612d1a633c6ec59", size = 2001368, upload-time = "2026-12-07T20:20:47.81Z" },
 ]
 
 [[package]]
@@ -1347,7 +1347,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "locus-sdk", specifier = ">=6.8,<7" },
+    { name = "locus-sdk", specifier = ">=6.8.6,<7" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2,<3" },
     { name = "mcp-types", marker = "extra == 'mcp'", specifier = ">=2,<3" },
     { name = "pydantic", specifier = ">=2.0.0,<3" },
