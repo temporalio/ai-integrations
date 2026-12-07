@@ -15,17 +15,8 @@ from claude_agent_sdk import (
 )
 
 from temporalio.claude_agent_sdk._constants import MAX_WORKER_CONNECT_ATTEMPTS
-from temporalio.claude_agent_sdk._transport import TemporalTransport
-from temporalio.exceptions import ActivityError, ApplicationError, CancelledError
-
-
-def _should_raise(error: ActivityError) -> bool:
-    cause = error.cause
-
-    if isinstance(cause, CancelledError):
-        return True
-
-    return isinstance(cause, ApplicationError) and cause.non_retryable
+from temporalio.claude_agent_sdk._transport import TemporalTransport, _should_raise
+from temporalio.exceptions import ActivityError, ApplicationError
 
 
 class TemporalClaudeSDKClient(ClaudeSDKClient):

@@ -120,9 +120,7 @@ class TemporalTransportActivities:
     def _get_connection(self, connection_id: str) -> _ClaudeCodeConnection:
         connection = self._connections.get(connection_id)
         if connection is None:
-            raise ApplicationError(
-                "Claude Code connection is not reserved.", non_retryable=True
-            )
+            raise ApplicationError("Claude Code connection is not reserved.")
         return connection
 
 

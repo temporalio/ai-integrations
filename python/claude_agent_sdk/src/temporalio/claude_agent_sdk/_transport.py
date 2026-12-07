@@ -47,9 +47,17 @@ from temporalio.exceptions import (
     ActivityError,
     ApplicationError,
     CancelledError,
+    RetryState,
     TimeoutError,
     TimeoutType,
 )
+
+
+def _should_raise(error: ActivityError) -> bool:
+    if isinstance(error.cause, CancelledError):
+        return True
+
+    return error.retry_state == RetryState.NON_RETRYABLE_FAILURE
 
 
 async def _no_hook(task_queue: str) -> None:  # pyright: ignore[reportUnusedParameter]
@@ -160,6 +168,9 @@ class TemporalTransport(Transport):
                 return
             except ActivityError as error:
                 await self.close()
+
+                if error.activity_type == CONNECT and _should_raise(error):
+                    raise
 
                 if attempt == MAX_WORKER_CONNECT_ATTEMPTS - 1:
                     raise ApplicationError(

@@ -29,15 +29,16 @@ from temporalio.claude_agent_sdk import (
     TemporalClaudeSDKClient,
     TemporalTransport,
 )
-from temporalio.claude_agent_sdk._client import (
+from temporalio.claude_agent_sdk._constants import WRITE
+from temporalio.claude_agent_sdk._transport import (
     _should_raise,  # pyright: ignore[reportPrivateUsage]
 )
-from temporalio.claude_agent_sdk._constants import WRITE
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.exceptions import (
     ActivityError,
     ApplicationError,
     CancelledError,
+    RetryState,
     TimeoutError,
     TimeoutType,
 )
@@ -124,21 +125,31 @@ def test_the_cli_gets_the_options_env() -> None:
 
 
 @pytest.mark.parametrize(
-    ("cause", "raised"),
+    ("cause", "retry_state", "raised"),
     [
-        (ApplicationError("rejected prompt", non_retryable=True), True),
-        (CancelledError(), True),
-        (ApplicationError("pipe closed"), False),
+        (
+            ApplicationError("rejected prompt", non_retryable=True),
+            RetryState.NON_RETRYABLE_FAILURE,
+            True,
+        ),
+        (
+            ApplicationError("rejected prompt", type="Rejected"),
+            RetryState.NON_RETRYABLE_FAILURE,
+            True,
+        ),
+        (CancelledError(), None, True),
+        (ApplicationError("pipe closed"), RetryState.MAXIMUM_ATTEMPTS_REACHED, False),
         (
             TimeoutError(
                 "heartbeat", type=TimeoutType.HEARTBEAT, last_heartbeat_details=[]
             ),
+            RetryState.TIMEOUT,
             False,
         ),
     ],
 )
 def test_the_client_reconnects_unless_the_failure_should_raise(
-    cause: BaseException, raised: bool
+    cause: BaseException, retry_state: RetryState | None, raised: bool
 ) -> None:
     error = ActivityError(
         "failed",
@@ -147,7 +158,7 @@ def test_the_client_reconnects_unless_the_failure_should_raise(
         identity="",
         activity_type=WRITE,
         activity_id="1",
-        retry_state=None,
+        retry_state=retry_state,
     )
     error.__cause__ = cause
 
@@ -275,6 +286,38 @@ async def test_claude_code_can_run_on_workers_of_its_own(
         )
 
     assert result == [RESULT]
+
+
+async def test_a_connector_that_rejects_startup_fails_the_workflow_with_its_error(
+    env: WorkflowEnvironment, cli: LocalCli
+) -> None:
+    class RejectingConnector:
+        async def connect(self, request: ConnectActivityInput) -> Transport:
+            del request
+            raise ApplicationError("No Docker Sandbox quota left", non_retryable=True)
+
+    task_queue = str(uuid.uuid4())
+    async with Worker(
+        env.client,
+        task_queue=task_queue,
+        workflows=[TransportWorkflow],
+        plugins=[ClaudeAgentSDKPlugin(connector=RejectingConnector())],
+    ):
+        with pytest.raises(WorkflowFailureError) as raised:
+            await asyncio.wait_for(
+                env.client.execute_workflow(
+                    TransportWorkflow.run,
+                    args=[str(cli.cli_path), [RESULT]],
+                    id=task_queue,
+                    task_queue=task_queue,
+                ),
+                timeout=20,
+            )
+
+    error = raised.value.cause
+    assert isinstance(error, ActivityError)
+    assert isinstance(error.cause, ApplicationError)
+    assert error.cause.message == "No Docker Sandbox quota left"
 
 
 async def test_the_plugin_can_be_registered_on_the_client(

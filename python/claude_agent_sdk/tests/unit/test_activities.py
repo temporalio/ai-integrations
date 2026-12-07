@@ -128,11 +128,11 @@ async def test_closing_a_connection_ends_its_read_when_claude_code_must_be_stopp
     await read
 
 
-async def test_an_activity_for_a_connection_never_reserved_fails_for_good() -> None:
+async def test_an_activity_for_a_connection_not_reserved_can_be_retried() -> None:
     with pytest.raises(ApplicationError) as raised:
         await ActivityEnvironment().run(activities().end_input, "missing")
 
-    assert raised.value.non_retryable
+    assert not raised.value.non_retryable
 
 
 async def test_closing_every_connection_logs_each_that_failed(
