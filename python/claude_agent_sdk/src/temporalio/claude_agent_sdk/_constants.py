@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from datetime import timedelta
 from typing import Final
 
+from claude_agent_sdk import CLINotFoundError
+
 from temporalio import workflow
 from temporalio.common import RetryPolicy
 
@@ -43,7 +45,9 @@ CONNECT_OPTIONS: Final[workflow.ActivityConfig] = {
     "heartbeat_timeout": timedelta(seconds=10),
     "start_to_close_timeout": timedelta(minutes=5),
     "schedule_to_start_timeout": timedelta(seconds=10),
-    "retry_policy": RetryPolicy(maximum_attempts=3),
+    "retry_policy": RetryPolicy(
+        maximum_attempts=3, non_retryable_error_types=[CLINotFoundError.__name__]
+    ),
 }
 
 WRITE_OPTIONS: Final[workflow.ActivityConfig] = {

@@ -320,6 +320,22 @@ async def test_a_connector_that_rejects_startup_fails_the_workflow_with_its_erro
     assert error.cause.message == "No Docker Sandbox quota left"
 
 
+async def test_a_cli_path_that_does_not_exist_fails_the_workflow_without_retrying(
+    env: WorkflowEnvironment,
+) -> None:
+    async with start_workflow(
+        env.client, TransportWorkflow, "/missing/claude", [RESULT]
+    ) as handle:
+        with pytest.raises(WorkflowFailureError) as raised:
+            await asyncio.wait_for(handle.result(), timeout=20)
+
+    error = raised.value.cause
+    assert isinstance(error, ActivityError)
+    assert error.retry_state == RetryState.NON_RETRYABLE_FAILURE
+    assert isinstance(error.cause, ApplicationError)
+    assert error.cause.type == "CLINotFoundError"
+
+
 async def test_the_plugin_can_be_registered_on_the_client(
     env: WorkflowEnvironment, cli: LocalCli
 ) -> None:

@@ -232,6 +232,51 @@ class StreamingWorkflow:
 
 
 @workflow.defn
+class ReconnectingWorkflow:
+    """Asks ``first`` with a query context, then disconnects and connects again with ``second`` as the prompt."""
+
+    @workflow.run
+    async def run(self, cli_path: str, first: str, second: str) -> None:
+        async with TemporalClaudeSDKClient(
+            sdk.ClaudeAgentOptions(cli_path=cli_path)
+        ) as client:
+            await client.query(first, query_context="first")
+            async for _ in client.receive_response():
+                pass
+
+            await client.disconnect()
+            await client.connect(second)
+            async for _ in client.receive_response():
+                pass
+
+
+@workflow.defn
+class PromptOnConnectWorkflow:
+    """Connects with ``prompt``, whose write waits in a ``before_write`` hook until the Workflow is cancelled."""
+
+    def __init__(self) -> None:
+        self.writes = 0
+
+    @workflow.run
+    async def run(self, cli_path: str, prompt: str) -> None:
+        async def before_write(task_queue: str) -> None:
+            del task_queue
+            self.writes += 1
+            if self.writes == 2:
+                await workflow.wait_condition(lambda: False)
+
+        client = TemporalClaudeSDKClient(
+            sdk.ClaudeAgentOptions(cli_path=cli_path),
+            hooks={"before_write": before_write},
+        )
+        await client.connect(prompt)
+
+    @workflow.query
+    def prompt_waiting(self) -> bool:
+        return self.writes == 2
+
+
+@workflow.defn
 class ForkingWorkflow:
     """Asks in a new session, then in a fork of it, then in the original again."""
 

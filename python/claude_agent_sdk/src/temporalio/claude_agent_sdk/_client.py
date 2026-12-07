@@ -88,6 +88,9 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
 
                 if attempt == MAX_WORKER_CONNECT_ATTEMPTS - 1 or _should_raise(error):
                     raise
+            except BaseException:
+                await self.disconnect()
+                raise
 
     async def query(
         self,
@@ -162,6 +165,7 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
                         )
 
                         self._prompt = None
+                        self._temporal_transport.set_query_context(None)
                         reply_id = None
                         await self._temporal_transport.after_turn()
                     yield message

@@ -60,6 +60,8 @@ from tests.helpers.workflows import (
     ForkingWorkflow,
     Hook,
     OneShotWorkflow,
+    PromptOnConnectWorkflow,
+    ReconnectingWorkflow,
     StreamingWorkflow,
     bash,
     tool_use,
@@ -881,3 +883,47 @@ async def test_connection_hooks_publish_partial_messages_the_workflow_also_gets(
         ["AssistantMessage", ["Hello."]],
         ["Result", "Hello."],
     ]
+
+
+class RecordResultContexts(ConnectionHooks):
+    """Records the query context each turn's result arrives in."""
+
+    seen: list[Any] = []
+
+    async def on_message(self, message: Output, query_context: Any) -> None:
+        if message.get("type") == "result":
+            self.seen.append(query_context)
+
+
+async def test_a_new_prompt_on_connect_drops_the_last_turns_query_context(
+    harness: Harness,
+) -> None:
+    harness.answers = {"hello": "Hi.", "bye": "Bye."}
+    harness.plugin = ClaudeAgentSDKPlugin(connection_hooks=RecordResultContexts)
+    RecordResultContexts.seen = []
+
+    async with harness.start(
+        ReconnectingWorkflow, str(harness.cli_path), "hello", "bye"
+    ) as handle:
+        await handle.result()
+
+    assert harness.asked == ["hello", "bye"]
+    assert RecordResultContexts.seen == ["first", None]
+
+
+async def test_cancelling_the_workflow_while_connect_sends_its_prompt_stops_claude_code(
+    harness: Harness,
+) -> None:
+    async with harness.start(
+        PromptOnConnectWorkflow, str(harness.cli_path), "hello"
+    ) as handle:
+        while not await handle.query(PromptOnConnectWorkflow.prompt_waiting):
+            await asyncio.sleep(0.05)
+
+        await handle.cancel()
+
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+
+        assert harness.running() == []
+    assert harness.asked == []
