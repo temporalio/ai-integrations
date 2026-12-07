@@ -74,9 +74,6 @@ class _NoopTransportHooks:
     after_turn: Callable[[str], Awaitable[None]] = _no_hook
     after_close: Callable[[str], Awaitable[None]] = _no_hook
 
-# Set by the Claude Agent SDK from options.client_app.
-_CLIENT_APP_ENV = "CLAUDE_AGENT_SDK_CLIENT_APP"
-
 
 class TemporalTransport(Transport):
     """A Claude Agent SDK ``Transport`` for Workflows that uses Activities for process I/O."""
@@ -113,8 +110,7 @@ class TemporalTransport(Transport):
         # own transport.
         if getattr(options, "session_store", None) is not None:
             raise ValueError(
-                f"{type(self).__name__} does not support options.session_store: "
-                "the Claude Agent SDK would call the store from Workflow code"
+                f"{type(self).__name__} does not support options.session_store."
             )
 
         self._options = options
@@ -393,7 +389,7 @@ class TemporalTransport(Transport):
         # variable in options.env. Older SDKs don't have the option.
         client_app = getattr(options, "client_app", None)
         if client_app is not None:
-            env[_CLIENT_APP_ENV] = client_app
+            env["CLAUDE_AGENT_SDK_CLIENT_APP"] = client_app
 
         return ConnectActivityInput(
             args,

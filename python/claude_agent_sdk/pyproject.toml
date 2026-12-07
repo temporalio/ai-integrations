@@ -17,8 +17,8 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  # The plugin subclasses claude_agent_sdk._internal.transport.subprocess_cli.SubprocessCLITransport
-  # and calls the private types._configure_can_use_tool, which a new minor can move.
+  # The plugin uses the private claude_agent_sdk._internal.transport.subprocess_cli.SubprocessCLITransport
+  # (its _build_command and _cli_path) and types._configure_can_use_tool, which a new minor can move.
   "claude-agent-sdk>=0.2.163,<0.3",
   "temporalio>=1.36.0,<2",
 ]
