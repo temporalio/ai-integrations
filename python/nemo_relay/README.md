@@ -221,10 +221,10 @@ Otherwise a person is asked about a call that is rejected after the approval.
   given, the plugin registers a second Activity type, `nemo_relay.governed.<activity name>`, that
   runs the same function through Relay. A governed tool call is scheduled on that type. A Worker
   that has the Activity but not the plugin fails the task as not registered, and Temporal retries
-  it until a Worker with the plugin takes it. So during a rollout the call waits. It does not run
-  without its guardrails, unless that Worker has a dynamic Activity (see [Limits](#limits)). The
-  Worker that runs the Workflow needs the plugin too: without it the tool starts no Activity and
-  the Workflow Task fails.
+  it until a Worker with the plugin takes it, as long as the Activity's Retry Policy and timeouts
+  allow. So during a rollout the call waits. It does not run without its guardrails, unless that
+  Worker has a dynamic Activity (see [Limits](#limits)). The Worker that runs the Workflow needs
+  the plugin too: without it the tool starts no Activity and the Workflow Task fails.
 - **Errors keep their type.** Relay turns an exception raised inside a managed call into a
   `RuntimeError`. The plugin raises the Activity's original exception again, so a non-retryable
   `ApplicationError` stays non-retryable. Only a guardrail rejection becomes
