@@ -26,6 +26,7 @@ cadence.
 | [`python/locus`](python/locus) | [![PyPI](https://img.shields.io/pypi/v/temporalio-locus.svg)](https://pypi.org/project/temporalio-locus/) (Pre-release) |
 | [`python/mcp`](python/mcp) | [![PyPI](https://img.shields.io/pypi/v/temporalio-mcp.svg)](https://pypi.org/project/temporalio-mcp/) (Public Preview) |
 | [`python/microsoft_agent_framework`](python/microsoft_agent_framework) | [![PyPI](https://img.shields.io/pypi/v/temporalio-microsoft-agent-framework.svg)](https://pypi.org/project/temporalio-microsoft-agent-framework/) (Pre-release) |
+| [`python/nemo_relay`](python/nemo_relay) | [![PyPI](https://img.shields.io/pypi/v/temporalio-nemo-relay.svg)](https://pypi.org/project/temporalio-nemo-relay/) (Pre-release) |
 | [`python/openai_codex`](python/openai_codex) | [![PyPI](https://img.shields.io/pypi/v/temporalio-openai-codex.svg)](https://pypi.org/project/temporalio-openai-codex/) (Pre-release) |
 | [`python/openai_agents`](python/openai_agents) | [![PyPI](https://img.shields.io/pypi/v/temporalio-openai-agents.svg)](https://pypi.org/project/temporalio-openai-agents/) |
 | [`python/strands_agents`](python/strands_agents) | [![PyPI](https://img.shields.io/pypi/v/temporalio-strands-agents.svg)](https://pypi.org/project/temporalio-strands-agents/) |

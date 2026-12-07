@@ -32,7 +32,6 @@ import (
 	"go.opentelemetry.io/otel"
 	otellog "go.opentelemetry.io/otel/log"
 	logembedded "go.opentelemetry.io/otel/log/embedded"
-	otelloglobal "go.opentelemetry.io/otel/log/global"
 	lognoop "go.opentelemetry.io/otel/log/noop"
 	"go.opentelemetry.io/otel/metric"
 	metricembedded "go.opentelemetry.io/otel/metric/embedded"
@@ -192,7 +191,7 @@ func pointGlobalsAt(t *testing.T, tp trace.TracerProvider, lp otellog.LoggerProv
 	t.Helper()
 	installGlobalsOnce.Do(func() {
 		otel.SetTracerProvider(globalSwitchTracer)
-		otelloglobal.SetLoggerProvider(globalSwitchLogger)
+		otel.SetLoggerProvider(globalSwitchLogger)
 		otel.SetMeterProvider(globalSwitchMeter)
 	})
 	globalSwitchTracer.set(tp)
@@ -658,7 +657,7 @@ func instrumentGateWorkflow(ctx workflow.Context) error {
 	}
 	fg.Record(adkCtx, 8)
 
-	logger := otelloglobal.GetLoggerProvider().Logger("gate-probe")
+	logger := otel.GetLoggerProvider().Logger("gate-probe")
 	if err := enabled("Logger", logger.Enabled(adkCtx, otellog.EnabledParameters{})); err != nil {
 		return err
 	}

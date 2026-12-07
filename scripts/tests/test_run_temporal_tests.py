@@ -1,4 +1,4 @@
-"""A test run retries only a verified outage of its own Temporal server."""
+"""The launcher retries only recognized infrastructure failures."""
 
 from __future__ import annotations
 
@@ -49,6 +49,12 @@ def test_download_restarts_after_a_response_body_failure(monkeypatch, cli_archiv
 
     assert launcher.download_cli().read_bytes() == binary
     assert download.call_count == 2
+    request = download.call_args.args[0]
+    assert request.full_url == (
+        f"https://temporal.download/cli/archive/v{launcher.CLI_VERSION}"
+        "?platform=linux&arch=amd64&format=tar.gz"
+    )
+    assert request.get_header("User-agent") == "ai-integrations-test-launcher"
     assert launcher.download_cli().read_bytes() == binary
     assert download.call_count == 2
 
@@ -72,7 +78,7 @@ def test_download_checksum_mismatch_is_terminal(monkeypatch, cli_archive):
         (130, [], False),
     ],
 )
-def test_failed_tests_require_sustained_server_outage(monkeypatch, shutdown_status, health, retry):
+def test_failed_tests_require_sustained_server_outage(monkeypatch, tmp_path, shutdown_status, health, retry):
     monkeypatch.setenv(launcher.TEST_ADDRESS, "127.0.0.1:4567")
     tests = MagicMock()
     tests.__enter__.return_value = tests
@@ -82,7 +88,7 @@ def test_failed_tests_require_sustained_server_outage(monkeypatch, shutdown_stat
     monkeypatch.setattr(launcher, "server_healthy", probe)
     monkeypatch.setattr(launcher.time, "sleep", Mock())
 
-    status, outage = launcher.run_tests(Path("temporal"), Mock(), "127.0.0.1:1234", ["test"])
+    status, outage = launcher.run_tests(Path("temporal"), Mock(), "127.0.0.1:1234", ["test"], tmp_path / "winsock")
 
     assert status == shutdown_status
     assert bool(outage) == retry
@@ -90,7 +96,56 @@ def test_failed_tests_require_sustained_server_outage(monkeypatch, shutdown_stat
     assert launcher.subprocess.Popen.call_args.kwargs["env"][launcher.TEST_ADDRESS] == "127.0.0.1:1234"
 
 
-def test_server_exit_stops_the_active_test_runner(monkeypatch):
+@pytest.mark.parametrize(
+    ("phase", "winerror", "module", "expected"),
+    [
+        ("setup", 10055, "socket", True),
+        ("setup", 10054, "socket", False),
+        ("setup", 10055, "test_provider", False),
+        ("call", 10055, "socket", False),
+    ],
+)
+def test_pytest_reports_winsock_socket_setup_failure(monkeypatch, tmp_path, phase, winerror, module, expected):
+    marker = tmp_path / "winsock"
+    monkeypatch.setenv(launcher.WINSOCK_FAILURE_MARKER, str(marker))
+    error = OSError("synthetic socket error")
+    error.winerror = winerror
+    namespace = {"__name__": module, "error": error}
+    exec("def _fallback_socketpair():\n    raise error", namespace)
+    with pytest.raises(OSError) as excinfo:
+        namespace["_fallback_socketpair"]()
+
+    launcher.pytest_exception_interact(Mock(excinfo=excinfo), Mock(when=phase))
+
+    assert marker.exists() == expected
+
+
+@pytest.mark.parametrize("invocation", [["pytest"], ["python", "-m", "pytest"]])
+@pytest.mark.parametrize(
+    ("status", "reported", "retry"),
+    [(1, True, True), (1, False, False), (0, True, False), (130, True, False), (0xC000013A, True, False)],
+)
+def test_windows_pytest_retry_uses_reported_socket_error(monkeypatch, tmp_path, invocation, status, reported, retry):
+    monkeypatch.setattr(launcher.sys, "platform", "win32")
+    marker = tmp_path / "winsock"
+    tests = MagicMock()
+    tests.__enter__.return_value = tests
+    tests.poll.return_value = status
+    popen = Mock(return_value=tests)
+    monkeypatch.setattr(launcher.subprocess, "Popen", popen)
+    monkeypatch.setattr(launcher, "server_healthy", Mock(return_value=True))
+    if reported:
+        marker.touch()
+
+    result, reason = launcher.run_tests(Path("temporal"), Mock(), "127.0.0.1:1234", [*invocation, "-n", "4"], marker)
+
+    assert popen.call_args.args[0] == [*invocation, "-p", "run_temporal_tests", "-n", "4"]
+    assert popen.call_args.kwargs["env"][launcher.WINSOCK_FAILURE_MARKER] == str(marker)
+    assert result == status
+    assert reason == ("Windows pytest socket-pair setup failed with WinError 10055" if retry else None)
+
+
+def test_server_exit_stops_the_active_test_runner(monkeypatch, tmp_path):
     tests = MagicMock()
     tests.__enter__.return_value = tests
     tests.poll.return_value = None
@@ -100,7 +155,7 @@ def test_server_exit_stops_the_active_test_runner(monkeypatch):
     server = Mock()
     server.poll.return_value = 23
 
-    status, outage = launcher.run_tests(Path("temporal"), server, "127.0.0.1:1234", ["test"])
+    status, outage = launcher.run_tests(Path("temporal"), server, "127.0.0.1:1234", ["test"], tmp_path / "winsock")
 
     assert status != 0
     assert outage == "Temporal dev server exited with status 23 during tests"
