@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from dataclasses import dataclass
@@ -23,7 +24,13 @@ from agent_framework import (
 
 from temporalio import workflow
 from temporalio.client import Client
-from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
+from temporalio.contrib.pydantic import pydantic_data_converter
+from temporalio.contrib.workflow_streams import (
+    PublishEntry,
+    PublishInput,
+    WorkflowStream,
+    WorkflowStreamClient,
+)
 from temporalio.exceptions import ApplicationError
 from temporalio.microsoft_agent_framework import (
     MicrosoftAgentFrameworkPlugin,
@@ -633,16 +640,37 @@ class _CitedFirstClient:
 
 
 async def _publish_streamed_call(
-    monkeypatch: pytest.MonkeyPatch, client: Any, fake: FakeWorkflowStream
+    monkeypatch: pytest.MonkeyPatch,
+    client: Any,
+    fake: FakeWorkflowStream,
+    topic: str = "events",
 ) -> None:
     install_fake_stream(monkeypatch, fake)
     activities = ChatClientActivities({"model": lambda: client})
-    await ActivityEnvironment().run(
+    env = ActivityEnvironment()
+    env.payload_converter = pydantic_data_converter.payload_converter
+    await env.run(
         activities.invoke_model_streaming,
         InvokeModelStreamingInput(
-            model="model", messages=_messages(), streaming_topic="events"
+            model="model", messages=_messages(), streaming_topic=topic
         ),
     )
+
+
+def _signal_bytes(topic: str, items: list[Any]) -> int:
+    """Return the size of the stream publish Signal argument carrying ``items``."""
+    converter = pydantic_data_converter.payload_converter
+    entries = [
+        PublishEntry(
+            topic=topic,
+            data=base64.b64encode(
+                converter.to_payloads([item])[0].SerializeToString()
+            ).decode("ascii"),
+        )
+        for item in items
+    ]
+    signal = PublishInput(items=entries, publisher_id="p" * 32, sequence=1)
+    return len(converter.to_payloads([signal])[0].data)
 
 
 async def test_streaming_topic_correction_skips_an_update_the_subscriber_never_got(
@@ -718,10 +746,10 @@ class _ManyCitedClient:
 async def test_streaming_topic_bounds_a_batch_of_corrections(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(_activities, "_CORRECTION_BATCH_BYTES", 3000)
+    monkeypatch.setattr(_activities, "_CORRECTION_BATCH_BYTES", 4000)
     fake = FakeWorkflowStream()
-    # A correction of 1,000 characters serializes to about 1,300 bytes: two
-    # fit a batch, and the one of 5,000 characters is a batch of its own.
+    # A correction of 1,000 characters takes about 1,800 bytes of a Signal:
+    # two fit a batch, and the one of 5,000 characters is a batch of its own.
     texts = ["a" * 1000, "b" * 1000, "c" * 1000, "d" * 5000, "e" * 1000]
     await _publish_streamed_call(monkeypatch, _ManyCitedClient(texts), fake)
     corrections = [
@@ -730,6 +758,24 @@ async def test_streaming_topic_bounds_a_batch_of_corrections(
     ]
     assert len(fake.batches[0]) == 5
     assert corrections == [["a", "b"], ["c"], ["d"], ["e"]]
+    assert [u.text for u in _follow(fake.published)] == texts
+
+
+async def test_streaming_topic_bounds_corrections_by_their_signal_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Many small corrections on a long topic name: each item's topic and
+    # envelope weigh about as much as the correction itself.
+    budget = 50_000
+    monkeypatch.setattr(_activities, "_CORRECTION_BATCH_BYTES", budget)
+    topic = "t" * 128
+    fake = FakeWorkflowStream()
+    texts = [f"{i} " for i in range(300)]
+    await _publish_streamed_call(monkeypatch, _ManyCitedClient(texts), fake, topic)
+    batches = fake.batches[1:]
+    assert len(batches) > 1
+    assert sum(len(batch) for batch in batches) == len(texts)
+    assert max(_signal_bytes(topic, batch) for batch in batches) <= budget
     assert [u.text for u in _follow(fake.published)] == texts
 
 
@@ -777,6 +823,36 @@ async def test_streaming_topic_does_not_correct_an_update_reused_between_yields(
     # finalized, so a correction would replace "hello " with "world".
     fake = FakeWorkflowStream()
     await _publish_streamed_call(monkeypatch, _ReusedStreamUpdateClient(), fake)
+    assert [item["type"] for item in fake.published] == ["chat_response_update"] * 2
+    assert "".join(u.text for u in _follow(fake.published)) == "hello world"
+
+
+class _SharedContentClient:
+    """Yields distinct updates that share one mutable content; no finalizer."""
+
+    additional_properties: dict[str, Any] = {}
+
+    def get_response(
+        self, *args: Any, **kwargs: Any
+    ) -> ResponseStream[ChatResponseUpdate, ChatResponse[Any]]:
+        del args, kwargs
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            content = Content.from_text("")
+            for text in ("hello ", "world"):
+                content.text = text
+                yield ChatResponseUpdate(role="assistant", contents=[content])
+
+        return ResponseStream(updates())
+
+
+async def test_streaming_topic_does_not_correct_content_shared_between_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The provider, not a finalizer, changed the first update after its
+    # yield; the topic got "hello " as it streamed.
+    fake = FakeWorkflowStream()
+    await _publish_streamed_call(monkeypatch, _SharedContentClient(), fake)
     assert [item["type"] for item in fake.published] == ["chat_response_update"] * 2
     assert "".join(u.text for u in _follow(fake.published)) == "hello world"
 

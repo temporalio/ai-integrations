@@ -22,6 +22,7 @@ from agent_framework import (
 
 from temporalio import activity
 from temporalio.contrib.workflow_streams import WorkflowStreamClient
+from temporalio.converter import PayloadConverter
 from temporalio.exceptions import ApplicationError
 from temporalio.microsoft_agent_framework import _serde
 from temporalio.service import RPCError, RPCStatusCode
@@ -222,15 +223,30 @@ def _classify_provider_errors(model: str) -> Generator[None, None, None]:
 
 
 _CORRECTION_BATCH_BYTES = 1024 * 1024
-"""Serialized size at which a batch of corrections is sent.
+"""Encoded size at which a batch of corrections is sent.
 
-A Signal carries each item base64-encoded, about four thirds of this, which
+Counted as the Signal carries it, with each item's topic and envelope, which
 leaves room under the server's default 2 MiB payload limit.
 """
 
 
+def _encoded_entry_bytes(
+    converter: PayloadConverter, topic: str, value: dict[str, Any]
+) -> int:
+    """Return the bytes ``value`` adds to a stream publish Signal.
+
+    The stream converts each item to a ``Payload`` with the Activity's
+    converter and sends it base64-encoded next to its topic name, in the JSON
+    of the Signal's argument.
+    """
+    payload = converter.to_payloads([value])[0]
+    envelope = len(json.dumps({"topic": topic, "data": ""})) + len(",")
+    return envelope + 4 * math.ceil(payload.ByteSize() / 3)
+
+
 async def _publish_corrections(
     stream: WorkflowStreamClient,
+    topic: str,
     publish: Callable[[dict[str, Any]], None],
     corrections: list[dict[str, Any]],
 ) -> None:
@@ -239,15 +255,16 @@ async def _publish_corrections(
     A correction repeats a whole update. In the batch of the updates still
     buffered it could push a stream over the payload limit that fits without
     it, so those updates are sent first, and the corrections follow in
-    batches of at most ``_CORRECTION_BATCH_BYTES``; a larger correction is a
-    batch of its own, as its update was at most.
+    batches of at most ``_CORRECTION_BATCH_BYTES`` encoded; a larger
+    correction is a batch of its own, as its update was at most.
     """
     if not corrections:
         return
     await stream.flush()
+    converter = activity.payload_converter()
     batch_bytes = 0
     for correction in corrections:
-        size = len(json.dumps(correction))
+        size = _encoded_entry_bytes(converter, topic, correction)
         if batch_bytes and batch_bytes + size > _CORRECTION_BATCH_BYTES:
             await stream.flush()
             batch_bytes = 0
@@ -443,15 +460,18 @@ class ChatClientActivities:
             # record keeps the mode each update streamed with, as the topic does.
             # The topic got each update before the finalizer ran, so an update
             # it completed is owed a correction. A client that reuses one
-            # update object changes it between yields and the topic already
-            # got each state as it arrived, so only the object's last yield
-            # can differ because of the finalizer.
+            # update object, or one content in several updates, changes it
+            # between yields and the topic already got each state as it
+            # arrived, so only the last update that carries it can differ
+            # because of the finalizer.
             record = _serde.StreamRecorder()
             corrections: list[dict[str, Any]] = []
             count = sum(sent is not None for sent in published)
-            last_yield = {
-                id(update): position for position, (update, _) in enumerate(held)
-            }
+            last_yield: dict[int, int] = {}
+            for position, (update, _) in enumerate(held):
+                last_yield[id(update)] = position
+                for content in update.contents:
+                    last_yield[id(content)] = position
             index = 0
             for position, (update, modes) in enumerate(held):
                 with _serde.streamed_merge_modes(modes):
@@ -465,6 +485,7 @@ class ChatClientActivities:
                     final is not None
                     and final != sent
                     and last_yield[id(update)] == position
+                    and all(last_yield[id(c)] == position for c in update.contents)
                 ):
                     corrections.append(_serde.update_correction(index, count, final))
                 index += 1
@@ -494,7 +515,9 @@ class ChatClientActivities:
             raise
         try:
             try:
-                await _publish_corrections(stream, topic.publish, corrections)
+                await _publish_corrections(
+                    stream, input.streaming_topic, topic.publish, corrections
+                )
             finally:
                 await stream.__aexit__(None, None, None)
         except Exception as err:
