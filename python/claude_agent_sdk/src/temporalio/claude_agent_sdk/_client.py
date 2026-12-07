@@ -84,13 +84,10 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
 
                 return
             except ActivityError as error:
-                if attempt == MAX_WORKER_CONNECT_ATTEMPTS - 1:
-                    raise
-
-                if _should_raise(error):
-                    raise
-
                 await self.disconnect()
+
+                if attempt == MAX_WORKER_CONNECT_ATTEMPTS - 1 or _should_raise(error):
+                    raise
 
     async def query(
         self,
