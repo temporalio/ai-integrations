@@ -10,15 +10,20 @@ reutrns the service and endpoint to the that Nexus service.
 
 from collections.abc import Mapping
 from functools import partial
+from typing import Any
 
 from temporalio.mcp._nexus import NexusService, _registration_key
 from temporalio.worker import Interceptor, WorkflowInterceptorClassInput
 
 
-def _nexus_route(config: NexusService | None) -> dict[str, str] | None:
+def _nexus_route(config: NexusService | None) -> dict[str, Any] | None:
     if config is None:
         return None
-    return {"service": config.service, "endpoint": config.endpoint}
+    return {
+        "service": config.service,
+        "endpoint": config.endpoint,
+        "nexus_operation_config": config.nexus_operation_config,
+    }
 
 
 class _MCPRegistrations(Interceptor):  # pyright: ignore[reportUnusedClass]

@@ -103,6 +103,34 @@ The workflow code can use `TemporalMCPClient("weather")`, and the plugin will ma
 
 This plugin assumes that the Nexus service exposes a `list_tools` operation and one Nexus operation per tool.
 
+### Nexus operation options
+
+Set Nexus operation options with `nexus_operation_config`. Each level overrides the one before it, key by key:
+
+1. `NexusService(..., nexus_operation_config=...)` sets the defaults for the registration.
+2. `TemporalMCPClient(name, nexus_operation_config=...)` sets the options for the client.
+3. `list_tools(nexus_operation_config=...)` and `call_tool(..., nexus_operation_config=...)` set the options for one call.
+
+```python
+from datetime import timedelta
+
+plugin = MCPPlugin(
+    {
+        "weather": NexusService(
+            service="weather",
+            endpoint="weather-endpoint",
+            nexus_operation_config={"schedule_to_close_timeout": timedelta(minutes=5)},
+        ),
+    }
+)
+```
+
+- The keys are the Workflow Nexus operation options: timeouts, cancellation type, summary, and event groups.
+- If no level sets `schedule_to_close_timeout` or `start_to_close_timeout`, the operation gets a one-minute `schedule_to_close_timeout`.
+- The server limits each timeout to the time left in the Workflow run.
+- A cached tool list starts no operation, so `list_tools` options have no effect on it.
+- A factory registration rejects `nexus_operation_config`.
+
 To author a Nexus-backed MCP server, Temporal provides MCP authoring helpers in [`temporalio/temporalio-nexus-mcp`](https://github.com/temporalio/nexus-connector-mcp/tree/main/python) that automatically provides the `list_tools` operation and JSON schemas for Nexus operation handlers. This enables easy conversion of an existing Nexus service into an MCP server or authoring of a new Nexus-backed MCP server, without the need to manually write `list_tools` and generate JSON schemas.
 
 Async long-running operations wait durably for completion and yield the worker during await, and workflow cancellation propagates to the Nexus operation.

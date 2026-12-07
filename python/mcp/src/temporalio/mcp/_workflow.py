@@ -30,7 +30,7 @@ from temporalio.mcp._nexus import _registration_key
 from temporalio.workflow import ActivityConfig
 
 if TYPE_CHECKING:
-    from temporalio.nexusmcp.workflow import NexusMCPClient
+    from temporalio.nexusmcp.workflow import NexusMCPClient, NexusOperationConfig
 
 
 class TemporalMCPClient:
@@ -53,6 +53,12 @@ class TemporalMCPClient:
     but refuses Activity options, factory arguments, request metadata, prompts
     and resources. Construct one client per workflow execution.
 
+    Nexus operations use the ``nexus_operation_config`` of the ``NexusService``
+    registration. The ``nexus_operation_config`` of this client overrides it
+    key by key, and the ``nexus_operation_config`` of ``list_tools`` or
+    ``call_tool`` overrides both for one call. A factory registration refuses
+    ``nexus_operation_config``.
+
     This class intentionally does not inherit from ``mcp.Client`` or
     ``mcp.ClientSession``. It exposes the request/response operations that can
     cross a durable Activity boundary, while the real transport lifecycle stays
@@ -66,6 +72,7 @@ class TemporalMCPClient:
         activity_config: ActivityConfig | None = None,
         cache_tools_list: bool = True,
         factory_argument: Any = None,
+        nexus_operation_config: "NexusOperationConfig | None" = None,
     ) -> None:
         """Configure the registered name and MCP operation Activities."""
         self._name = name
@@ -84,6 +91,7 @@ class TemporalMCPClient:
         self._tools: ListToolsResult | None = None
         self._factory_argument = factory_argument
         self._explicit_activity_config = bool(activity_config)
+        self._nexus_operation_config = nexus_operation_config
         self._nexus: NexusMCPClient | None = None
 
     def _nexus_client(self) -> "NexusMCPClient | None":
@@ -100,9 +108,16 @@ class TemporalMCPClient:
                 type="MCPUnsupportedOption",
                 non_retryable=True,
             )
-        from temporalio.nexusmcp.workflow import NexusMCPClient
+        from temporalio.nexusmcp.workflow import NexusMCPClient, NexusOperationConfig
 
-        self._nexus = NexusMCPClient(**destination)
+        # The client options override the registration options key by key.
+        config = NexusOperationConfig(**(destination["nexus_operation_config"] or {}))
+        config.update(self._nexus_operation_config or {})
+        self._nexus = NexusMCPClient(
+            service=destination["service"],
+            endpoint=destination["endpoint"],
+            nexus_operation_config=config,
+        )
         return self._nexus
 
     @property
@@ -118,6 +133,18 @@ class TemporalMCPClient:
     def _request(self) -> _MCPRequest:
         return _MCPRequest(factory_argument=self._factory_argument)
 
+    def _reject_nexus_operation_config(
+        self, call_config: "NexusOperationConfig | None"
+    ) -> None:
+        """Raise if a factory registration gets Nexus operation options."""
+        if self._nexus_operation_config or call_config:
+            raise ApplicationError(
+                f"MCP client {self._name!r} is not a Nexus registration and does "
+                "not support nexus_operation_config",
+                type="MCPUnsupportedOption",
+                non_retryable=True,
+            )
+
     async def _execute(
         self, operation: str, request: _MCPRequest, result_type: Any
     ) -> Any:
@@ -127,6 +154,7 @@ class TemporalMCPClient:
                 type="MCPUnsupportedOperation",
                 non_retryable=True,
             )
+        self._reject_nexus_operation_config(None)
         return await workflow.execute_activity(
             _activity_name(self._name, operation),
             dataclasses.asdict(request),
@@ -134,14 +162,25 @@ class TemporalMCPClient:
             **self._activity_config,
         )
 
-    async def list_tools(self) -> ListToolsResult:
-        """List tools through the registered transport, caching when configured."""
+    async def list_tools(
+        self, *, nexus_operation_config: "NexusOperationConfig | None" = None
+    ) -> ListToolsResult:
+        """List tools through the registered transport, caching when configured.
+
+        ``nexus_operation_config`` applies to this call only. A cached result
+        starts no operation, so the options have no effect.
+        """
         if self._cache_tools_list and self._tools is not None:
             return self._tools
         nexus = self._nexus_client()
         if nexus is not None:
-            tools = ListToolsResult(tools=await nexus.list_tools())
+            tools = ListToolsResult(
+                tools=await nexus.list_tools(
+                    nexus_operation_config=nexus_operation_config
+                )
+            )
         else:
+            self._reject_nexus_operation_config(nexus_operation_config)
             value = await self._execute("list-tools", self._request(), dict[str, Any])
             tools = ListToolsResult.model_validate(value)
         if self._cache_tools_list:
@@ -154,11 +193,13 @@ class TemporalMCPClient:
         arguments: dict[str, Any] | None = None,
         *,
         meta: RequestParamsMeta | None = None,
+        nexus_operation_config: "NexusOperationConfig | None" = None,
     ) -> CallToolResult:
         """Call a tool.
 
         ``meta`` is the only request metadata carried by this client, because
         ``call_tool`` is the only operation with a caller that supplies it.
+        ``nexus_operation_config`` applies to this call only.
         """
         nexus = self._nexus_client()
         if nexus is not None:
@@ -168,7 +209,10 @@ class TemporalMCPClient:
                     type="MCPUnsupportedOption",
                     non_retryable=True,
                 )
-            return await nexus.call_tool(name, arguments)
+            return await nexus.call_tool(
+                name, arguments, nexus_operation_config=nexus_operation_config
+            )
+        self._reject_nexus_operation_config(nexus_operation_config)
         request = _CallToolRequest(
             factory_argument=self._factory_argument,
             meta=meta,

@@ -87,6 +87,51 @@ class MixedToolsWorkflow:
 
 
 @workflow.defn
+class ConfigWorkflow:
+    @workflow.run
+    async def run(self) -> None:
+        # No options. NexusMCPClient sets the default timeout.
+        await TemporalMCPClient("plain").list_tools()
+        # Registration options only.
+        await TemporalMCPClient("tools", cache_tools_list=False).list_tools()
+        client = TemporalMCPClient(
+            "tools",
+            cache_tools_list=False,
+            nexus_operation_config={"schedule_to_close_timeout": timedelta(minutes=6)},
+        )
+        # Client options over registration options.
+        await client.list_tools()
+        # Call options over client and registration options.
+        await client.call_tool(
+            "echo",
+            {"value": "x"},
+            nexus_operation_config={"schedule_to_start_timeout": timedelta(minutes=2)},
+        )
+
+
+@workflow.defn
+class FactoryConfigWorkflow:
+    @workflow.run
+    async def run(self, mode: str) -> str:
+        client = TemporalMCPClient(
+            "upstream",
+            nexus_operation_config=({"summary": "x"} if mode == "client" else None),
+        )
+        try:
+            if mode == "list_tools":
+                await client.list_tools(nexus_operation_config={"summary": "x"})
+            elif mode == "call_tool":
+                await client.call_tool("echo", nexus_operation_config={"summary": "x"})
+            else:
+                await client.list_tools()
+        except ApplicationError as error:
+            assert error.non_retryable
+            assert error.type == "MCPUnsupportedOption"
+            return error.message
+        raise AssertionError("nexus_operation_config was accepted")
+
+
+@workflow.defn
 class CancelToolWorkflow:
     @workflow.run
     async def run(self, tool_id: str) -> None:
@@ -187,6 +232,85 @@ async def test_mixed_transports_and_replay(
     )
 
 
+async def test_nexus_operation_config_layers(
+    client: Client, env: WorkflowEnvironment
+) -> None:
+    endpoint = f"config-{uuid4()}"
+    plugin = MCPPlugin(
+        {
+            "plain": NexusService(service="Tools", endpoint=endpoint),
+            "tools": NexusService(
+                service="Tools",
+                endpoint=endpoint,
+                nexus_operation_config={
+                    "schedule_to_close_timeout": timedelta(minutes=5),
+                    "schedule_to_start_timeout": timedelta(minutes=1),
+                },
+            ),
+        }
+    )
+    async with new_worker(
+        client,
+        ConfigWorkflow,
+        plugins=[plugin],
+        nexus_service_handlers=[ToolHandler()],
+    ) as worker:
+        await env.create_nexus_endpoint(endpoint, worker.task_queue)
+        handle = await client.start_workflow(
+            ConfigWorkflow.run,
+            id=f"config-{uuid4()}",
+            task_queue=worker.task_queue,
+            # The server caps each Nexus operation timeout at the time left in
+            # the run, so the run must be longer than the largest timeout.
+            execution_timeout=timedelta(minutes=10),
+        )
+        await handle.result()
+        history = await handle.fetch_history()
+
+    scheduled = [
+        event.nexus_operation_scheduled_event_attributes
+        for event in history.events
+        if event.HasField("nexus_operation_scheduled_event_attributes")
+    ]
+    assert [
+        (
+            attributes.operation,
+            attributes.schedule_to_close_timeout.ToTimedelta(),
+            attributes.schedule_to_start_timeout.ToTimedelta(),
+        )
+        for attributes in scheduled
+    ] == [
+        ("list_tools", timedelta(minutes=1), timedelta(0)),
+        ("list_tools", timedelta(minutes=5), timedelta(minutes=1)),
+        ("list_tools", timedelta(minutes=6), timedelta(minutes=1)),
+        ("echo", timedelta(minutes=6), timedelta(minutes=2)),
+    ]
+    await Replayer(workflows=[ConfigWorkflow], plugins=[plugin]).replay_workflow(
+        history
+    )
+
+
+@pytest.mark.parametrize("mode", ["client", "list_tools", "call_tool"])
+async def test_factory_registration_rejects_nexus_operation_config(
+    client: Client, mode: str
+) -> None:
+    server = upstream_server()
+    plugin = MCPPlugin({"upstream": lambda: MCPClient(server)})
+    async with new_worker(client, FactoryConfigWorkflow, plugins=[plugin]) as worker:
+        handle = await client.start_workflow(
+            FactoryConfigWorkflow.run,
+            mode,
+            id=f"factory-config-{uuid4()}",
+            task_queue=worker.task_queue,
+            execution_timeout=timedelta(seconds=10),
+        )
+        assert "does not support nexus_operation_config" in await handle.result()
+        assert not any(
+            event.HasField("activity_task_scheduled_event_attributes")
+            for event in (await handle.fetch_history()).events
+        )
+
+
 async def test_workflow_cancellation_cancels_nexus_tool(
     client: Client, env: WorkflowEnvironment
 ) -> None:
@@ -272,3 +396,23 @@ async def test_unsupported_requests_fail_without_scheduling_operations(
 def test_empty_destination_fails_at_registration(service: str, endpoint: str) -> None:
     with pytest.raises(ValueError, match="required"):
         NexusService(service=service, endpoint=endpoint)
+
+
+@pytest.mark.parametrize("key", ["headers", "retry_policy"])
+def test_unknown_nexus_operation_config_fails_at_registration(key: str) -> None:
+    config: Any = {key: None}
+    with pytest.raises(ValueError, match=f"unknown Nexus operation config keys: {key}"):
+        NexusService(
+            service="Tools", endpoint="endpoint", nexus_operation_config=config
+        )
+
+
+def test_registration_copies_nexus_operation_config() -> None:
+    config: Any = {"schedule_to_close_timeout": timedelta(minutes=5)}
+    service = NexusService(
+        service="Tools", endpoint="endpoint", nexus_operation_config=config
+    )
+    config["schedule_to_close_timeout"] = timedelta(minutes=1)
+    assert service.nexus_operation_config == {
+        "schedule_to_close_timeout": timedelta(minutes=5)
+    }
