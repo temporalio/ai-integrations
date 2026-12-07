@@ -95,7 +95,7 @@ class StreamingChatModelActivityImplTest {
   }
 
   @Test
-  void aCancellationCancelsTheProvidersStreamAndReleasesTheActivity() {
+  void aCancellationCancelsTheProvidersStreamAndReleasesTheActivity() throws Exception {
     AtomicBoolean cancelled = new AtomicBoolean();
     StreamingHandle handle =
         new StreamingHandle() {
@@ -123,7 +123,7 @@ class StreamingChatModelActivityImplTest {
     assertThrows(
         RuntimeException.class,
         () -> activity.streamingChat(new StreamingChatInput(REQUEST, null)));
-    assertTrue(cancelled.get(), "the provider's stream is cancelled");
+    awaitTrue(cancelled::get, "the provider's stream is cancelled");
   }
 
   @Test
@@ -146,7 +146,7 @@ class StreamingChatModelActivityImplTest {
   }
 
   @Test
-  void aHandleThatArrivesAfterTheCancellationIsCancelled() {
+  void aHandleThatArrivesAfterTheCancellationIsCancelled() throws Exception {
     AtomicReference<StreamingChatResponseHandler> late = new AtomicReference<>();
     StreamingChatModelActivity activity =
         register(
@@ -164,7 +164,7 @@ class StreamingChatModelActivityImplTest {
         () -> activity.streamingChat(new StreamingChatInput(REQUEST, null)));
     RecordingHandle handle = new RecordingHandle();
     late.get().onPartialResponse(new PartialResponse("Hel"), new PartialResponseContext(handle));
-    assertTrue(handle.isCancelled(), "the late stream is cancelled");
+    awaitTrue(handle::isCancelled, "the late stream is cancelled");
   }
 
   @Test
@@ -371,6 +371,57 @@ class StreamingChatModelActivityImplTest {
         RuntimeException.class,
         () -> activity.streamingChat(new StreamingChatInput(REQUEST, null)));
     assertFalse(started.get(), "no stream is started after the cancellation");
+  }
+
+  @Test
+  void aLateHandleDeliveredDuringTheModelCallIsCancelledOffTheActivityThread() throws Exception {
+    CountDownLatch releaseCancel = new CountDownLatch(1);
+    AtomicBoolean cancelled = new AtomicBoolean();
+    StreamingHandle slowToCancel =
+        new StreamingHandle() {
+          @Override
+          public void cancel() {
+            // As a provider that blocks while it stops the stream.
+            try {
+              releaseCancel.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+            cancelled.set(true);
+          }
+
+          @Override
+          public boolean isCancelled() {
+            return cancelled.get();
+          }
+        };
+    StreamingChatModelActivity activity =
+        register(
+            new StreamingChatModel() {
+              @Override
+              public void doChat(ChatRequest request, StreamingChatResponseHandler handler) {
+                // The heartbeat abandons the attempt before the provider's first callback, which
+                // it makes from inside chat(), on the activity thread.
+                sleep(1_000);
+                handler.onPartialResponse(
+                    new PartialResponse("Hel"), new PartialResponseContext(slowToCancel));
+              }
+            });
+    environment.requestCancelActivity();
+    Thread caller =
+        new Thread(
+            () -> {
+              try {
+                activity.streamingChat(new StreamingChatInput(REQUEST, null));
+              } catch (RuntimeException expected) {
+                // The cancelled attempt fails.
+              }
+            });
+    caller.start();
+    caller.join(5_000);
+    assertFalse(caller.isAlive(), "the activity ends although cancelling the stream still blocks");
+    releaseCancel.countDown();
+    awaitTrue(cancelled::get, "the late stream is still cancelled");
   }
 
   private static void sleep(long millis) {

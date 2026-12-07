@@ -292,13 +292,14 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
       }
     }
 
+    /**
+     * Cancels the stream on a cancellation thread: a provider can call back on the activity thread
+     * from inside {@code chat()}, and its {@code cancel()} can block. A failure, such as the
+     * UnsupportedFeatureException of a provider that finishes on its own, is logged and the
+     * provider's output dropped.
+     */
     private static void cancel(StreamingHandle current) {
-      try {
-        current.cancel();
-      } catch (RuntimeException e) {
-        // UnsupportedFeatureException: the provider finishes on its own; its output is dropped.
-        log.debug("Cancelling the model's stream failed", e);
-      }
+      Cancellations.dispatch(current::cancel);
     }
 
     ChatResponse await() {

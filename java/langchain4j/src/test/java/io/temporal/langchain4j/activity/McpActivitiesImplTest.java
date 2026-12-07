@@ -63,6 +63,7 @@ class McpActivitiesImplTest {
         }
       };
   private final AtomicInteger asyncCalls = new AtomicInteger();
+  private final AtomicInteger listCalls = new AtomicInteger();
   private volatile long asyncDelayMillis;
   private final CountDownLatch releaseClose = new CountDownLatch(1);
   private volatile boolean blockClose;
@@ -91,9 +92,11 @@ class McpActivitiesImplTest {
             (proxy, method, args) ->
                 switch (method.getName()) {
                   case "key" -> "fake";
-                  case "listTools" ->
-                      List.of(
-                          ToolSpecification.builder().name("wait").description("Waits").build());
+                  case "listTools" -> {
+                    listCalls.incrementAndGet();
+                    yield List.of(
+                        ToolSpecification.builder().name("wait").description("Waits").build());
+                  }
                   case "executeToolAsync" -> {
                     asyncCalls.incrementAndGet();
                     activityThread = Thread.currentThread();
@@ -292,6 +295,52 @@ class McpActivitiesImplTest {
     assertEquals(0, closed.get(), "the result came back while the client was still closing");
     releaseClose.countDown();
     awaitTrue(() -> closed.get() == 1, "the client is still closed");
+  }
+
+  @Test
+  void aCancellationWhileWaitingReleasesTheActivityWhileTheCancellationBlocks() throws Exception {
+    blockCancel = true;
+    McpActivities activities = register(new McpActivitiesImpl(Map.of("fake", this::newClient)));
+    Thread caller =
+        new Thread(
+            () -> {
+              try {
+                activities.callMcpTool(new CallMcpToolInput("fake", "call-1", "wait", "{}"));
+              } catch (RuntimeException expected) {
+                // The cancelled attempt fails.
+              }
+            });
+    caller.start();
+    assertTrue(callStarted.await(10, TimeUnit.SECONDS));
+    // Reported by a heartbeat once the activity waits for the call.
+    environment.requestCancelActivity();
+    caller.join(5_000);
+    assertFalse(caller.isAlive(), "the activity ends although cancelling the call still blocks");
+    releaseCancel.countDown();
+    awaitTrue(pending::isCancelled, "the call is still cancelled");
+  }
+
+  @Test
+  void aCancellationDuringClientCreationDoesNotListTheTools() {
+    McpActivities activities =
+        register(
+            new McpActivitiesImpl(
+                Map.of(
+                    "fake",
+                    () -> {
+                      // Slow client setup, longer than the heartbeat timeout's ticks.
+                      sleep(1_000);
+                      return newClient();
+                    })));
+    environment.requestCancelActivity();
+
+    RuntimeException failure =
+        assertThrows(
+            RuntimeException.class, () -> activities.listMcpTools(new ListMcpToolsInput("fake")));
+    assertEquals(0, listCalls.get(), "no discovery request is sent after the cancellation");
+    assertFalse(
+        failure.getCause() instanceof ApplicationFailure,
+        "the cancellation is reported as such, not as an MCP failure: " + failure.getCause());
   }
 
   private static void sleep(long millis) {

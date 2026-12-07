@@ -392,7 +392,10 @@ that, and an MCP tool call; so does an interruption of the Activity thread, as
 slow to cancel delays neither other Activities' heartbeats, the Activity's end, nor the worker's
 shutdown. A
 cancellation that arrives while the registered model or MCP client is still being created stops
-the Activity before it sends the request.
+the Activity before it sends the request, or before it lists an MCP client's tools. Calls that
+take no cancellation, a `ChatModel`'s `chat()`, MCP tool listing and the blocking `executeTool` of
+a client without `executeToolAsync`, run until the provider answers or times out before the
+Activity reports the cancellation.
 
 ## Limitations
 

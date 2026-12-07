@@ -89,9 +89,17 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
   @Override
   public ListMcpToolsOutput listMcpTools(ListMcpToolsInput input) {
     Client client = enter(input.client());
-    try (Heartbeats ignored = Heartbeats.start(Activity.getExecutionContext())) {
-      List<ToolSpecification> tools = client.get().listTools();
+    try (Heartbeats heartbeats = Heartbeats.start(Activity.getExecutionContext())) {
+      McpClient mcpClient = client.get();
+      ActivityCompletionException completion = heartbeats.completion();
+      if (completion != null) {
+        // Cancelled while the client was being created: don't send the discovery request.
+        throw completion;
+      }
+      List<ToolSpecification> tools = mcpClient.listTools();
       return new ListMcpToolsOutput(tools.stream().map(ToolSpecification::toJson).toList());
+    } catch (ActivityCompletionException e) {
+      throw e;
     } catch (RuntimeException e) {
       throw Failures.mcpFailure("Listing the tools of MCP client '" + input.client() + "'", e);
     } finally {
@@ -104,10 +112,14 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
     Client client = enter(input.client());
     String subject = "MCP tool '" + input.tool() + "' of client '" + input.client() + "'";
     AtomicReference<CompletableFuture<ToolExecutionResult>> call = new AtomicReference<>();
+    // What the activity thread waits on: the call's outcome, or a reported cancellation, which
+    // releases the thread at once even when the client is slow to cancel the call.
+    CompletableFuture<ToolExecutionResult> outcome = new CompletableFuture<>();
     try (Heartbeats heartbeats =
         Heartbeats.start(
             Activity.getExecutionContext(),
             () -> {
+              outcome.cancel(false);
               CompletableFuture<ToolExecutionResult> running = call.get();
               if (running != null) {
                 // DefaultMcpClient also tells the server that the call is cancelled.
@@ -115,7 +127,7 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
               }
             })) {
       try {
-        ToolExecutionResult result = execute(client.get(), input, call, heartbeats);
+        ToolExecutionResult result = execute(client.get(), input, call, outcome, heartbeats);
         return McpCodec.encode(input.tool(), result);
       } catch (CancellationException e) {
         ActivityCompletionException completion = heartbeats.completion();
@@ -153,6 +165,7 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
       McpClient client,
       CallMcpToolInput input,
       AtomicReference<CompletableFuture<ToolExecutionResult>> call,
+      CompletableFuture<ToolExecutionResult> outcome,
       Heartbeats heartbeats) {
     if (heartbeats.completion() != null) {
       // Cancelled while the client was being created: don't start a side-effecting call.
@@ -167,8 +180,16 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
       Cancellations.dispatch(() -> future.cancel(true));
       throw new CancellationException("Cancelled while the MCP tool call was being sent");
     }
+    future.whenComplete(
+        (result, error) -> {
+          if (error != null) {
+            outcome.completeExceptionally(error);
+          } else {
+            outcome.complete(result);
+          }
+        });
     try {
-      return future.get();
+      return outcome.get();
     } catch (ExecutionException e) {
       Throwable cause = e.getCause();
       if (cause instanceof AsyncNotSupportedException) {
