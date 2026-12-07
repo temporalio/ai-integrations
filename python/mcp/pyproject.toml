@@ -22,7 +22,7 @@ dependencies = [
   "mcp-types>=2,<3",
   "pydantic>=2,<3",
   # Temporary Git dependency until the Nexus MCP package is published.
-  "temporalio-nexus-mcp @ git+https://github.com/temporalio/nexus-connector-mcp@462f34de438ac9c176e46f78d8d5233488798da1#subdirectory=python",
+  "temporalio-nexus-mcp @ git+https://github.com/temporalio/nexus-connector-mcp@long/mcp-inbound-authoring-py#subdirectory=python",
 ]
 
 [project.urls]
