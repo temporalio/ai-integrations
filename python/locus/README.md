@@ -91,7 +91,7 @@ Build the `Agent` and its `TemporalModel` in Workflow code. Build the real model
 
 ## Retries
 
-Temporal retries a failed model call with the Activity's `retry_policy`. An error Locus classifies as final (authentication, billing, a malformed request, a context overflow) fails the Activity without a retry, with type `Locus.<reason>`. Locus's own model retry (`model_retry`) sees an Activity failure as unclassified and does not retry it again.
+Temporal retries a failed model call with the Activity's `retry_policy`. An error Locus classifies as final (authentication, billing, a malformed request, a context overflow) fails the Activity without a retry, with type `Locus.<reason>`. Temporal is the only retry of a model call: Locus's own model retry (`model_retry`) does not apply to a `TemporalModel`, whatever its settings, so a call that Temporal has failed for good is not started again.
 
 A failed tool Activity is handed to the model as a tool error, as Locus does for any tool that raises.
 
@@ -176,6 +176,34 @@ async for item in stream.subscribe(["tokens"], result_type=ModelChunkEvent):
 - Without a `WorkflowStream` on the Workflow, published chunks are dropped and the run is unaffected.
 - Publishing is a side effect of an Activity attempt: a failed attempt may leave chunks on the topic before the retry publishes its own.
 - Workflow Streams is at an experimental release stage in the Python SDK.
+
+### With a final-answer verifier
+
+A run with `final_answer_verifier` and `hold_final_answer_tokens=True` keeps each answer back until the verifier accepts it. The model Activity publishes chunks before that, so `streaming_topic` cannot be used in such a run: it fails with `LocusHeldAnswerOnLiveStream` before the model is called, and nothing is published. Leave `streaming_topic` unset and publish the chunks the run yields, which are only the ones Locus released, from the Workflow:
+
+```python
+@workflow.defn
+class VerifiedChatWorkflow:
+    def __init__(self) -> None:
+        self.stream = WorkflowStream()
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        agent = Agent(
+            model=TemporalModel("default", start_to_close_timeout=timedelta(seconds=60)),
+            final_answer_verifier=verifier,
+            hold_final_answer_tokens=True,
+        )
+        tokens = self.stream.topic("tokens", type=ModelChunkEvent)
+        text = ""
+        async for event in agent.run(prompt, stream_tokens=True):
+            if isinstance(event, ModelChunkEvent) and event.content:
+                tokens.publish(event)
+                text += event.content
+        return text
+```
+
+Subscribers then see an answer once it is accepted, not while the model writes it.
 
 ## Waiting on a person
 

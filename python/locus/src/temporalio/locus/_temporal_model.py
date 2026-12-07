@@ -8,6 +8,7 @@ from typing import Any
 
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 
+from locus.agent import answer_tokens_held
 from locus.core.events import ModelChunkEvent
 from locus.core.messages import Message
 from locus.models.base import ModelResponse
@@ -43,7 +44,20 @@ class TemporalModel:
     workflow. Each chunk of a streamed call is then also published on that
     topic, batched on ``streaming_batch_interval``. Locus streams a call only
     in a streamed run, ``agent.run(prompt, stream_tokens=True)``.
+
+    A run that holds its answer for a ``final_answer_verifier``
+    (``hold_final_answer_tokens``) cannot use ``streaming_topic``: the activity
+    would publish a draft before the verifier has accepted it. Such a run
+    fails with ``LocusHeldAnswerOnLiveStream`` before the model is called.
+
+    The activity's ``retry_policy`` is the only retry of a model call. Locus's
+    ``model_retry`` does not apply to a ``TemporalModel``.
     """
+
+    #: Tells Locus's loop that Temporal retries each call, so the loop makes one
+    #: attempt and does not start a new activity for a failure Temporal has
+    #: declared final.
+    handles_retries = True
 
     def __init__(
         self,
@@ -128,6 +142,18 @@ class TemporalModel:
         **kwargs: Any,
     ) -> AsyncIterator[ModelChunkEvent]:
         """Run one streamed completion as the ``locus_model_stream`` activity."""
+        if self._streaming_topic is not None and answer_tokens_held():
+            # The activity publishes chunks as the model produces them, before
+            # the verifier has seen the answer. Fail before any is published.
+            raise ApplicationError(
+                "TemporalModel(streaming_topic=...) cannot be used in a run that "
+                "holds its answer for final_answer_verifier "
+                "(hold_final_answer_tokens=True): the model Activity would publish "
+                "a draft the verifier may reject. Drop streaming_topic and publish "
+                "the chunks the run yields from the Workflow instead.",
+                type="LocusHeldAnswerOnLiveStream",
+                non_retryable=True,
+            )
         call = self._input(messages, tools, kwargs)
         call.streaming_topic = self._streaming_topic
         call.streaming_batch_interval_seconds = (

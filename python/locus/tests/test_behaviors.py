@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from locus.agent import Agent
+from locus.agent.config import ModelRetryConfig
 from locus.core.events import ModelChunkEvent
 from locus.core.messages import Message, Role, ToolCall
 from locus.models.base import ModelResponse
@@ -222,6 +223,55 @@ async def test_unclassified_model_error_is_recorded_as_it_was_raised(
     assert isinstance(cause.cause, ApplicationError)
     assert cause.cause.type == "ValueError"
     assert cause.cause.message == "boom"
+
+
+@workflow.defn
+class LocusRetryWorkflow:
+    """Asks Locus to retry every failed model call, classified or not."""
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        agent = Agent(
+            model=_model(
+                retry_policy=RetryPolicy(
+                    initial_interval=timedelta(milliseconds=50), maximum_attempts=2
+                )
+            ),
+            tools=[activity_as_tool(refund, start_to_close_timeout=MODEL_TIMEOUT)],
+            model_retry=ModelRetryConfig(retry_unclassified=True),
+        )
+        return (await agent.arun(prompt)).message or ""
+
+
+@pytest.mark.parametrize(
+    ("failure", "attempts"),
+    [(HTTPError(400), 1), (ValueError("boom"), 2)],
+    ids=["non-retryable", "retries-exhausted"],
+)
+async def test_locus_does_not_retry_a_call_temporal_failed_for_good(
+    client: Client, failure: Exception, attempts: int
+) -> None:
+    model = ScriptedModel("refund", {"order_id": "1"}, failures=[failure] * 6)
+    client = _client(client, model)
+    task_queue = f"locus-{uuid.uuid4()}"
+    async with Worker(
+        client,
+        task_queue=task_queue,
+        workflows=[LocusRetryWorkflow],
+        activities=[refund],
+    ):
+        handle = await client.start_workflow(
+            LocusRetryWorkflow.run,
+            "refund order 1",
+            id=f"refund-{uuid.uuid4()}",
+            task_queue=task_queue,
+            execution_timeout=timedelta(seconds=30),
+        )
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+    # One Activity, retried by Temporal only: Locus starts no second one.
+    assert await _activity_types(handle) == ["locus_model_complete"]
+    assert model.calls == attempts
 
 
 @workflow.defn
