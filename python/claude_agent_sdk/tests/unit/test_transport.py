@@ -30,7 +30,15 @@ from temporalio.claude_agent_sdk import (
     TemporalTransport,
 )
 from temporalio.client import Client, WorkflowFailureError
-from temporalio.exceptions import ActivityError, ApplicationError
+from temporalio.claude_agent_sdk._client import _should_raise  # pyright: ignore[reportPrivateUsage]
+from temporalio.claude_agent_sdk._constants import WRITE
+from temporalio.exceptions import (
+    ActivityError,
+    ApplicationError,
+    CancelledError,
+    TimeoutError,
+    TimeoutType,
+)
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 from tests.helpers.harness import CLAUDE, LocalCli
@@ -111,6 +119,37 @@ def test_the_cli_gets_the_options_env() -> None:
     assert env["MY_SETTING"] == "kept"
     # As the Claude Agent SDK's own transport sets it for enable_file_checkpointing.
     assert env["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] == "true"
+
+
+@pytest.mark.parametrize(
+    ("cause", "raised"),
+    [
+        (ApplicationError("rejected prompt", non_retryable=True), True),
+        (CancelledError(), True),
+        (ApplicationError("pipe closed"), False),
+        (
+            TimeoutError(
+                "heartbeat", type=TimeoutType.HEARTBEAT, last_heartbeat_details=[]
+            ),
+            False,
+        ),
+    ],
+)
+def test_the_client_reconnects_unless_the_failure_should_raise(
+    cause: BaseException, raised: bool
+) -> None:
+    error = ActivityError(
+        "failed",
+        scheduled_event_id=1,
+        started_event_id=2,
+        identity="",
+        activity_type=WRITE,
+        activity_id="1",
+        retry_state=None,
+    )
+    error.__cause__ = cause
+
+    assert _should_raise(error) is raised
 
 
 def test_the_workflow_gets_the_stream_events() -> None:

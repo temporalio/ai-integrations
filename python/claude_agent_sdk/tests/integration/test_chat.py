@@ -185,8 +185,8 @@ class _LosesTheFirstHandshake(ActivityInboundInterceptor):
     async def execute_activity(self, input: ExecuteActivityInput) -> Any:
         is_write = activity.info().activity_type == WRITE
         if is_write and not self.root.lost and '"initialize"' in input.args[1].text:
-            self.root.lost = True
-            raise ApplicationError("Claude Code's Worker is gone", non_retryable=True)
+            self.root.lost = activity.info().attempt >= 3
+            raise ApplicationError("Claude Code's Worker is gone")
 
         return await self.next.execute_activity(input)
 

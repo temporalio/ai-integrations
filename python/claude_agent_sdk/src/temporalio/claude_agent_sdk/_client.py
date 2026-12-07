@@ -2,7 +2,7 @@
 
 import dataclasses
 from collections.abc import AsyncIterable, AsyncIterator
-from typing import Any
+from typing import Any, Self
 
 from claude_agent_sdk import (
     AssistantMessage,
@@ -16,7 +16,16 @@ from claude_agent_sdk import (
 
 from temporalio.claude_agent_sdk._constants import MAX_WORKER_CONNECT_ATTEMPTS
 from temporalio.claude_agent_sdk._transport import TemporalTransport
-from temporalio.exceptions import ActivityError, ApplicationError
+from temporalio.exceptions import ActivityError, ApplicationError, CancelledError
+
+
+def _should_raise(error: ActivityError) -> bool:
+    cause = error.cause
+
+    if isinstance(cause, CancelledError):
+        return True
+
+    return isinstance(cause, ApplicationError) and cause.non_retryable
 
 
 class TemporalClaudeSDKClient(ClaudeSDKClient):
@@ -48,6 +57,11 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         self._temporal_transport = TemporalTransport(options, **transport_kwargs)
         super().__init__(options, transport=self._temporal_transport)
 
+    async def __aenter__(self) -> Self:
+        """Start Claude Code, and return this client so ``query_context`` type-checks."""
+        await self.connect()
+        return self
+
     async def connect(
         self, prompt: str | AsyncIterable[dict[str, Any]] | None = None
     ) -> None:
@@ -78,8 +92,11 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
                     await super().query(prompt)
 
                 return
-            except ActivityError:
+            except ActivityError as error:
                 if attempt == MAX_WORKER_CONNECT_ATTEMPTS - 1:
+                    raise
+
+                if _should_raise(error):
                     raise
 
                 await self.disconnect()
@@ -104,7 +121,10 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
             try:
                 await super().query(prompt, session_id)
                 return
-            except ActivityError:
+            except ActivityError as error:
+                if _should_raise(error):
+                    raise
+
                 await self.disconnect()
                 await self.connect()
 
@@ -158,7 +178,10 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
                         await self._temporal_transport.after_turn()
                     yield message
                 return
-            except ActivityError:
+            except ActivityError as error:
+                if _should_raise(error):
+                    raise
+
                 await self.disconnect()
                 await self.connect(self._prompt)
                 reply_id = None

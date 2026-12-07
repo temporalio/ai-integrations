@@ -217,8 +217,7 @@ class StreamingWorkflow:
     async def run(self, prompt: str) -> list[Any]:
         options = sdk.ClaudeAgentOptions(include_partial_messages=True)
         messages: list[Any] = []
-        client = TemporalClaudeSDKClient(options)
-        async with client:
+        async with TemporalClaudeSDKClient(options) as client:
             await client.query(prompt, query_context="events")
             async for message in client.receive_response():
                 if not isinstance(message, sdk.SystemMessage):
