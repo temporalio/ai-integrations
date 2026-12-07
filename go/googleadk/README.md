@@ -182,11 +182,12 @@ Worker model: the resolved model receives the new name, as ADK's models do
 outside Temporal. To use another model, build the agent with
 `NewModel(<name>)`.
 
-Register each factory under a name its provider accepts. ADK copies the
-`NewModel` name into `LLMRequest.Model`, and ADK's Gemini and OpenAI models
-send that name to the provider, not the name they were built with. So a
-factory registered as `"fast"` that builds a `gemini-3.8-flash` model asks the
-Gemini API for a model named `fast`.
+A factory can be registered under any name, such as an alias. ADK copies the
+`NewModel` name into `LLMRequest.Model`; when the request still carries that
+name, `InvokeModel` asks the Worker model for its own name instead. So a
+factory registered as `"fast"` that builds a `gemini-3.8-flash` model sends
+`gemini-3.8-flash` to the Gemini API. A model name a `BeforeModelCallback` set
+is sent as it is.
 
 ## What you get
 
