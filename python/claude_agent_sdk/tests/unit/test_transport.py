@@ -29,9 +29,11 @@ from temporalio.claude_agent_sdk import (
     TemporalClaudeSDKClient,
     TemporalTransport,
 )
-from temporalio.client import Client, WorkflowFailureError
-from temporalio.claude_agent_sdk._client import _should_raise  # pyright: ignore[reportPrivateUsage]
+from temporalio.claude_agent_sdk._client import (
+    _should_raise,  # pyright: ignore[reportPrivateUsage]
+)
 from temporalio.claude_agent_sdk._constants import WRITE
+from temporalio.client import Client, WorkflowFailureError
 from temporalio.exceptions import (
     ActivityError,
     ApplicationError,
