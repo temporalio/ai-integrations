@@ -106,7 +106,7 @@ class TemporalModel:
         # The options cross into an Activity as JSON. One that cannot (a callback,
         # a client) would fail every Workflow Task, so fail the run instead.
         try:
-            to_jsonable_python(options)
+            received = to_jsonable_python(options)
         except (PydanticSerializationError, TypeError, ValueError) as err:
             raise ApplicationError(
                 f"A model call option cannot be sent to the model Activity: {err}. "
@@ -114,6 +114,18 @@ class TemporalModel:
                 type="LocusUnserializableModelOption",
                 non_retryable=True,
             ) from err
+        # One that can be encoded but comes back as another type (a date or
+        # bytes as a string, a tuple as a list) would reach the model changed.
+        changed = _changed_by_json(options, received, "options")
+        if changed is not None:
+            raise ApplicationError(
+                f"A model call option would change on its way to the model "
+                f"Activity: {changed}. Pass JSON values (dict with string keys, "
+                "list, str, int, float, bool, None), or set the option on the "
+                "model that the LocusPlugin factory builds instead.",
+                type="LocusUnserializableModelOption",
+                non_retryable=True,
+            )
         return ModelCallInput(
             model_name=self.model_name,
             messages=messages,
@@ -167,3 +179,25 @@ class TemporalModel:
         )
         for chunk in result.chunks:
             yield chunk
+
+
+def _changed_by_json(sent: Any, received: Any, path: str) -> str | None:
+    """Describe the first value JSON hands the activity as another type, if any."""
+    if type(sent) is not type(received):
+        return (
+            f"{path} is a {type(sent).__name__} and would arrive as a "
+            f"{type(received).__name__}"
+        )
+    if isinstance(sent, dict):
+        for key, value in sent.items():
+            if not isinstance(key, str):
+                return f"{path} has the {type(key).__name__} key {key!r}, which would arrive as a str"
+            found = _changed_by_json(value, received[key], f"{path}[{key!r}]")
+            if found is not None:
+                return found
+    elif isinstance(sent, list):
+        for index, (value, got) in enumerate(zip(sent, received, strict=True)):
+            found = _changed_by_json(value, got, f"{path}[{index}]")
+            if found is not None:
+                return found
+    return None

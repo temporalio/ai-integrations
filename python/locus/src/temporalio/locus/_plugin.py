@@ -9,13 +9,14 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 from locus.models.base import ModelProtocol
-from temporalio.contrib.pydantic import pydantic_data_converter
+from temporalio.contrib.pydantic import PydanticPayloadConverter
 from temporalio.converter import DataConverter, DefaultPayloadConverter
 from temporalio.plugin import SimplePlugin
 from temporalio.worker import WorkflowRunner
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
 from ._model_activity import ModelActivities
+from ._payload_converter import LocusPayloadConverter
 from ._sync_tools import run_sync_tools_in_workflows
 from ._workflow_determinism import install_workflow_determinism
 
@@ -137,10 +138,12 @@ def _workflow_runner(runner: WorkflowRunner | None) -> WorkflowRunner:
 
 def _data_converter(converter: DataConverter | None) -> DataConverter:
     if converter is None:
-        return pydantic_data_converter
-    if converter.payload_converter_class is DefaultPayloadConverter:
+        return DataConverter(payload_converter_class=LocusPayloadConverter)
+    if converter.payload_converter_class in (
+        DefaultPayloadConverter,
+        PydanticPayloadConverter,
+    ):
         return dataclasses.replace(
-            converter,
-            payload_converter_class=pydantic_data_converter.payload_converter_class,
+            converter, payload_converter_class=LocusPayloadConverter
         )
     return converter

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
-from typing import Any
+from typing import Any, get_type_hints
 
 from locus.tools.decorator import Tool, tool
 from temporalio import activity, workflow
@@ -38,9 +38,21 @@ def activity_as_tool(
             "schedule_to_close_timeout"
         )
     name = defn.name
+    # Resolve the annotations where the activity was written. Under
+    # ``from __future__ import annotations`` they are strings, and Locus would
+    # look the names up in this module instead. A name that cannot be resolved
+    # raises here, as it does in ``@tool``.
+    hints = get_type_hints(activity_fn, include_extras=True)
     signature = inspect.signature(activity_fn)
-    parameters = [p for p in signature.parameters.values() if p.name != "self"]
-    signature = signature.replace(parameters=parameters)
+    parameters = [
+        p.replace(annotation=hints.get(p.name, p.annotation))
+        for p in signature.parameters.values()
+        if p.name != "self"
+    ]
+    signature = signature.replace(
+        parameters=parameters,
+        return_annotation=hints.get("return", signature.return_annotation),
+    )
 
     async def run(**kwargs: Any) -> Any:
         bound = signature.bind(**kwargs)
@@ -54,9 +66,5 @@ def activity_as_tool(
     run.__qualname__ = name
     run.__doc__ = activity_fn.__doc__
     run.__signature__ = signature  # type: ignore[attr-defined]
-    run.__annotations__ = {
-        k: v
-        for k, v in getattr(activity_fn, "__annotations__", {}).items()
-        if k != "self"
-    }
+    run.__annotations__ = {k: v for k, v in hints.items() if k != "self"}
     return tool(name=name, idempotent=idempotent)(run)

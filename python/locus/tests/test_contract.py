@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import uuid
 from collections.abc import AsyncIterator
 from datetime import timedelta
@@ -13,11 +14,19 @@ from locus.agent import Agent
 from locus.core.events import ModelChunkEvent
 from locus.core.messages import Message, Role, ToolCall
 from locus.models.base import ModelResponse
+from locus.tools.output import ToolOutput
+from pydantic import BaseModel
 
 from temporalio import activity, workflow
 from temporalio.client import Client, WorkflowFailureError
+from temporalio.converter import DataConverter
 from temporalio.exceptions import ApplicationError, CancelledError
-from temporalio.locus import LocusPlugin, TemporalModel, activity_as_tool
+from temporalio.locus import (
+    LocusPayloadConverter,
+    LocusPlugin,
+    TemporalModel,
+    activity_as_tool,
+)
 from temporalio.worker import Worker
 
 ARGUMENTS: dict[str, Any] = {
@@ -177,6 +186,188 @@ async def test_unserializable_model_option_fails_the_run_clearly(
     assert isinstance(cause, ApplicationError)
     assert cause.type == "LocusUnserializableModelOption"
     assert model.seen_options == []
+
+
+LOSSY_OPTIONS: dict[str, dict[str, Any]] = {
+    "date": {"since": datetime.date(2026, 1, 2)},
+    "bytes": {"extra_body": {"blob": b"abc"}},
+    "tuple": {"stop": ("END",)},
+    "int key": {"logit_bias": {50256: -100}},
+}
+
+
+@workflow.defn
+class LossyOptionWorkflow:
+    @workflow.run
+    async def run(self, case: str) -> str:
+        agent = Agent(
+            model=TemporalModel("m", start_to_close_timeout=timedelta(seconds=30)),
+        )
+        result = await agent.arun("hello", model_kwargs=LOSSY_OPTIONS[case])
+        return result.message or ""
+
+
+@pytest.mark.parametrize("case", sorted(LOSSY_OPTIONS))
+async def test_model_option_the_converter_would_change_fails_the_run(
+    client: Client, case: str
+) -> None:
+    model = RecordingModel()
+    client = _client(client, model)
+    task_queue = f"locus-{uuid.uuid4()}"
+    async with Worker(client, task_queue=task_queue, workflows=[LossyOptionWorkflow]):
+        with pytest.raises(WorkflowFailureError) as raised:
+            await client.execute_workflow(
+                LossyOptionWorkflow.run,
+                case,
+                id=f"lossy-option-{uuid.uuid4()}",
+                task_queue=task_queue,
+                execution_timeout=timedelta(seconds=20),
+            )
+    cause = raised.value.cause
+    assert isinstance(cause, ApplicationError)
+    assert cause.type == "LocusUnserializableModelOption"
+    assert "would arrive as" in cause.message
+    # The model Activity was never scheduled.
+    assert model.seen_options == []
+
+
+class Refund(BaseModel):
+    """Defined in this module, which uses ``from __future__ import annotations``."""
+
+    order_id: str
+    amount: float
+
+
+REFUNDS: list[Any] = []
+STRUCTURED = {"order": {"id": "ORD-1", "état": "refusé ✗"}, "codes": [1, 2.5, None]}
+BLOCKS = [{"type": "image", "data": "aGk=", "mimeType": "image/png"}]
+
+
+@activity.defn
+async def refund(request: Refund, reason: str = "none") -> ToolOutput:
+    """Refund an order."""
+    REFUNDS.append((request, reason))
+    return ToolOutput(
+        "card declined",
+        structured_content=STRUCTURED,
+        content_blocks=BLOCKS,
+        is_error=True,
+    )
+
+
+class RefundModel:
+    """Calls ``refund`` once, then answers."""
+
+    def __init__(self) -> None:
+        self.seen_messages: list[list[Message]] = []
+
+    async def complete(
+        self,
+        messages: list[Message],
+        tools: list[dict[str, Any]] | None = None,
+        **kwargs: Any,
+    ) -> ModelResponse:
+        del tools, kwargs
+        self.seen_messages.append(messages)
+        if not [m for m in messages if m.role == Role.TOOL]:
+            return ModelResponse(
+                message=Message.assistant(
+                    content=None,
+                    tool_calls=[
+                        ToolCall(
+                            id="call_1",
+                            name="refund",
+                            arguments={"request": {"order_id": "ORD-1", "amount": 9.5}},
+                        )
+                    ],
+                ),
+                stop_reason="tool_calls",
+            )
+        return ModelResponse(
+            message=Message.assistant(content="done"), stop_reason="stop"
+        )
+
+
+@workflow.defn
+class RefundWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> dict[str, Any]:
+        agent = Agent(
+            model=TemporalModel("m", start_to_close_timeout=timedelta(seconds=30)),
+            tools=[
+                activity_as_tool(refund, start_to_close_timeout=timedelta(seconds=30))
+            ],
+        )
+        completed: list[dict[str, Any]] = []
+        async for event in agent.run(prompt):
+            if type(event).__name__ == "ToolCompleteEvent":
+                completed.append(
+                    {
+                        "error": getattr(event, "error", None),
+                        "structured_content": getattr(
+                            event, "structured_content", None
+                        ),
+                        "content_blocks": getattr(event, "content_blocks", None),
+                    }
+                )
+        return {"completed": completed}
+
+
+def test_activity_tool_resolves_annotations_in_the_activity_module() -> None:
+    tool = activity_as_tool(refund, start_to_close_timeout=timedelta(seconds=30))
+    properties = tool.parameters["properties"]
+    assert set(properties) == {"request", "reason"}
+    assert set(properties["request"]["properties"]) == {"order_id", "amount"}
+    assert tool.parameters["required"] == ["request"]
+
+
+async def test_tool_output_keeps_its_fields_across_the_activity(
+    client: Client,
+) -> None:
+    model = RefundModel()
+    REFUNDS.clear()
+    client = _client(client, model)
+    task_queue = f"locus-{uuid.uuid4()}"
+    async with Worker(
+        client, task_queue=task_queue, workflows=[RefundWorkflow], activities=[refund]
+    ):
+        result = await client.execute_workflow(
+            RefundWorkflow.run,
+            "refund ORD-1",
+            id=f"refund-{uuid.uuid4()}",
+            task_queue=task_queue,
+            execution_timeout=timedelta(seconds=30),
+        )
+    # The Activity got the model its signature declares, built from the call.
+    assert REFUNDS == [(Refund(order_id="ORD-1", amount=9.5), "none")]
+    # Locus recorded the returned failure as a failed call, with its data.
+    assert result["completed"] == [
+        {
+            "error": "card declined",
+            "structured_content": STRUCTURED,
+            "content_blocks": BLOCKS,
+        }
+    ]
+    # And told the model the call failed.
+    tool_message = next(m for m in model.seen_messages[1] if m.role == Role.TOOL)
+    assert tool_message.content == "Error: card declined"
+
+
+def test_plain_tool_output_stays_a_json_string() -> None:
+    converter = DataConverter(
+        payload_converter_class=LocusPayloadConverter
+    ).payload_converter
+    [plain] = converter.to_payloads([ToolOutput("ok")])
+    assert plain.metadata["encoding"] == b"json/plain"
+    [rich] = converter.to_payloads([ToolOutput("ok", structured_content={"a": 1})])
+    assert rich.metadata["encoding"] == b"json/locus-tool-output"
+    [back] = converter.from_payloads([rich])
+    assert isinstance(back, ToolOutput)
+    assert (back.text, back.structured_content, back.is_error) == (
+        "ok",
+        {"a": 1},
+        False,
+    )
 
 
 class HangingModel:

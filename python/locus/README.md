@@ -85,6 +85,12 @@ Build the `Agent` and its `TemporalModel` in Workflow code. Build the real model
 | MCP server's tools | `Agent(mcp_servers=[TemporalMCPClient(name, ...)])` | `temporalio.mcp.{name}.list-tools` and `temporalio.mcp.{name}.call-tool` Activities |
 | `@tool` function, sync or async | passed to `Agent(tools=[...])` | Workflow code; must be deterministic |
 
+## Tool results
+
+An Activity used with `activity_as_tool` can return what a Locus `@tool` returns. The tool's parameters come from the Activity's signature, resolved in the module that defines it. A `ToolOutput` keeps its `is_error`, `structured_content` and `content_blocks`: one flagged `is_error` is recorded as a failed tool call, as Locus does for its own tools.
+
+The plugin's payload converter, `LocusPayloadConverter`, is what keeps those fields. The plugin installs it over the SDK's default and Pydantic converters. If you set your own payload converter class, the plugin leaves it in place; build it on `LocusPayloadConverter`, or a `ToolOutput` reaches the Workflow as its text alone. The same happens when the Activity runs on a Worker without the plugin.
+
 ## Models
 
 `LocusPlugin(models=...)` maps a name to a factory returning a Locus model. A factory is called on first use and the model is kept for the Worker's lifetime. `TemporalModel(name, ...)` selects the factory and carries the Activity options of that agent's model calls. `TemporalModel` needs `start_to_close_timeout` or `schedule_to_close_timeout`. `heartbeat_timeout` defaults to 10 seconds, and the model Activities heartbeat at half of it.
@@ -265,7 +271,7 @@ The plugin installs its sources through `locus.core.sources`, the one place Locu
 
 - `agent.run_sync(...)`: it starts a thread. Use `await agent.arun(...)` or `agent.run(...)`.
 - Checkpointers, memory managers, Locus's `MCPClient`, RAG stores and other Locus features that do their own I/O. Event History is the state store; call such features from an Activity. For MCP use `TemporalMCPClient`.
-- Model call options that cannot be sent as JSON, such as a callback. The run fails with `LocusUnserializableModelOption`; set such an option on the model the factory builds.
+- Model call options that are not JSON values: a callback, which cannot be sent, or a `date`, `bytes`, a tuple or a Pydantic model, which would reach the model Activity as a string, a list or a dict. The run fails with `LocusUnserializableModelOption` before the model is called; pass JSON values, or set such an option on the model the factory builds.
 
 ## Payload size
 
