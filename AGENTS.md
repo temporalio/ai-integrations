@@ -234,15 +234,16 @@ These rules apply to every plugin that runs model or tool calls in Activities.
   last entry is the SDK channel `global.json` pins (`latestFeature`), the dist cell and the
   framework the clean consumer targets. The library targets one framework: `netstandard2.0`, like
   the SDK's own `Temporalio.Extensions.*` packages, when its dependencies' netstandard2.0 assemblies
-  behave like their net8.0 ones, otherwise the oldest listed runtime. Microsoft Agent Framework's
-  netstandard2.0 assemblies polyfill `IsExternalInit` as their own internal type, so their `init`
-  accessors (for example `AgentResponse<T>.IsWrappedInObject`) have a different signature from the
-  net8.0 assemblies, and code compiled against the netstandard2.0 assembly fails at run time on .NET
-  8 and later (every runtime that loads the net8.0 assembly) with `MissingMethodException`; the
-  plugin therefore targets `net8.0`. A second framework would ship an asset the suite never runs.
-  The test project targets `net<major>.<minor>` for every listed runtime. The matrix runs the oldest
-  runtime on Ubuntu and the newest on Ubuntu (the dist cell), macOS and Windows; every cell installs
-  the `global.json` SDK plus its runtime, fails if `dotnet --version` leaves the SDK channel, and
+  behave like their modern .NET assemblies, otherwise the oldest listed runtime. Microsoft Agent
+  Framework's netstandard2.0 assemblies polyfill `IsExternalInit` as their own internal type, so their
+  `init` accessors (for example `AgentResponse<T>.IsWrappedInObject`) have a different signature from the
+  modern .NET assemblies. Code compiled against the netstandard2.0 assembly can fail with
+  `MissingMethodException` when the runtime loads a modern assembly. The plugin targets `net10.0`,
+  the oldest modern target Agent Framework 1.29.0 ships. A second framework would ship an asset
+  the suite never runs.
+  The test project targets `net<major>.<minor>` for every listed runtime. The matrix runs the newest
+  runtime on Ubuntu (the dist cell), macOS and Windows, and the oldest on Ubuntu when it differs.
+  Every cell installs the `global.json` SDK plus its runtime, fails if `dotnet --version` leaves the SDK channel, and
   runs `make test TEST_FRAMEWORK=net<runtime>`. A plain `make test` runs every listed runtime, so a
   machine needs their runtimes installed next to the SDK.
 
