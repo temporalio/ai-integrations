@@ -87,7 +87,7 @@ def build_plugin(
     return LangGraphPlugin(
         graphs={"activity-streaming-probe": builder},
         default_activity_options={"start_to_close_timeout": timedelta(seconds=15)},
-        stream_writer_topic=writer_topic,
+        streaming_topic=writer_topic,
         stream_events_topic=events_topic,
         streaming_batch_interval=timedelta(milliseconds=10),
     )
@@ -176,8 +176,3 @@ async def test_activity_streams_callbacks_while_running(
         finally:
             continue_model.set()
             release.set()
-
-
-def test_stream_writer_topic_conflicts_with_legacy_alias() -> None:
-    with pytest.raises(ValueError, match="must match"):
-        LangGraphPlugin(streaming_topic="legacy", stream_writer_topic="custom")

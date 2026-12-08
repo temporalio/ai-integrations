@@ -231,7 +231,7 @@ class LangGraphPlugin(SimplePlugin):
             ``metadata``) or per-task (``activity_options[name]``). A
             node/task that sets ``summary`` or ``summary_fn`` overrides an
             inherited default of either form.
-        stream_writer_topic: When set, ``langgraph.config.get_stream_writer()``
+        streaming_topic: When set, ``langgraph.config.get_stream_writer()``
             inside a node publishes to this topic on the workflow's
             :class:`WorkflowStream`. Every workflow type on the worker
             must construct ``WorkflowStream()`` in its ``@workflow.init``,
@@ -241,7 +241,6 @@ class LangGraphPlugin(SimplePlugin):
             :class:`WorkflowStreamClient` (signal); nodes with
             ``execute_in='workflow'`` publish synchronously to the
             in-workflow stream (no signal).
-        streaming_topic: Alias for stream_writer_topic.
         stream_events_topic: Publish model and tool events from Activity nodes
             and tasks on this topic. Workflows on this worker must host a
             WorkflowStream. Use the writer topic name here to combine both feeds.
@@ -279,7 +278,6 @@ class LangGraphPlugin(SimplePlugin):
         streaming_batch_interval: timedelta = timedelta(milliseconds=100),
         *,
         stream_events_topic: str | None = None,
-        stream_writer_topic: str | None = None,
     ):
         """Initialize the LangGraph plugin with graphs, entrypoints, and tasks.
 
@@ -287,18 +285,6 @@ class LangGraphPlugin(SimplePlugin):
             Streaming support is experimental and may change in
             future versions.
         """
-        if (
-            stream_writer_topic is not None
-            and streaming_topic is not None
-            and stream_writer_topic != streaming_topic
-        ):
-            raise ValueError(
-                "stream_writer_topic and its alias streaming_topic must match"
-            )
-        writer_topic = (
-            stream_writer_topic if stream_writer_topic is not None else streaming_topic
-        )
-
         if sys.version_info < (3, 11):
             warnings.warn(  # type: ignore[reportUnreachable]
                 "LangGraphPlugin requires Python >= 3.11 for full async support. "
@@ -328,7 +314,7 @@ class LangGraphPlugin(SimplePlugin):
             )
 
         self.activities: list = []
-        self._stream_writer_topic = writer_topic
+        self._streaming_topic = streaming_topic
         self._stream_events_topic = stream_events_topic
         self._streaming_batch_interval = streaming_batch_interval
         self._context_schemas: dict[str, type[Any]] = {}
@@ -472,7 +458,7 @@ class LangGraphPlugin(SimplePlugin):
         self._interceptor = LangGraphInterceptor(
             graphs or {},
             entrypoints or {},
-            stream_writer_topic=writer_topic,
+            streaming_topic=streaming_topic,
             stream_events_topic=stream_events_topic,
         )
         super().__init__(
@@ -569,7 +555,7 @@ class LangGraphPlugin(SimplePlugin):
                 context_schema=context_schema,
                 context_schemas=self._context_schemas,
                 value_types=self._value_types,
-                stream_writer_topic=self._stream_writer_topic,
+                streaming_topic=self._streaming_topic,
                 stream_events_topic=self._stream_events_topic,
                 streaming_batch_interval=self._streaming_batch_interval,
             )
@@ -585,7 +571,7 @@ class LangGraphPlugin(SimplePlugin):
             )
         elif execute_in == "workflow":
             return wrap_workflow(
-                func, streaming_topic=self._stream_writer_topic, summary_fn=summary_fn
+                func, streaming_topic=self._streaming_topic, summary_fn=summary_fn
             )
         else:
             raise ValueError(f"Invalid execute_in value: {execute_in}")
