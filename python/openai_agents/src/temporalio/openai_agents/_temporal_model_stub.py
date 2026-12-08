@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextvars import ContextVar
-from typing import Any, get_type_hints
+from datetime import timedelta
+from typing import Any, TypeVar, get_type_hints
 
 from agents import (
     Agent,
@@ -40,12 +41,25 @@ from agents.tool import (
 from openai.types.responses.response_prompt_param import ResponsePromptParam
 
 from temporalio import workflow
-from temporalio.exceptions import ActivityError
+from temporalio.exceptions import (
+    ActivityError,
+    ApplicationError,
+    is_cancelled_exception,
+)
+from temporalio.openai_agents._background_responses import (
+    BACKGROUND_RESPONSES_PATCH,
+    ENDED_ERROR_TYPES,
+    requests_background,
+    retrieval_retry_policy,
+    retry_delay,
+)
 from temporalio.openai_agents._errors import AgentsWorkflowError
 from temporalio.openai_agents._invoke_model_activity import (
     ActivityModelInput,
     AgentOutputSchemaInput,
     ApplyPatchToolInput,
+    BackgroundResponseInput,
+    CancelBackgroundResponseInput,
     CustomToolInput,
     FunctionToolInput,
     HandoffInput,
@@ -57,6 +71,10 @@ from temporalio.openai_agents._invoke_model_activity import (
     ToolInput,
 )
 from temporalio.openai_agents._model_parameters import ModelActivityParameters
+from temporalio.workflow import ActivityCancellationType
+
+_In = TypeVar("_In")
+_Out = TypeVar("_Out")
 
 # The SDK reads an Activity's return type with typing.get_type_hints, which drops
 # the type discriminator that TResponseStreamEvent carries in Annotated. When an
@@ -291,30 +309,136 @@ class _TemporalModelStub(Model):  # type:ignore[reportUnusedClass]
             prompt=prompt,
         )
 
-        if self.model_params.use_local_activity:
+        # Checked only for background calls, so that other calls record no marker.
+        if requests_background(model_settings) and workflow.patched(
+            BACKGROUND_RESPONSES_PATCH
+        ):
+            return await self._get_background_response(activity_input, summary)
+        return await self._execute(
+            ModelActivity.invoke_model_activity, activity_input, summary
+        )
+
+    async def _get_background_response(
+        self, activity_input: ActivityModelInput, summary: str | None
+    ) -> ModelResponse:
+        """Run a model call in OpenAI's background mode: submit it, then check it until it ends.
+
+        A response that ends without an answer is replaced by a new one, as Temporal would
+        retry the model activity: by the model call's retry policy, counting the responses
+        submitted as attempts. Temporal can't do it alone, because its retry policy retries
+        one activity, and a new response needs the other one. When the call is cancelled, or
+        retrieval fails for another reason, the response is cancelled at OpenAI, unless the
+        cancellation type is ``ABANDON``.
+        """
+        attempt = 0
+        while True:
+            attempt += 1
+            response_id = await self._execute(
+                ModelActivity.submit_background_response, activity_input, summary
+            )
+            if response_id is None:
+                # The activity can't read the response with this Worker's provider.
+                return await self._execute(
+                    ModelActivity.invoke_model_activity, activity_input, summary
+                )
+            try:
+                return await self._execute(
+                    ModelActivity.retrieve_background_response,
+                    BackgroundResponseInput(**activity_input, response_id=response_id),
+                    summary,
+                    retrieval=True,
+                )
+            # A cancel usually arrives as an ActivityError whose cause is a CancelledError,
+            # even while retrieval waits for its next attempt.
+            except (ActivityError, asyncio.CancelledError) as e:
+                cause = e.cause if isinstance(e, ActivityError) else None
+                if not (
+                    isinstance(cause, ApplicationError)
+                    and cause.type in ENDED_ERROR_TYPES
+                ):
+                    # The response may still run.
+                    if not (
+                        is_cancelled_exception(e)
+                        and self.model_params.cancellation_type
+                        == ActivityCancellationType.ABANDON
+                    ):
+                        await self._cancel_background_response(
+                            response_id, activity_input, summary
+                        )
+                    raise
+                delay = retry_delay(self.model_params.retry_policy, attempt, cause)
+                if delay is None:
+                    raise
+            await workflow.sleep(delay)
+
+    async def _cancel_background_response(
+        self, response_id: str, activity_input: ActivityModelInput, summary: str | None
+    ) -> None:
+        """Cancel a background response at OpenAI. A failure is logged, not raised."""
+        try:
+            await self._execute(
+                ModelActivity.cancel_background_response,
+                CancelBackgroundResponseInput(
+                    response_id=response_id,
+                    model_settings=activity_input["model_settings"],
+                ),
+                summary,
+            )
+        except ActivityError:
+            workflow.logger.warning(
+                "Could not cancel OpenAI background response %s; it may run to the end",
+                response_id,
+                exc_info=True,
+            )
+
+    async def _execute(
+        self,
+        activity: Callable[[ModelActivity, _In], Awaitable[_Out]],
+        input: _In,
+        summary: str | None,
+        *,
+        retrieval: bool = False,
+    ) -> _Out:
+        """Run an activity of the model call with the options in ``model_params``.
+
+        With ``retrieval``, for the activity that checks a background response, the deadline
+        and the retry policy are retrieval's.
+        """
+        params = self.model_params
+        schedule_to_close_timeout = params.schedule_to_close_timeout
+        retry_policy = params.retry_policy
+        if retrieval:
+            schedule_to_close_timeout = params.background_retrieval_timeout
+            retry_policy = retrieval_retry_policy(
+                params.background_retrieval_retry_policy
+            )
+        if params.use_local_activity:
             return await workflow.execute_local_activity_method(
-                ModelActivity.invoke_model_activity,
-                activity_input,
+                activity,
+                input,
                 summary=summary,
-                schedule_to_close_timeout=self.model_params.schedule_to_close_timeout,
-                schedule_to_start_timeout=self.model_params.schedule_to_start_timeout,
-                start_to_close_timeout=self.model_params.start_to_close_timeout,
-                retry_policy=self.model_params.retry_policy,
-                cancellation_type=self.model_params.cancellation_type,
+                schedule_to_close_timeout=schedule_to_close_timeout,
+                schedule_to_start_timeout=params.schedule_to_start_timeout,
+                start_to_close_timeout=params.start_to_close_timeout,
+                retry_policy=retry_policy,
+                cancellation_type=params.cancellation_type,
+                # Shorter than any wait between checks, so that each wait is a Workflow
+                # timer. A wait in the Worker would hold the Workflow Task open.
+                local_retry_threshold=timedelta(milliseconds=1) if retrieval else None,
             )
         return await workflow.execute_activity_method(
-            ModelActivity.invoke_model_activity,
-            activity_input,
+            activity,
+            input,
             summary=summary,
-            task_queue=self.model_params.task_queue,
-            schedule_to_close_timeout=self.model_params.schedule_to_close_timeout,
-            schedule_to_start_timeout=self.model_params.schedule_to_start_timeout,
-            start_to_close_timeout=self.model_params.start_to_close_timeout,
-            heartbeat_timeout=self.model_params.heartbeat_timeout,
-            retry_policy=self.model_params.retry_policy,
-            cancellation_type=self.model_params.cancellation_type,
-            versioning_intent=self.model_params.versioning_intent,
-            priority=self.model_params.priority,
+            task_queue=params.task_queue,
+            schedule_to_close_timeout=schedule_to_close_timeout,
+            schedule_to_start_timeout=params.schedule_to_start_timeout,
+            start_to_close_timeout=params.start_to_close_timeout,
+            heartbeat_timeout=params.heartbeat_timeout,
+            retry_policy=retry_policy,
+            cancellation_type=params.cancellation_type,
+            versioning_intent=params.versioning_intent,
+            priority=params.priority,
         )
 
     def get_retry_advice(
