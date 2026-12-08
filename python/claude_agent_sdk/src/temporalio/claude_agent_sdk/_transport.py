@@ -104,6 +104,11 @@ class TemporalTransport(Transport):
                 "object, not a file path"
             )
 
+        if getattr(options, "session_store", None) is not None:
+            raise ValueError(
+                f"{type(self).__name__} does not support options.session_store."
+            )
+
         self._options = options
         self._query_context: Any = None
         self._activity_options: TransportActivityOptions = activity_options or {}
@@ -375,6 +380,10 @@ class TemporalTransport(Transport):
 
         if options.enable_file_checkpointing:
             env["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] = "true"
+
+        client_app = getattr(options, "client_app", None)
+        if client_app is not None:
+            env["CLAUDE_AGENT_SDK_CLIENT_APP"] = client_app
 
         return ConnectActivityInput(
             args,

@@ -124,6 +124,27 @@ def test_the_cli_gets_the_options_env() -> None:
     assert env["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] == "true"
 
 
+@pytest.mark.skipif(
+    "client_app" not in ClaudeAgentOptions.__dataclass_fields__,
+    reason="this Claude Agent SDK has no client_app option",
+)
+def test_the_cli_gets_the_client_app_over_the_options_env() -> None:
+    options = ClaudeAgentOptions(
+        client_app="example/1.0", env={"CLAUDE_AGENT_SDK_CLIENT_APP": "other/2.0"}
+    )
+
+    env = TemporalTransport(options)._connect_input().env
+
+    assert env["CLAUDE_AGENT_SDK_CLIENT_APP"] == "example/1.0"
+
+
+def test_a_session_store_is_rejected() -> None:
+    from claude_agent_sdk import InMemorySessionStore
+
+    with pytest.raises(ValueError, match="session_store"):
+        TemporalTransport(ClaudeAgentOptions(session_store=InMemorySessionStore()))
+
+
 @pytest.mark.parametrize(
     ("cause", "retry_state", "raised"),
     [
