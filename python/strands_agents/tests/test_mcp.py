@@ -1193,6 +1193,11 @@ class MCPFactoryArgumentWorkflow:
             factory_argument=tenant,
             start_to_close_timeout=timedelta(seconds=30),
         )
+        # The handle keeps the argument as it was built: these changes, including
+        # values TemporalMCPClient would refuse, never reach the factory.
+        tenant["label"] = "changed"
+        tenant["ids"].append((0, 0))
+        tenant["since"] = workflow.now()
         agent = TemporalAgent(
             model="mock",
             start_to_close_timeout=timedelta(seconds=30),
@@ -1208,7 +1213,11 @@ class MCPFactoryArgumentWorkflow:
 
 
 async def test_mcp_factory_argument_reaches_the_factory(client: Client) -> None:
-    """Each workflow's argument reaches the factory in every MCP activity."""
+    """Each workflow's argument reaches the factory in every MCP activity.
+
+    The workflow changes its argument after building the handle, so this also
+    checks that the handle sends the value as it was when the handle was built.
+    """
     task_queue = f"test_mcp_factory_argument-{uuid4()}"
     calls: list[Any] = []
 

@@ -92,7 +92,9 @@ class TemporalMCPClient(ToolProvider):
     must not be a secret. It must be JSON data (``str``, ``int``, ``float``,
     ``bool``, ``None``, and ``list``s and ``dict``s with ``str`` keys of those),
     which the factory receives unchanged; anything else raises ``TypeError``
-    here.
+    here. The handle keeps a copy of the argument made here, so changing the
+    list or dict you passed afterwards does not change what the factory
+    receives.
 
     Construct once at module level and pass to ``TemporalAgent(tools=[...])``
     inside the workflow, or construct it in the workflow when the
@@ -129,7 +131,9 @@ class TemporalMCPClient(ToolProvider):
                 "TemporalMCPClient requires the 'mcp' extra and MCP Python SDK v2; "
                 "install temporalio-strands-agents[mcp]"
             ) from err
-        _check_factory_argument(server, factory_argument)
+        # The handle keeps its own copy of the checked value, so changing the
+        # caller's list or dict afterwards cannot skip the check.
+        factory_argument = _snapshot_factory_argument(server, factory_argument)
         self._server = server
         self._cache_tools = cache_tools
         self._prefix = prefix
@@ -194,28 +198,31 @@ class TemporalMCPClient(ToolProvider):
         return None
 
 
-def _check_factory_argument(server: str, argument: object) -> None:
-    """Refuse a factory argument that the worker would not receive unchanged.
+def _snapshot_factory_argument(server: str, argument: object) -> Any:
+    """Return a copy of a factory argument that the worker receives unchanged.
 
     The argument crosses the activity boundary inside a ``dict`` input, so the
     worker decodes it as JSON: a tuple would arrive as a list and a dataclass
-    or Pydantic model as a ``dict``.
+    or Pydantic model as a ``dict``. Lists and dicts are copied, so changing
+    the caller's object after the check cannot change what is sent.
     """
     if argument is None or isinstance(argument, (str, int, float, bool)):
-        return
+        return argument
     if type(argument) is list:
-        for item in cast("list[object]", argument):
-            _check_factory_argument(server, item)
-        return
+        return [
+            _snapshot_factory_argument(server, item)
+            for item in cast("list[object]", argument)
+        ]
     if type(argument) is dict:
+        snapshot: dict[str, Any] = {}
         for key, value in cast("dict[object, object]", argument).items():
             if not isinstance(key, str):
                 raise TypeError(
                     f"TemporalMCPClient(server={server!r}) factory_argument has a "
                     f"dict key of type {type(key).__qualname__}; use str keys"
                 )
-            _check_factory_argument(server, value)
-        return
+            snapshot[key] = _snapshot_factory_argument(server, value)
+        return snapshot
     kind = type(argument)
     raise TypeError(
         f"TemporalMCPClient(server={server!r}) factory_argument contains "
