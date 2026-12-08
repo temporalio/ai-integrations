@@ -652,7 +652,7 @@ uv add "temporalio-strands-agents[mcp]"
 
 `StrandsPlugin(mcp_clients=...)` takes a mapping of `name → mcp.Client factory`. The worker calls a factory each time it opens a connection, so return a new `mcp.Client` and transport from every call, and do not cache it. The plugin registers the `temporalio-mcp` activities for each server, such as `temporalio.mcp.{name}.list-tools` and `temporalio.mcp.{name}.call-tool`. Workflow-side, `TemporalMCPClient(server="name")` is a pure handle: it references the server by name, discovers tools by running `list-tools`, and carries the per-call activity options.
 
-These are the activities that `temporalio.mcp.MCPPlugin` registers, so `temporalio.mcp.TemporalMCPClient` can also use these servers, for prompts and resources for example, as long as it passes no `factory_argument`. Don't register the same server name through `MCPPlugin` or `OpenAIAgentsPlugin` on the same worker: Temporal rejects the duplicate activity types.
+These are the activities that `temporalio.mcp.MCPPlugin` registers, so `temporalio.mcp.TemporalMCPClient` can also use these servers, for prompts and resources for example. It must pass a `factory_argument` exactly when the server's factory takes one (see [Passing an argument to the factory](#passing-an-argument-to-the-factory)). Don't register the same server name through `MCPPlugin` or `OpenAIAgentsPlugin` on the same worker: Temporal rejects the duplicate activity types.
 
 ```python
 from mcp import Client, StdioServerParameters, stdio_client
@@ -682,6 +682,48 @@ Worker(
 ```
 
 Connection options such as `elicitation_callback` or `read_timeout_seconds` go on the `mcp.Client`. A tool call that needs several rounds (`InputRequiredResult`) runs all of them inside one call-tool activity, through the `mcp.Client`'s callbacks.
+
+### Passing an argument to the factory
+
+A factory can take one argument from the workflow, so it can tell which workflow or caller it serves: for example, to look up one caller's credentials on the worker from an id the workflow sends, so the credentials never enter workflow history. Give the factory one required positional parameter, and pass the value as `factory_argument` to `TemporalMCPClient`:
+
+```python
+# worker
+def github_for(user_id: str) -> Client:
+    token = load_github_token(user_id)  # your lookup, run on the worker
+    return Client(
+        StdioServerParameters(
+            command="github-mcp-server",
+            args=["stdio"],
+            env={"GITHUB_PERSONAL_ACCESS_TOKEN": token},
+        )
+    )
+
+StrandsPlugin(mcp_clients={"github": github_for})
+
+# workflow
+@workflow.defn
+class MyWorkflow:
+    @workflow.run
+    async def run(self, user_id: str, prompt: str) -> str:
+        github = TemporalMCPClient(server="github", factory_argument=user_id)
+        agent = TemporalAgent(start_to_close_timeout=timedelta(seconds=60), tools=[github])
+        return str(await agent.invoke_async(prompt))
+```
+
+The factory's signature decides whether it takes the argument:
+
+- A factory that can be called with no arguments takes none. It is always called with no arguments, so a defaulted parameter keeps its default: `lambda params=params: Client(params)` in a loop over servers still gets its own `params`.
+- A factory with exactly one required positional parameter takes the argument, as `def github_for(user_id)` above. Other parameters must have defaults.
+- Any other signature, such as two required parameters or a required keyword-only parameter, makes `StrandsPlugin(...)` raise `TypeError`, so the worker doesn't start.
+
+A `TemporalMCPClient` must pass a `factory_argument` exactly when its server's factory takes one; `None`, the default, means no argument. If it passes one to a factory that takes none, or none to a factory that takes one, that handle's MCP activities fail without retries with type `MCPServerFactoryArgumentError`, and a message that names the server.
+
+With an argument, each MCP activity (every `list-tools` and every `call-tool`) calls the factory, opens its own connection, a new process for stdio, and closes it when the activity ends. These connections are never pooled or shared between workflows, and `mcp_connection_idle_timeout` does not apply to them. With `cache_tools=False`, the default, that is one connection for the listing on every agent turn plus one per tool call, so consider `cache_tools=True`.
+
+The argument is part of the input of every MCP activity, so it is recorded in workflow history and, without a payload codec, visible in the Temporal UI. Never pass a secret: pass an identifier and resolve the secret inside the factory. It must be JSON data: `str`, `int`, `float`, `bool`, `None`, and lists and dicts with `str` keys of those. The factory receives it unchanged. Anything else, such as a tuple, a dataclass or a Pydantic model, makes `TemporalMCPClient(...)` raise `TypeError`, because the worker would receive a list or a dict instead.
+
+Changing a server's factory from one that takes no argument to one that takes an argument, or the reverse, makes the next MCP activity of every open run that uses it fail. Register the new factory under a new server name, or let those runs finish first.
 
 `TemporalMCPClient` takes `prefix` and `tool_filters`, which work as on Strands' `MCPClient`: the agent sees `{prefix}_{name}`, and filters match the server's tool name. A callable filter receives the workflow-side `TemporalMCPTool`, a Strands `MCPAgentTool` whose `mcp_client` is the durable client, and runs in the workflow, so it must be deterministic:
 
@@ -722,7 +764,7 @@ echo = TemporalMCPClient(server="echo", cache_tools=True, start_to_close_timeout
 
 Each listing records the server's full tool list in the workflow history, before `tool_filters` apply. For a server with many tools, use `cache_tools=True` so the list is recorded once. Call-tool results are also recorded as the server returns them, including content the agent does not receive, such as audio; a result over Temporal's payload size limit fails the activity.
 
-To amortize connection setup, the MCP activities share a worker-process connection that is opened lazily and reused across calls. Only servers that negotiate the modern MCP protocol share a connection; a server on an older protocol, such as one built with MCP Python SDK 1.x, gets a new connection for every activity (a new process for stdio). The connection is disconnected after it sits idle for `mcp_connection_idle_timeout` (default 5 minutes); the timer resets on every reuse. `None` keeps connections until the worker shuts down, and `timedelta(0)` closes them as soon as they are idle:
+To amortize connection setup, the MCP activities share a worker-process connection that is opened lazily and reused across calls. Only servers that negotiate the modern MCP protocol share a connection; a server on an older protocol, such as one built with MCP Python SDK 1.x, gets a new connection for every activity (a new process for stdio). The connection is disconnected after it sits idle for `mcp_connection_idle_timeout` (default 5 minutes); the timer resets on every reuse. `None` keeps connections until the worker shuts down, and `timedelta(0)` closes them as soon as they are idle. A factory that takes a `factory_argument` never shares a connection, so the timeout does not apply to it:
 
 ```python
 StrandsPlugin(
