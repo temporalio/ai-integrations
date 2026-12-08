@@ -21,7 +21,7 @@ dotnet_diagnostic.CA1515.severity = none
 dotnet_diagnostic.CA1707.severity = none
 
 # Activity methods, Workflow handlers and fixture helpers are instance members on purpose: removal
-# fires CA1822 on 16 members (WeatherActivities x5, DevServerFixture.WorkflowOptions and 10 handlers
+# fires CA1822 on 16 members (WeatherActivities x6, DevServerFixture.WorkflowOptions and 9 handlers
 # in *.workflow.cs).
 dotnet_diagnostic.CA1822.severity = none
 
