@@ -225,7 +225,11 @@ public sealed class ModelActivities
             {
                 // A missing environment variable or an unreachable key vault can be fixed in place, so
                 // the attempt fails and the Activity's retry policy or schedule-to-close timeout bounds it.
-                logger.LogError(exception, "The chat client factory for model '{Model}' threw; the Activity attempt fails and is retried.", model);
+                if (logger.IsEnabled(LogLevel.Error))
+                {
+                    logger.LogError(exception, "The chat client factory for model '{Model}' threw; the Activity attempt fails and is retried.", model);
+                }
+
                 throw new ApplicationFailureException(
                     $"The chat client factory for model '{model}' threw {exception.GetType().Name}: {exception.Message}",
                     exception,
