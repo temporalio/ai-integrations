@@ -104,10 +104,6 @@ class TemporalTransport(Transport):
                 "object, not a file path"
             )
 
-        # The Claude Agent SDK calls a session store's append() from the
-        # transport's reader, which runs in Workflow code here, so its writes
-        # would repeat on replay. It also loads a stored session only for its
-        # own transport.
         if getattr(options, "session_store", None) is not None:
             raise ValueError(
                 f"{type(self).__name__} does not support options.session_store."
@@ -385,8 +381,6 @@ class TemporalTransport(Transport):
         if options.enable_file_checkpointing:
             env["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] = "true"
 
-        # As in the Claude Agent SDK, options.client_app wins over the same
-        # variable in options.env. Older SDKs don't have the option.
         client_app = getattr(options, "client_app", None)
         if client_app is not None:
             env["CLAUDE_AGENT_SDK_CLIENT_APP"] = client_app

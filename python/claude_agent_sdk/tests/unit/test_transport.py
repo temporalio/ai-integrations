@@ -9,7 +9,7 @@ import json
 import sys
 import uuid
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from claude_agent_sdk import (
@@ -129,13 +129,12 @@ def test_the_cli_gets_the_options_env() -> None:
     reason="this Claude Agent SDK has no client_app option",
 )
 def test_the_cli_gets_the_client_app_over_the_options_env() -> None:
-    options = cast(Any, ClaudeAgentOptions)(
+    options = ClaudeAgentOptions(
         client_app="example/1.0", env={"CLAUDE_AGENT_SDK_CLIENT_APP": "other/2.0"}
     )
 
     env = TemporalTransport(options)._connect_input().env
 
-    # As in the Claude Agent SDK, the option wins over options.env.
     assert env["CLAUDE_AGENT_SDK_CLIENT_APP"] == "example/1.0"
 
 

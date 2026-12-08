@@ -306,9 +306,8 @@ async def test_losing_claude_code_during_a_model_call_repeats_the_turn(
 
     assert results(messages) == [["Hi."]]
     if sig == signal.SIGTERM and harness.asked == ["hello"]:
-        # A newer Claude Code (2.1.330, bundled with claude-agent-sdk 0.2.187)
-        # finishes the model call in flight when terminated, so the turn ends
-        # without being repeated. 2.1.301 exits at once.
+        # Claude Code 2.1.330 finishes the call in flight on SIGTERM.
+        assert len(harness.cli_pids()) == 1
         return
     assert harness.asked == ["hello", "hello"]
     assert len(harness.cli_pids()) == 2
@@ -731,9 +730,7 @@ async def test_an_sdk_mcp_tool_runs_once_in_the_workflow(harness: Harness) -> No
 async def test_an_mcp_server_turned_off_stays_off_after_losing_claude_code(
     harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A newer Claude Code (2.1.330, bundled with claude-agent-sdk 0.2.187)
-    # defers MCP tools behind tool search, so they'd be missing from every
-    # request's tool list. List them up front, as 2.1.301 does.
+    # Claude Code 2.1.330 defers MCP tools behind tool search.
     monkeypatch.setenv("ENABLE_TOOL_SEARCH", "false")
     reached, release = threading.Event(), threading.Event()
     tools_seen: list[list[str]] = []
