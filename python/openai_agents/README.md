@@ -364,6 +364,12 @@ worker = Worker(
 )
 ```
 
+If the activity's declared return type is `ToolOutputText`, `ToolOutputImage` or `ToolOutputFileContent`, or a list or tuple of them, the model receives a text, image or file input, as it would from a `function_tool` returning the same value.
+`nexus_operation_as_tool()` does the same for an operation's declared output type.
+Any other result is sent as its string form.
+Unlike a `function_tool`, a returned dict is not read as a tool output, and a file declared in a union with an image that only sets `file_id` is sent as a string, because the result's payload doesn't record which of the two it was.
+Runs that started on an earlier release keep getting strings: the change is gated by the patch `openai-agents-structured-tool-output`.
+
 If the activity fails, the agent run fails with a retryable `AgentsWorkflowError`.
 This is how plain Temporal treats an activity failure that the workflow does not catch.
 So a workflow retry policy reruns the whole agent run, model calls included, even when the activity's error was non-retryable.

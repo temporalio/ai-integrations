@@ -38,7 +38,7 @@ from agents.tool import (
     FunctionTool,
     ToolErrorFunction,
 )
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, ValidationError
 
 from temporalio import activity
 from temporalio import workflow as temporal_workflow
@@ -53,11 +53,6 @@ from temporalio.openai_agents._errors import (
     AgentsWorkflowError as AgentsWorkflowError,
 )
 from temporalio.openai_agents._openai_runner import _track_tool_operation
-from temporalio.openai_agents._tool_outputs import (
-    TOOL_OUTPUT_MODELS,
-    ToolResult,
-    tool_result_hint,
-)
 from temporalio.openai_agents.sandbox._temporal_sandbox_client import (
     TemporalSandboxClient,
 )
@@ -129,169 +124,106 @@ async def _tool_argument_error(
     return result
 
 
-_TOOL_OUTPUT: TypeAdapter[ToolOutputText | ToolOutputImage | ToolOutputFileContent] = (
-    TypeAdapter(ToolOutputText | ToolOutputImage | ToolOutputFileContent)
-)
-
-
 # Workflows that started before tools sent structured outputs got every activity and
 # Nexus tool result as a string, and may have branched on that.
 _STRUCTURED_TOOL_OUTPUT_PATCH = "openai-agents-structured-tool-output"
 
-
-def _annotation_leaves(annotation: Any) -> list[Any]:
-    """Return the types in ``annotation``, looking through unions, lists and tuples."""
-    origin = typing.get_origin(annotation)
-    if origin is typing.Annotated:
-        return _annotation_leaves(typing.get_args(annotation)[0])
-    union = origin is typing.Union or origin is types.UnionType  # pyright: ignore[reportDeprecated]
-    if union or origin in (list, tuple, collections.abc.Sequence):
-        return [
-            leaf
-            for arg in typing.get_args(annotation)
-            if arg is not Ellipsis
-            for leaf in _annotation_leaves(arg)
-        ]
-    return [annotation]
+_TOOL_OUTPUT_MODELS = (ToolOutputText, ToolOutputImage, ToolOutputFileContent)
 
 
 def _tool_output_models(annotation: Any) -> tuple[type[BaseModel], ...]:
-    """Return the text, image and file output models that ``annotation`` names.
+    """Return the text, image and file output models ``annotation`` declares.
 
-    Returns no models if ``annotation`` also allows any other value, such as a plain
-    dict, which a dict without ``type`` could then be.
+    Returns no models unless ``annotation`` is one of these models (or a subclass), or
+    a union of only such models.
     """
-    leaves = [leaf for leaf in _annotation_leaves(annotation) if leaf is not type(None)]
-    if not leaves or any(leaf not in TOOL_OUTPUT_MODELS for leaf in leaves):
-        return ()
-    return tuple(dict.fromkeys(leaves))
-
-
-def _item_annotations(annotation: Any, count: int) -> list[Any]:
-    """Return the annotation of each item of a list or tuple result of ``count`` items."""
+    if typing.get_origin(annotation) is typing.Annotated:
+        annotation = typing.get_args(annotation)[0]
     origin = typing.get_origin(annotation)
-    if origin is typing.Annotated:
-        return _item_annotations(typing.get_args(annotation)[0], count)
-    args = typing.get_args(annotation)
-    if origin is tuple and args and Ellipsis not in args:
-        if len(args) == count:
-            return list(args)
-    elif origin in (list, tuple, collections.abc.Sequence) and args:
-        return [args[0]] * count
-    elif (
-        isinstance(annotation, type)
-        and issubclass(annotation, tuple)
-        and hasattr(annotation, "_fields")
+    union = origin is typing.Union or origin is types.UnionType  # pyright: ignore[reportDeprecated]
+    members = typing.get_args(annotation) if union else (annotation,)
+    if all(
+        isinstance(member, type) and issubclass(member, _TOOL_OUTPUT_MODELS)
+        for member in members
     ):
-        # A named tuple: one annotation per field.
-        try:
-            hints = typing.get_type_hints(annotation)
-        except Exception:
-            hints = {}
-        fields = [hints.get(name) for name in annotation._fields]  # type: ignore[attr-defined]
-        if len(fields) == count and all(field is not None for field in fields):
-            return fields
-    return [annotation] * count
+        return members
+    return ()
 
 
-def _tool_output_item(
-    value: Any, declared: tuple[type[BaseModel], ...], tool_output_type: Any = None
-) -> Any | None:
-    """Return ``value`` as one text, image or file tool output, or None if it isn't one.
+def _item_annotations(annotation: Any, count: int) -> list[Any] | None:
+    """Return the declared type of each item of a list or tuple result of ``count`` items."""
+    if typing.get_origin(annotation) is typing.Annotated:
+        annotation = typing.get_args(annotation)[0]
+    origin = typing.get_origin(annotation)
+    args = typing.get_args(annotation)
+    if origin is tuple and args and args[-1] is not Ellipsis:
+        return list(args) if len(args) == count else None
+    if origin in (list, tuple, collections.abc.Sequence) and args:
+        return [args[0]] * count
+    return None
 
-    ``tool_output_type`` is the ``type`` the result's payload names for it, which
-    decides between models a value fits equally, such as a file and an image that
-    only have a ``file_id``. Otherwise a dict with a ``type`` is read as the Agents
-    SDK reads it. A dict without one, as an Activity Worker on an older plugin sends
-    these models, is built as the one declared model it fits, and is not a tool output
-    if it fits several.
+
+def _as_tool_output(value: Any, annotation: Any) -> BaseModel | None:
+    """Return ``value`` as the one declared text, image or file output it fits, or None.
+
+    The result was decoded without its declared type, so a model arrives as the dict
+    of the fields that were set. A file and an image that only have a ``file_id`` fit
+    both models; such a value is not taken as either.
     """
-    if isinstance(tool_output_type, str):
-        fields = (
-            value.model_dump(exclude_unset=True)
-            if isinstance(value, BaseModel)
-            else value
-        )
-        if not isinstance(fields, dict):
-            return None
-        try:
-            return _TOOL_OUTPUT.validate_python({**fields, "type": tool_output_type})
-        except ValidationError:
-            return None
-    if isinstance(value, TOOL_OUTPUT_MODELS):
-        return value
-    if not isinstance(value, dict):
+    models = _tool_output_models(annotation)
+    if not models:
         return None
-    if "type" in value:
-        try:
-            _TOOL_OUTPUT.validate_python(value)
-        except ValidationError:
-            return None
-        return value
+    fields = (
+        value.model_dump(exclude_unset=True) if isinstance(value, BaseModel) else value
+    )
+    if not isinstance(fields, dict):
+        return None
     fits = []
-    for model in declared:
+    for model in models:
         try:
-            fits.append(model.model_validate(value))
+            fits.append(model.model_validate(fields))
         except ValidationError:
             pass
     return fits[0] if len(fits) == 1 else None
 
 
-def _structured_tool_output(
-    result: Any, annotation: Any = None, types: Any = None
-) -> Any | None:
-    """Return a result that is a text, image or file output, or a list of them.
+def _structured_tool_output(result: Any, annotation: Any) -> Any | None:
+    """Return ``result`` as text, image or file outputs if its declared type says so.
 
-    ``types`` is what the result's payload names: a type, or one type or None per
-    item. Returns None for any other result, which the tool sends as its string form.
+    A result whose declared type is one of these models, or a list or tuple of them,
+    is returned as that model or list of models. Any other result returns None.
     """
     if isinstance(result, (list, tuple)):
-        count = len(result)
-        item_types = types if isinstance(types, list) and len(types) == count else []
+        item_annotations = _item_annotations(annotation, len(result))
+        if not result or item_annotations is None:
+            return None
         items = [
-            _tool_output_item(
-                item,
-                _tool_output_models(item_annotation),
-                item_types[index] if item_types else None,
-            )
-            for index, (item, item_annotation) in enumerate(
-                zip(result, _item_annotations(annotation, count))
-            )
+            _as_tool_output(item, item_annotation)
+            for item, item_annotation in zip(result, item_annotations)
         ]
-        if items and all(item is not None for item in items):
-            return items
-        return None
-    return _tool_output_item(
-        result,
-        _tool_output_models(annotation),
-        types if isinstance(types, str) else None,
-    )
+        return items if all(item is not None for item in items) else None
+    return _as_tool_output(result, annotation)
 
 
-def _tool_output(result: Any, annotation: Any = None) -> Any:
+def _tool_output(result: Any, annotation: Any) -> Any:
     """Return an activity or Nexus operation result as the tool's output.
 
-    ``result`` is the ``ToolResult`` the plugin's converter decodes for the tool, or a
-    plain value. A text, image or file output, or a non-empty list of them, goes to the
-    Agents SDK as such, so the model receives it as it would from a ``function_tool``.
-    Any other result, and every result of a run that started before this behavior, is
-    sent as its string form.
+    If the activity's or operation's declared return type is a text, image or file
+    output (``ToolOutputText``, ``ToolOutputImage``, ``ToolOutputFileContent``), or a
+    list or tuple of them, the result goes to the Agents SDK as such, so the model
+    receives it as it would from a ``function_tool``. Any other result, and every
+    result of a run that started before this behavior, is sent as its string form.
 
     Raises:
         ToolSerializationError: If the result is sent as a string and ``str()`` fails.
     """
-    value, types = (
-        (result.value, result.types)
-        if isinstance(result, ToolResult)
-        else (result, None)
-    )
-    structured = _structured_tool_output(value, annotation, types)
+    structured = _structured_tool_output(result, annotation)
     if structured is not None and temporal_workflow.patched(
         _STRUCTURED_TOOL_OUTPUT_PATCH
     ):
         return structured
     try:
-        return str(value)
+        return str(result)
     except Exception as e:
         raise ToolSerializationError(
             "You must return a string representation of the tool output, or something we can call str() on"
@@ -599,7 +531,6 @@ def activity_as_tool(
             versioning_intent=versioning_intent,
             summary=summary or schema.description,
             priority=priority,
-            result_type=tool_result_hint(None),
         )
         return _tool_output(result, ret.ret_type)
 
@@ -699,12 +630,9 @@ def nexus_operation_as_tool(
         # Workflow itself is cancelled.
         with _track_tool_operation() as tracked:
             try:
-                # Started by name, as an operation object would replace output_type
-                # with its own. The command Temporal records is the same.
                 handle = await nexus_client.start_operation(
-                    operation.name,
+                    operation,
                     arg,
-                    output_type=tool_result_hint(operation.output_type),
                     schedule_to_close_timeout=schedule_to_close_timeout,
                     cancellation_type=cancellation_type,
                 )
@@ -951,9 +879,9 @@ class ToolSerializationError(TemporalError):
 
     This exception is raised when a tool (created from an activity or Nexus operation)
     returns a value that cannot be properly serialized for use by the OpenAI agent.
-    A tool output that is not a text, image or file output (``ToolOutputText``,
-    ``ToolOutputImage``, ``ToolOutputFileContent`` or a dict of one), or a list of them,
-    must be convertible to a string for the agent to process it.
+    A tool output whose declared type is not a text, image or file output
+    (``ToolOutputText``, ``ToolOutputImage``, ``ToolOutputFileContent``), or a list or
+    tuple of them, must be convertible to a string for the agent to process it.
 
     The error typically occurs when:
     - A tool returns a complex object that doesn't have a meaningful string representation

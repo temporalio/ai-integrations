@@ -61,12 +61,6 @@ from temporalio.openai_agents._temporal_worker_env_ref import (
     AllowAllWorkerEnvVars,
     _snapshot_resolvable_env_vars,
 )
-from temporalio.openai_agents._tool_outputs import (
-    TOOL_OUTPUT_TYPES,
-    ToolResult,
-    ToolResultHint,
-    tool_output_types,
-)
 from temporalio.openai_agents._trace_interceptor import (
     OpenAIAgentsContextPropagationInterceptor,
 )
@@ -327,35 +321,12 @@ class _OpenAIJSONPlainPayloadConverter(PydanticJSONPlainPayloadConverter):
     reach, such as classes built before the plugin was imported.
     """
 
-    def to_payload(self, value: typing.Any) -> temporalio.api.common.v1.Payload | None:
-        """See base class."""
-        payload = super().to_payload(value)
-        types = tool_output_types(value)
-        if payload is not None and types is not None:
-            payload.metadata[TOOL_OUTPUT_TYPES] = json.dumps(types).encode()
-        return payload
-
     def from_payload(
         self,
         payload: temporalio.api.common.v1.Payload,
         type_hint: type | None = None,
     ) -> typing.Any:
         """See base class."""
-        if isinstance(type_hint, type) and issubclass(type_hint, ToolResultHint):
-            # Only the activity and Nexus tools ask for this; everything else decodes
-            # the payload as it always did.
-            types = payload.metadata.get(TOOL_OUTPUT_TYPES)
-            return ToolResult(
-                self._decode(payload, type_hint.value_hint),
-                json.loads(types) if types else None,
-            )
-        return self._decode(payload, type_hint)
-
-    def _decode(
-        self,
-        payload: temporalio.api.common.v1.Payload,
-        type_hint: type | None,
-    ) -> typing.Any:
         try:
             value = super().from_payload(payload, type_hint)
             try:

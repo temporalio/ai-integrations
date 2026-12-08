@@ -1,13 +1,14 @@
 """Activity and Nexus tools send text, image and file outputs to the model as a function_tool does.
 
 The Agents SDK turns a tool's ``ToolOutputText``, ``ToolOutputImage`` or ``ToolOutputFileContent``
-(or a dict or list of them) into input items for the model, and sends any other value as its
-string form. ``activity_as_tool`` and ``nexus_operation_as_tool`` follow the same rule.
+(or a list of them) into input items for the model. ``activity_as_tool`` and
+``nexus_operation_as_tool`` do the same when the activity's or operation's declared return
+type is one of these models, or a list or tuple of them, and send any other result as its
+string form, as before.
 """
 
 from __future__ import annotations
 
-import json
 import uuid
 from datetime import timedelta
 from typing import Any, NamedTuple
@@ -16,6 +17,8 @@ import nexusrpc
 import pytest
 from agents import (
     Agent,
+    FunctionTool,
+    RunContextWrapper,
     Runner,
     Tool,
     ToolOutputFileContent,
@@ -28,18 +31,21 @@ from pydantic import BaseModel
 import temporalio.openai_agents as openai_agents
 from temporalio import activity, workflow
 from temporalio.client import Client
-from temporalio.openai_agents import ModelActivityParameters, OpenAIPayloadConverter
+from temporalio.common import RawValue
+from temporalio.openai_agents import ModelActivityParameters
 from temporalio.openai_agents.testing import (
     AgentEnvironment,
     ResponseBuilders,
     TestModel,
 )
 from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import UnsandboxedWorkflowRunner
 from tests.helpers import new_worker
 from tests.helpers.nexus import make_nexus_endpoint_name
 
 IMAGE_URL = "https://example.com/chart.png"
 IMAGE_ITEM = {"type": "input_image", "image_url": IMAGE_URL}
+TEXT_ITEM = {"type": "input_text", "text": "Sales"}
 
 
 class Forecast(BaseModel):
@@ -47,51 +53,16 @@ class Forecast(BaseModel):
     temperature: int
 
 
-@activity.defn
-async def chart() -> ToolOutputImage:
-    return ToolOutputImage(image_url=IMAGE_URL)
+class Note(BaseModel):
+    """An ordinary model whose fields look like a text output's."""
+
+    type: str
+    text: str
+    source: str
 
 
-@activity.defn
-async def chart_dict() -> dict[str, str]:
-    return {"type": "image", "image_url": IMAGE_URL}
-
-
-@activity.defn
-async def captioned_chart() -> list[ToolOutputText | ToolOutputImage]:
-    return [ToolOutputText(text="Sales"), ToolOutputImage(image_url=IMAGE_URL)]
-
-
-@activity.defn
-async def file_or_image() -> ToolOutputImage | ToolOutputFileContent:
-    return ToolOutputFileContent(file_id="file-abc")
-
-
-@activity.defn
-async def captioned_mixed() -> list[str | ToolOutputImage]:
-    return ["Sales", ToolOutputImage(image_url=IMAGE_URL)]
-
-
-@activity.defn
-async def forecast() -> Forecast:
-    return Forecast(city="Paris", temperature=20)
-
-
-@activity.defn
-async def tagged_dict() -> dict[str, int]:
-    return {"type": 3, "temperature": 20}
-
-
-@activity.defn
-async def captioned_file_or_image() -> list[
-    ToolOutputImage | ToolOutputFileContent | dict[str, str]
-]:
-    return [ToolOutputImage(file_id="file-abc"), {"type": "text", "text": "Sales"}]
-
-
-@activity.defn
-async def scored_caption() -> ToolOutputText | dict[str, Any]:
-    return {"text": "Sales", "score": 4}
+class DefaultChart(ToolOutputImage):
+    image_url: str | None = IMAGE_URL
 
 
 class CaptionedChart(NamedTuple):
@@ -100,30 +71,75 @@ class CaptionedChart(NamedTuple):
 
 
 @activity.defn
-async def file_and_image_untagged() -> tuple[ToolOutputFileContent, ToolOutputImage]:
-    # The dicts an Activity Worker on an older plugin sends for these models.
-    return ({"file_id": "file-abc"}, {"file_id": "file-img"})  # type: ignore[return-value]
+async def chart() -> ToolOutputImage:
+    return ToolOutputImage(image_url=IMAGE_URL)
 
 
 @activity.defn
-async def captioned_chart_tuple() -> CaptionedChart:
+async def captioned_chart() -> list[ToolOutputText | ToolOutputImage]:
+    return [ToolOutputText(text="Sales"), ToolOutputImage(image_url=IMAGE_URL)]
+
+
+@activity.defn
+async def file_and_image() -> tuple[ToolOutputFileContent, ToolOutputImage]:
+    return ToolOutputFileContent(file_id="file-abc"), ToolOutputImage(
+        file_id="file-img"
+    )
+
+
+@activity.defn
+async def default_chart() -> DefaultChart:
+    return DefaultChart()
+
+
+@activity.defn
+async def file_or_image() -> ToolOutputImage | ToolOutputFileContent:
+    return ToolOutputFileContent(file_id="file-abc")
+
+
+@activity.defn
+async def chart_dict() -> dict[str, str]:
+    return {"type": "image", "image_url": IMAGE_URL}
+
+
+@activity.defn
+async def captioned_mixed() -> list[str | ToolOutputImage]:
+    return ["Sales", ToolOutputImage(image_url=IMAGE_URL)]
+
+
+@activity.defn
+async def captioned_chart_named() -> CaptionedChart:
     return CaptionedChart(
         ToolOutputText(text="Sales"), ToolOutputImage(image_url=IMAGE_URL)
     )
 
 
+@activity.defn
+async def forecast() -> Forecast:
+    return Forecast(city="Paris", temperature=20)
+
+
+@activity.defn
+async def note() -> Note:
+    return Note(type="text", text="Done", source="calendar")
+
+
+@activity.defn
+async def plain() -> str:
+    return "plain result"
+
+
 ACTIVITIES = {
     "chart": chart,
-    "chart_dict": chart_dict,
     "captioned_chart": captioned_chart,
+    "file_and_image": file_and_image,
+    "default_chart": default_chart,
     "file_or_image": file_or_image,
+    "chart_dict": chart_dict,
     "captioned_mixed": captioned_mixed,
+    "captioned_chart_named": captioned_chart_named,
     "forecast": forecast,
-    "tagged_dict": tagged_dict,
-    "captioned_file_or_image": captioned_file_or_image,
-    "scored_caption": scored_caption,
-    "captioned_chart_tuple": captioned_chart_tuple,
-    "file_and_image_untagged": file_and_image_untagged,
+    "note": note,
 }
 
 
@@ -131,6 +147,7 @@ ACTIVITIES = {
 class ChartService:
     chart: nexusrpc.Operation[str, ToolOutputImage]
     report: nexusrpc.Operation[str, ToolOutputImage | ToolOutputFileContent]
+    raw: nexusrpc.Operation[str, RawValue]
 
 
 @nexusrpc.handler.service_handler(service=ChartService)
@@ -151,18 +168,24 @@ class ChartServiceHandler:
     ) -> ToolOutputImage | ToolOutputFileContent:
         return ToolOutputFileContent(file_id="file-abc")
 
+    @nexusrpc.handler.sync_operation
+    async def raw(
+        self,
+        ctx: nexusrpc.handler.StartOperationContext,  # type: ignore[reportUnusedParameter]
+        input: str,  # type: ignore[reportUnusedParameter]
+    ) -> RawValue:
+        return {"answer": 42}  # type: ignore[return-value]
+
 
 @workflow.defn
 class ToolOutputWorkflow:
     @workflow.run
     async def run(self, tool: str) -> list[Any]:
         tools: list[Tool]
-        if tool in ("chart_nexus", "report_nexus"):
+        if tool.endswith("_nexus"):
             tools = [
                 openai_agents.workflow.nexus_operation_as_tool(
-                    ChartService.chart
-                    if tool == "chart_nexus"
-                    else ChartService.report,
+                    getattr(ChartService, tool.removesuffix("_nexus")),
                     service=ChartService,
                     endpoint=make_nexus_endpoint_name(workflow.info().task_queue),
                     schedule_to_close_timeout=timedelta(seconds=10),
@@ -202,6 +225,19 @@ class ToolOutputBranchWorkflow:
         return output
 
 
+@workflow.defn
+class DirectToolWorkflow:
+    """Invokes an activity tool directly, with the client's own payload converter."""
+
+    @workflow.run
+    async def run(self) -> Any:
+        tool = openai_agents.workflow.activity_as_tool(
+            plain, start_to_close_timeout=timedelta(seconds=10)
+        )
+        assert isinstance(tool, FunctionTool)
+        return await tool.on_invoke_tool(RunContextWrapper(None), "{}")  # type: ignore[arg-type]
+
+
 def _model(tool_name: str, arguments: str = "{}") -> TestModel:
     return TestModel.returning_responses(
         [
@@ -215,41 +251,34 @@ def _model(tool_name: str, arguments: str = "{}") -> TestModel:
     "tool,expected",
     [
         ("chart", [IMAGE_ITEM]),
-        ("chart_dict", [IMAGE_ITEM]),
-        ("captioned_chart", [{"type": "input_text", "text": "Sales"}, IMAGE_ITEM]),
-        # A file and an image with only a file_id have the same fields.
-        ("file_or_image", [{"type": "input_file", "file_id": "file-abc"}]),
-        # Not every item is a tool output, so the string is the one main sent.
+        ("captioned_chart", [TEXT_ITEM, IMAGE_ITEM]),
+        # Each position of a fixed tuple has its own declared type.
         (
-            "captioned_mixed",
-            "['Sales', {'image_url': 'https://example.com/chart.png'}]",
-        ),
-        # Other values are sent as their string form, as before.
-        ("forecast", "{'city': 'Paris', 'temperature': 20}"),
-        ("tagged_dict", "{'type': 3, 'temperature': 20}"),
-        # The image keeps its type next to a tool output dict.
-        (
-            "captioned_file_or_image",
-            [
-                {"type": "input_image", "file_id": "file-abc"},
-                {"type": "input_text", "text": "Sales"},
-            ],
-        ),
-        # The return type also allows a plain dict, so this one is not a tool output.
-        ("scored_caption", "{'text': 'Sales', 'score': 4}"),
-        # The Agents SDK reads a tuple of tool outputs as it reads a list.
-        (
-            "captioned_chart_tuple",
-            [{"type": "input_text", "text": "Sales"}, IMAGE_ITEM],
-        ),
-        # Without a recorded type, each tuple position's annotation decides.
-        (
-            "file_and_image_untagged",
+            "file_and_image",
             [
                 {"type": "input_file", "file_id": "file-abc"},
                 {"type": "input_image", "file_id": "file-img"},
             ],
         ),
+        # The default image_url isn't in the payload; the declared model supplies it.
+        ("default_chart", [IMAGE_ITEM]),
+        # A file and an image with only a file_id fit both models, so it stays a string.
+        ("file_or_image", "{'file_id': 'file-abc'}"),
+        # Declared types that aren't only tool outputs are sent as strings, as before.
+        (
+            "chart_dict",
+            "{'type': 'image', 'image_url': 'https://example.com/chart.png'}",
+        ),
+        (
+            "captioned_mixed",
+            "['Sales', {'image_url': 'https://example.com/chart.png'}]",
+        ),
+        (
+            "captioned_chart_named",
+            "[{'text': 'Sales'}, {'image_url': 'https://example.com/chart.png'}]",
+        ),
+        ("forecast", "{'city': 'Paris', 'temperature': 20}"),
+        ("note", "{'type': 'text', 'text': 'Done', 'source': 'calendar'}"),
     ],
 )
 async def test_activity_tool_output(client: Client, tool: str, expected: Any):
@@ -273,13 +302,34 @@ async def test_activity_tool_output(client: Client, tool: str, expected: Any):
     assert outputs == [expected]
 
 
+async def test_activity_tool_with_default_payload_converter(client: Client):
+    """The tool reads results the way main did, so it works without the plugin's converter."""
+    async with new_worker(
+        client,
+        DirectToolWorkflow,
+        activities=[plain],
+        # Without the plugin, its sandbox passthrough of the Agents SDK isn't set up.
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ) as worker:
+        output = await client.execute_workflow(
+            DirectToolWorkflow.run,
+            id=f"tool-output-default-{uuid.uuid4()}",
+            task_queue=worker.task_queue,
+            execution_timeout=timedelta(seconds=30),
+        )
+    assert output == "plain result"
+
+
 @pytest.mark.requires_local_server
 @pytest.mark.parametrize(
     "operation,expected",
     [
         ("chart", [IMAGE_ITEM]),
-        # Decoded as the declared union, a file with only a file_id fits the image too.
-        ("report", [{"type": "input_file", "file_id": "file-abc"}]),
+        # Decoded as the declared union, a file with only a file_id also fits the
+        # image, so it is sent as the string main sent.
+        ("report", str(ToolOutputImage(file_id="file-abc"))),
+        # A RawValue result is decoded and sent as before.
+        ("raw", None),
     ],
 )
 async def test_nexus_tool_output(
@@ -307,31 +357,9 @@ async def test_nexus_tool_output(
                 task_queue=worker.task_queue,
                 execution_timeout=timedelta(seconds=30),
             )
-    assert outputs == [expected]
-
-
-def test_tool_output_payload_data_is_unchanged():
-    """The model's type goes in the payload metadata, not the data.
-
-    A run that started before tools sent structured outputs sends a result as its
-    string form, and the string must read as it did then.
-    """
-    converter = OpenAIPayloadConverter()
-    for value, data, text in [
-        (
-            ToolOutputImage(file_id="file-abc"),
-            b'{"file_id":"file-abc"}',
-            "{'file_id': 'file-abc'}",
-        ),
-        (
-            ["Sales", ToolOutputImage(image_url=IMAGE_URL)],
-            b'["Sales",{"image_url":"https://example.com/chart.png"}]',
-            "['Sales', {'image_url': 'https://example.com/chart.png'}]",
-        ),
-    ]:
-        (payload,) = converter.to_payloads([value])
-        assert payload.data == data
-        (decoded,) = converter.from_payloads([payload])
-        # Workflow code that decodes the result itself gets the same plain value.
-        assert type(decoded) is type(json.loads(data))
-        assert str(decoded) == text
+    if operation == "raw":
+        (output,) = outputs
+        assert output.startswith("RawValue(payload=")
+        assert '{\\"answer\\":42}' in output
+    else:
+        assert outputs == [expected]
