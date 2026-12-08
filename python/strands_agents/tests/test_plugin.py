@@ -4,6 +4,7 @@ import importlib.metadata
 import inspect
 import logging
 import sys
+import types
 import typing
 from collections.abc import AsyncGenerator
 from dataclasses import replace
@@ -779,6 +780,17 @@ async def test_mcp_factory_that_takes_an_argument_is_checked_for_its_client() ->
 
     assert error.value.type == "MCPServerFactoryTypeError"
     assert error.value.non_retryable
+
+
+def test_mcp_clients_accepts_an_existing_dict_of_no_argument_factories() -> None:
+    # Type-checked by pyright in ``make lint``: dict is invariant in its value
+    # type, so mcp_clients must be a Mapping for this existing annotation to pass.
+    factories: dict[str, typing.Callable[[], mcp.Client]] = {
+        "weather": lambda: _weather_client()
+    }
+    StrandsPlugin(models={}, mcp_clients=factories)
+    # Any read-only mapping works too.
+    StrandsPlugin(models={}, mcp_clients=types.MappingProxyType(factories))
 
 
 @pytest.mark.parametrize(

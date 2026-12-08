@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import enum
 import re
 from collections.abc import Sequence
 from datetime import timedelta
@@ -91,8 +92,8 @@ class TemporalMCPClient(ToolProvider):
     every MCP activity, and is visible in the UI without a payload codec: it
     must not be a secret. It must be JSON data (``str``, ``int``, ``float``,
     ``bool``, ``None``, and ``list``s and ``dict``s with ``str`` keys of those),
-    which the factory receives unchanged; anything else raises ``TypeError``
-    here. The handle keeps a copy of the argument made here, so changing the
+    which the factory receives unchanged; anything else, including subclasses
+    such as ``StrEnum`` or ``IntEnum`` members, raises ``TypeError`` here. The handle keeps a copy of the argument made here, so changing the
     list or dict you passed afterwards does not change what the factory
     receives.
 
@@ -198,6 +199,9 @@ class TemporalMCPClient(ToolProvider):
         return None
 
 
+_JSON_SCALARS = (str, int, float, bool)
+
+
 def _snapshot_factory_argument(server: str, argument: object) -> Any:
     """Return a copy of a factory argument that the worker receives unchanged.
 
@@ -206,7 +210,9 @@ def _snapshot_factory_argument(server: str, argument: object) -> Any:
     or Pydantic model as a ``dict``. Lists and dicts are copied, so changing
     the caller's object after the check cannot change what is sent.
     """
-    if argument is None or isinstance(argument, (str, int, float, bool)):
+    # Exact types: a subclass such as a StrEnum or IntEnum member passes an
+    # isinstance check but reaches the worker as a plain str or int.
+    if argument is None or type(argument) in _JSON_SCALARS:
         return argument
     if type(argument) is list:
         return [
@@ -216,7 +222,7 @@ def _snapshot_factory_argument(server: str, argument: object) -> Any:
     if type(argument) is dict:
         snapshot: dict[str, Any] = {}
         for key, value in cast("dict[object, object]", argument).items():
-            if not isinstance(key, str):
+            if type(key) is not str:
                 raise TypeError(
                     f"TemporalMCPClient(server={server!r}) factory_argument has a "
                     f"dict key of type {type(key).__qualname__}; use str keys"
@@ -224,11 +230,12 @@ def _snapshot_factory_argument(server: str, argument: object) -> Any:
             snapshot[key] = _snapshot_factory_argument(server, value)
         return snapshot
     kind = type(argument)
+    hint = "; pass its .value" if isinstance(argument, enum.Enum) else ""
     raise TypeError(
         f"TemporalMCPClient(server={server!r}) factory_argument contains "
         f"{kind.__module__}.{kind.__qualname__}, which the worker would not "
         "receive unchanged; pass JSON data (str, int, float, bool, None, and "
-        "lists and dicts with str keys of those)"
+        f"lists and dicts with str keys of those){hint}"
     )
 
 

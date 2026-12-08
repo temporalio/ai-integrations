@@ -1,4 +1,5 @@
 import asyncio
+import enum
 import json
 import re
 import sys
@@ -1361,6 +1362,14 @@ async def test_mcp_factory_argument_mismatch_fails_the_run(client: Client) -> No
     ] == [1, 1]
 
 
+class _Caller(enum.StrEnum):
+    ALICE = "alice"
+
+
+class _Tier(enum.IntEnum):
+    GOLD = 1
+
+
 @pytest.mark.parametrize(
     "argument",
     [
@@ -1405,8 +1414,27 @@ def test_mcp_client_accepts_json_factory_arguments(argument: object) -> None:
             "TemporalMCPClient(server='echo') factory_argument has a dict key of type int; "
             "use str keys",
         ),
+        (
+            _Caller.ALICE,
+            "TemporalMCPClient(server='echo') factory_argument contains "
+            "tests.test_mcp._Caller, which the worker would not receive unchanged; "
+            "pass JSON data (str, int, float, bool, None, and lists and dicts with "
+            "str keys of those); pass its .value",
+        ),
+        (
+            {"tier": [_Tier.GOLD]},
+            "TemporalMCPClient(server='echo') factory_argument contains "
+            "tests.test_mcp._Tier, which the worker would not receive unchanged; "
+            "pass JSON data (str, int, float, bool, None, and lists and dicts with "
+            "str keys of those); pass its .value",
+        ),
+        (
+            {_Caller.ALICE: 1},
+            "TemporalMCPClient(server='echo') factory_argument has a dict key of type "
+            "_Caller; use str keys",
+        ),
     ],
-    ids=["tuple", "bytes", "uuid", "int-key"],
+    ids=["tuple", "bytes", "uuid", "int-key", "str-enum", "int-enum", "str-enum-key"],
 )
 def test_mcp_client_refuses_other_factory_arguments(
     argument: object, message: str

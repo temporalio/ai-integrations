@@ -3,7 +3,7 @@ from __future__ import annotations
 import importlib.metadata
 import inspect
 import sys
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
@@ -107,7 +107,9 @@ class StrandsPlugin(SimplePlugin):
         self,
         *,
         models: dict[str, Callable[[], Model]] | None = None,
-        mcp_clients: dict[str, Callable[[], Client] | Callable[[Any], Client]]
+        # A Mapping, not a dict: dict is invariant in its value type, so an existing
+        # dict[str, Callable[[], Client]] would no longer type-check.
+        mcp_clients: Mapping[str, Callable[[], Client] | Callable[[Any], Client]]
         | None = None,
         sandboxes: dict[str, SandboxFactory] | None = None,
         mcp_connection_idle_timeout: timedelta | None = timedelta(minutes=5),
