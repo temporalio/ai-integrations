@@ -90,8 +90,9 @@ class DeepAgentsPlugin(SimplePlugin):
         streaming_batch_interval: How long the streaming activity coalesces
             chunks before publishing a batch.
         stream_events_topic: Publish events from ordinary model and tool Activities
-            on this topic. The Workflow must host a WorkflowStream. This topic
-            can also receive the chunks published by streaming_topic.
+            on this topic. The Workflow must host a WorkflowStream. To publish
+            both kinds of events on one topic, pass the same topic to
+            streaming_topic and stream_events_topic.
         passthrough_modules: Extra sandbox-passthrough modules, merged with the
             plugin's LangChain/deepagents defaults.
         data_converter: Explicit converter override. ``None`` adapts the client

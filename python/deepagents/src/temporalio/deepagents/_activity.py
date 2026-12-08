@@ -30,11 +30,14 @@ import inspect
 from collections.abc import Mapping
 from datetime import timedelta
 from functools import wraps
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from temporalio import activity
 from temporalio.deepagents import _serde
 from temporalio.exceptions import ApplicationError
+
+if TYPE_CHECKING:
+    from langchain_core.runnables import Runnable, RunnableConfig
 
 # Activity type names. The workflow dispatches by these strings, so the
 # in-workflow model / tool stubs never import the activity class itself.
@@ -372,34 +375,42 @@ class DeepAgentActivities:
             model = model.bind(**bind_kwargs)
         return model
 
-    async def _invoke_with_events(self, runnable: Any, value: Any, config: Any) -> Any:
+    async def _invoke_with_events(
+        self, runnable: Runnable[Any, Any], value: Any, config: RunnableConfig
+    ) -> Any:
         if self._stream_events_topic is None:
             return await runnable.ainvoke(value, config=config)
 
-        from langchain_core.messages import AIMessageChunk
-        from langchain_core.runnables import RunnableConfig, RunnableLambda
+        from langchain_core.messages import (
+            AIMessageChunk,
+            BaseMessageChunk,
+            message_chunk_to_message,
+        )
 
         from temporalio.contrib.workflow_streams import WorkflowStreamClient
 
-        result: Any = None
-
-        async def invoke(_: None, config: RunnableConfig) -> Any:
-            nonlocal result
-            result = await runnable.ainvoke(value, config=config)
-            return result
-
+        missing = object()
+        result: Any = missing
         async with WorkflowStreamClient.from_within_activity(
             batch_interval=self._streaming_batch_interval,
         ) as client:
             topic = client.topic(self._stream_events_topic)
-            async for event in RunnableLambda(invoke).astream_events(
-                None, config=config, version="v2", include_types=["chat_model", "tool"]
+            async for event in runnable.astream_events(
+                value, config=config, version="v2", include_types=["chat_model", "tool"]
             ):
                 item = {"event": event["event"], "name": event["name"]}
                 chunk = event["data"].get("chunk")
                 if isinstance(chunk, AIMessageChunk) and chunk.text:
                     item["text"] = chunk.text
                 topic.publish(item)
+
+                if not event["parent_ids"] and "output" in event["data"]:
+                    result = event["data"]["output"]
+
+        if result is missing:
+            raise RuntimeError(f"{runnable!r} finished without emitting a result event")
+        if isinstance(result, BaseMessageChunk):
+            return message_chunk_to_message(result)
         return result
 
     @activity.defn(name=GET_MODEL_PROFILE)

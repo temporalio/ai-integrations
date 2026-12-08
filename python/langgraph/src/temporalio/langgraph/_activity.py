@@ -357,7 +357,7 @@ def wrap_activity(
     context_schema: type[Any] | None = None,
     context_schemas: dict[str, type[Any]] | None = None,
     value_types: ValueTypes | None = None,
-    stream_writer_topic: str | None = None,
+    streaming_topic: str | None = None,
     stream_events_topic: str | None = None,
     streaming_batch_interval: timedelta = timedelta(milliseconds=100),
 ) -> Callable[[ActivityInput], Awaitable[ActivityOutput]]:
@@ -447,15 +447,15 @@ def wrap_activity(
             except GraphInterrupt as e:
                 return ActivityOutput(langgraph_interrupts=e.args[0])
 
-        if stream_writer_topic is None and stream_events_topic is None:
+        if streaming_topic is None and stream_events_topic is None:
             return await run(stream_writer=None)
         async with WorkflowStreamClient.from_within_activity(
             batch_interval=streaming_batch_interval,
         ) as client:
             return await run(
                 stream_writer=(
-                    client.topic(stream_writer_topic).publish
-                    if stream_writer_topic is not None
+                    client.topic(streaming_topic).publish
+                    if streaming_topic is not None
                     else None
                 ),
                 event_writer=(

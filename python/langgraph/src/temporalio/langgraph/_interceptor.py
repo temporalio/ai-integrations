@@ -34,13 +34,13 @@ class LangGraphInterceptor(Interceptor):
         self,
         graphs: dict[str, StateGraph[Any, Any, Any, Any]],
         entrypoints: dict[str, Pregel[Any, Any, Any, Any]],
-        stream_writer_topic: str | None = None,
+        streaming_topic: str | None = None,
         stream_events_topic: str | None = None,
     ) -> None:
         """Initialize with the graphs and entrypoints to scope to each workflow run."""
         self._graphs = graphs
         self._entrypoints = entrypoints
-        self._stream_writer_topic = stream_writer_topic
+        self._streaming_topic = streaming_topic
         self._stream_events_topic = stream_events_topic
 
     def workflow_interceptor_class(
@@ -49,7 +49,7 @@ class LangGraphInterceptor(Interceptor):
         """Return the inbound interceptor class used to scope graphs per run."""
         graphs = self._graphs
         entrypoints = self._entrypoints
-        stream_writer_topic = self._stream_writer_topic
+        streaming_topic = self._streaming_topic
         stream_events_topic = self._stream_events_topic
 
         class Inbound(WorkflowInboundInterceptor):
@@ -62,11 +62,11 @@ class LangGraphInterceptor(Interceptor):
             async def execute_workflow(self, input: ExecuteWorkflowInput) -> Any:
                 _run_langchain_sync_calls_inline(asyncio.get_running_loop())
                 if (
-                    stream_writer_topic is not None or stream_events_topic is not None
+                    streaming_topic is not None or stream_events_topic is not None
                 ) and workflow.get_signal_handler(_PUBLISH_SIGNAL) is None:
                     raise RuntimeError(
                         f"LangGraphPlugin was configured with "
-                        f"stream_writer_topic={stream_writer_topic!r}, stream_events_topic="
+                        f"streaming_topic={streaming_topic!r}, stream_events_topic="
                         f"{stream_events_topic!r}, but workflow "
                         f"{workflow.info().workflow_type!r} did not register a "
                         f"WorkflowStream. Construct WorkflowStream() in the "

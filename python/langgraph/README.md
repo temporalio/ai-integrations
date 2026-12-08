@@ -485,9 +485,9 @@ chunks. Model and tool inputs and tool results are omitted. Text chunks are
 recorded in Workflow History through stream Signals. Enable this only where
 those chunks are safe to record.
 
-Use `stream_writer_topic` for raw `get_stream_writer()` values.
-`streaming_topic` is an alias for that setting. Give `stream_events_topic` and
-`stream_writer_topic` the same name to receive both kinds of payloads on one topic.
+Use `streaming_topic` for raw `get_stream_writer()` values. To receive both kinds
+of payloads on one topic, give `streaming_topic` and `stream_events_topic` the
+same name.
 
 ### Retry semantics
 
