@@ -4,7 +4,7 @@
 
 This Temporal [Plugin](https://docs.temporal.io/develop/plugins-guide) runs [Microsoft Agent Framework](https://github.com/microsoft/agent-framework) agents inside Temporal Workflows. You write the Workflow, build the agent in it with Agent Framework and Microsoft.Extensions.AI types, and call `RunAsync`. Every model call, every MCP call and every tool you opt in runs as a Temporal Activity, so a worker crash, a provider outage or a week-long approval wait does not lose the run. The provider client and its credentials live on the worker; Workflow code passes a model name.
 
-The package requires .NET 10 or later, `Temporalio` 1.20.0 or later, and `Microsoft.Agents.AI` in the range `[1.26.0, 2.0.0)`. Agent Framework 1.29.0 dropped its .NET 8 and .NET 9 targets. [Upstream change](https://github.com/microsoft/agent-framework/pull/10399)
+The package targets `net10.0` and is tested on .NET 10 and .NET 11. It requires `Temporalio` 1.20.0 or later and `Microsoft.Agents.AI` in the range `[1.26.0, 2.0.0)`. Agent Framework 1.29.0 dropped its .NET 8 and .NET 9 targets. [Upstream change](https://github.com/microsoft/agent-framework/pull/10399)
 
 ## Installation
 
@@ -592,4 +592,4 @@ make test
 make build
 ```
 
-`make test` builds in Release and runs the suite under Microsoft.Testing.Platform on .NET 10 with a shared local Temporal dev server. The test launcher downloads and caches the pinned server executable on first run. The suite uses the fakes from the Testing section and runs without provider credentials. The replay test reads the histories under `tests/Temporalio.Extensions.MicrosoftAgentFramework.Tests/Histories`. Set `MICROSOFT_AGENT_FRAMEWORK_RECORD_HISTORIES=1` while running the suite to write fresh copies under `TestResults/recorded-histories`.
+`make test` uses the .NET 11 SDK to build in Release and runs the suite under Microsoft.Testing.Platform on .NET 10 and .NET 11 with a shared local Temporal dev server. Install the .NET 10 runtime alongside the SDK to run both targets. Use `make test TEST_FRAMEWORK=net11.0` to run only .NET 11. The test launcher downloads and caches the pinned server executable on first run. The suite uses the fakes from the Testing section and runs without provider credentials. The replay test reads the histories under `tests/Temporalio.Extensions.MicrosoftAgentFramework.Tests/Histories`. Set `MICROSOFT_AGENT_FRAMEWORK_RECORD_HISTORIES=1` while running the suite to write fresh copies under `TestResults/recorded-histories`.

@@ -199,12 +199,10 @@ These rules apply to every plugin that runs model or tool calls in Activities.
   references that break locked restores across SDK patches.
 - Dependency cooldown: `nuget.config` sets `minPublishAgeHours="336"` on the nuget.org source and
   exempts `Temporalio` and `Temporalio.*` in `<minPublishAgeExceptions>` (not a `Temporalio*` prefix,
-  which would also cover `TemporalioCommunity.*`), the syntax NuGet's accepted cooldown spec
-  (NuGet/Home#14983) defines. NuGet does not enforce it yet; `make check-deps`
-  (`scripts/ci/check_dotnet_deps.py`) fails when any version in a committed lock was published less
-  than 336 hours ago or is unlisted. `make sync-latest` (nightly) updates every direct dependency to
-  its newest version with `dotnet package update` and re-locks in the CI checkout only; until NuGet
-  reads the cooldown that lane tests versions younger than the window. Known-vulnerability advisories
+  which would also cover `TemporalioCommunity.*`). The .NET 11 SDK's `dotnet package update` respects
+  the cooldown. `make check-deps` (`scripts/ci/check_dotnet_deps.py`) also checks the age and listing
+  status of every committed lock entry. `make sync-latest` (nightly) updates direct dependencies to
+  their newest allowed versions and re-locks in the CI checkout only. Known-vulnerability advisories
   (`NuGetAuditMode=all`) are warnings, not errors; fix them with `dotnet package update --vulnerable`.
 - The package declares the MIT license as `PackageLicenseExpression` (no packed LICENSE; the plugin
   directory keeps a committed copy of the root file for the repository) and ships `README.md`

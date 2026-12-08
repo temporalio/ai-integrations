@@ -1,6 +1,6 @@
 # Temporal AI Integrations
 
-[![.NET: 10+](https://img.shields.io/badge/.NET-10%2B-blue.svg)](dotnet/)
+[![.NET: 10 | 11](https://img.shields.io/badge/.NET-10%20%7C%2011-blue.svg)](dotnet/)
 [![Go: 1.26 and 1.27](https://img.shields.io/badge/go-1.26%20%7C%201.27-blue.svg)](https://go.dev/dl/)
 [![Java: 17, 21, and 25](https://img.shields.io/badge/java-17%20%7C%2021%20%7C%2025-blue.svg)](https://dev.java/)
 [![Python: 3.11 through 3.15](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue.svg)](https://www.python.org/downloads/)
