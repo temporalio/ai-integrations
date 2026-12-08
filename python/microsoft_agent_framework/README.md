@@ -350,12 +350,24 @@ class StreamingWorkflow:
         return (await stream.get_final_response()).text
 
 
-async def follow(client: Client, workflow_id: str) -> None:
+async def follow(client: Client, workflow_id: str) -> list[ChatResponseUpdate]:
+    updates: list[ChatResponseUpdate] = []
     async for item in WorkflowStreamClient.create(client, workflow_id).subscribe(["events"]):
-        print(ChatResponseUpdate.from_dict(item.data).text, end="", flush=True)
+        if item.data["type"] == "chat_response_update_correction":
+            # The finalizer completed an update of the call that just ended.
+            position = len(updates) - item.data["count"] + item.data["index"]
+            if position >= 0:  # negative: this subscriber joined after that update
+                updates[position] = ChatResponseUpdate.from_dict(item.data["update"])
+            continue
+        update = ChatResponseUpdate.from_dict(item.data)
+        updates.append(update)
+        print(update.text, end="", flush=True)
+    return updates
 ```
 
-One streamed call records, as its Activity result, one entry per run of text deltas (the OpenAI clients' `merge_mode="append"` deltas merge too, with their `logprobs` lists concatenated and empty ones dropped; the provider's final full-text update stays its own entry), one entry per streamed function call with its argument deltas merged (the final full-arguments update stays its own entry as well), and one entry per usage or finish update, so a long answer or a large tool argument does not add one history entry per token: 200 text deltas from `OpenAIChatClient` record as 8 entries. The topic still receives every update. The workflow iterator yields the recorded entries once the Activity completes, plus whatever the framework's own loop adds (releases from 1.25 add one empty update after a tool round).
+One streamed call records, as its Activity result, one entry per run of text deltas (the OpenAI clients' `merge_mode="append"` deltas merge too, with their `logprobs` lists concatenated and empty ones dropped; the provider's final full-text update stays its own entry), one entry per streamed function call with its argument deltas merged (the final full-arguments update stays its own entry as well), and one entry per usage or finish update, so a long answer or a large tool argument does not add one history entry per token: 200 text deltas from `OpenAIChatClient` record as 8 entries. The topic still receives every update. The workflow iterator yields the recorded entries once the Activity completes, plus whatever the framework's own loop adds (releases from 1.25 add one empty update after a tool round). The record is taken after the provider client's stream finalizer, so what it adds to the updates, such as the OpenAI Responses client's citation metadata for hosted MCP search and Azure AI Search, reaches the workflow as in a native streamed run.
+
+Some provider clients complete updates they already yielded when the stream ends: the OpenAI Responses client adds the citation metadata for hosted MCP search and Azure AI Search in its stream finalizer. The topic got those updates as they arrived, so after the finalizer the Activity publishes each update it changed again, as an item with `"type": "chat_response_update_correction"`, the update's `index` among the updates the call published (from 0), that call's `count` of updates, and the completed `update` in its `to_dict()` form. A call's corrections follow its last update, so the corrected update is `count - index` updates back from there, as in `follow` above. A subscriber that starts from an offset inside a call, or reads a log truncated there, holds only the call's last updates: the same arithmetic then gives a negative position for an update it never received, and it skips that correction. A call whose finalizer changes nothing publishes no correction, and an update object, or a content, that the client yielded in more than one update is corrected in the last update that carries it only. The updates still buffered are sent before the corrections, and the corrections go out in batches of at most 1 MiB as the Signal carries them (each item encoded with the worker's payload converter, base64, and its topic name), so a correction never shares a Signal with the update it repeats. Index arithmetic assumes the calls publishing to a topic run one after another; give agents that run at the same time their own topics. **Breaking change:** a subscriber that passes every item to `ChatResponseUpdate.from_dict()` must now check `type` first.
 
 If the updates cannot all be published, the Activity fails with an `ApplicationError` of type `MicrosoftAgentFrameworkStreamError`. It is non-retryable when a retry would fail the same way: a batch over the server's payload size limit (2 MiB per payload by default) or past the run's Signal limit (each batch is one Signal; a run accepts 10,000 by default). Other publish failures, such as a server outage, are retried, and the retry calls the model again. A retried streamed call publishes from its first update again, so a subscriber sees the earlier attempt's updates followed by the whole retry; a consumer that must not repeat output keys on `response_id` (a new provider response carries a new id) or on the call ids.
 
