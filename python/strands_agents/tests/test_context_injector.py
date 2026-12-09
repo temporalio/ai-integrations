@@ -38,8 +38,9 @@ class RecordingModel(MockModel):
     def model_info(self) -> ModelInfo:
         info = super().model_info
         if self.temporary_messages:
+            capabilities: dict[str, Any] = {"temporary_messages": True}
             return replace(
-                info, capabilities=replace(info.capabilities, temporary_messages=True)
+                info, capabilities=replace(info.capabilities, **capabilities)
             )
         return info
 
@@ -112,10 +113,9 @@ async def test_context_injector_matches_plain_strands(
         first_messages, _ = first
         after_tool_messages, _ = after_tool
         second_turn_messages, _ = second_turn
-        assert any(
-            "injected" in block and block["injected"]["text"] == _CONTEXT
-            for block in first_messages[0]["content"]
-        )
+        assert {
+            "injected": {"text": _CONTEXT, "source": "strands:context-injector"}
+        } in first_messages[0]["content"]
         assert after_tool_messages[: len(first_messages)] == first_messages
         assert second_turn_messages[: len(after_tool_messages)] == after_tool_messages
     else:

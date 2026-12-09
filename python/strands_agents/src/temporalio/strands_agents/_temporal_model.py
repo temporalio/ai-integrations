@@ -135,8 +135,9 @@ class TemporalModel(Model):
         if self._temporary_messages and hasattr(
             info.capabilities, "temporary_messages"
         ):
+            capabilities: dict[str, Any] = {"temporary_messages": True}
             return replace(
-                info, capabilities=replace(info.capabilities, temporary_messages=True)
+                info, capabilities=replace(info.capabilities, **capabilities)
             )
         return info
 
