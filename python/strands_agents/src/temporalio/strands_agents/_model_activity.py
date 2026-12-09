@@ -1,12 +1,24 @@
 import sys
 import time
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Generator
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Callable,
+    Generator,
+    Mapping,
+)
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
 from botocore.exceptions import ClientError
+from botocore.retries.standard import (
+    OrRetryChecker,
+    RetryContext,
+    ThrottledRetryableChecker,
+    TransientRetryableChecker,
+)
 from strands.models import Model
 from strands.types.streaming import StreamEvent
 
@@ -263,6 +275,37 @@ def _is_retryable_status(status: int) -> bool:
     return status in (408, 409, 429) or status >= 500
 
 
+# The error codes botocore's standard retry mode retries whatever the HTTP
+# status, such as ``Throttling`` or ``RequestThrottledException``, which Bedrock
+# can send with a 400. Strands turns only ``ThrottlingException`` into
+# ``ModelThrottledException`` and re-raises the others.
+_RETRYABLE_AWS_ERROR_CODES = OrRetryChecker(
+    [ThrottledRetryableChecker(), TransientRetryableChecker()]
+)
+
+
+def _is_retryable_aws_error_code(err: ClientError) -> bool:
+    context = RetryContext(attempt_number=1, parsed_response=dict(err.response))
+    return _RETRYABLE_AWS_ERROR_CODES.is_retryable(context)
+
+
+def _should_retry_header(err: Exception) -> bool | None:
+    """The provider's own retry decision, which the OpenAI and Anthropic clients follow.
+
+    Their errors carry the httpx response, and an ``x-should-retry`` of ``true``
+    or ``false`` decides before the status does, as in the openai_agents plugin.
+    """
+    headers = getattr(getattr(err, "response", None), "headers", None)
+    if not isinstance(headers, Mapping):
+        return None
+    value = headers.get("x-should-retry")
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    return None
+
+
 def _http_status(err: Exception) -> object:
     if isinstance(err, ClientError):
         # An error event in a Bedrock response stream (EventStreamError) comes
@@ -286,8 +329,11 @@ def _classify_model_errors() -> Generator[None, None, None]:
     metadata, google-genai's ``APIError`` from ``GeminiModel``, with the status in
     ``code``, and the ``status_code`` errors of the OpenAI, Anthropic and other
     SDKs. A permanent status is non-retryable, so the Workflow fails instead of
-    re-sending a request that cannot succeed. Errors without an HTTP status,
-    including Strands' own exceptions, are re-raised unchanged.
+    re-sending a request that cannot succeed. An ``x-should-retry`` response
+    header of ``true`` or ``false``, which the OpenAI and Anthropic SDKs follow,
+    decides before the status, and a botocore error code that botocore itself
+    retries, such as ``Throttling``, stays retryable on any status. Errors without
+    an HTTP status, including Strands' own exceptions, are re-raised unchanged.
     """
     try:
         yield
@@ -295,10 +341,15 @@ def _classify_model_errors() -> Generator[None, None, None]:
         status = _http_status(err)
         if isinstance(status, bool) or not isinstance(status, int) or status < 400:
             raise
+        retryable = _should_retry_header(err)
+        if retryable is None:
+            retryable = _is_retryable_status(status) or (
+                isinstance(err, ClientError) and _is_retryable_aws_error_code(err)
+            )
         raise ApplicationError(
             str(err),
             type=type(err).__name__,
-            non_retryable=not _is_retryable_status(status),
+            non_retryable=not retryable,
         ) from err
 
 

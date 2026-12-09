@@ -6,7 +6,10 @@ succeed (400 for an invalid request, 401 or 403 for a bad key or a model without
 access, 404 for an unknown model) must fail the model activity as non-retryable,
 so the workflow fails instead of re-sending the request under the default
 unlimited retry policy. Timeouts, conflicts, rate limits and server errors stay
-retryable, as in ``temporalio.google_adk`` and ``temporalio.google_genai``.
+retryable, as in ``temporalio.google_adk`` and ``temporalio.google_genai``. A
+botocore error code that botocore retries, such as ``Throttling``, stays retryable
+on a 400, and an ``x-should-retry`` header decides before the status, as in
+``temporalio.openai_agents``.
 
 The plugin's default ``BedrockModel`` runs with botocore's ``Stubber``, so the
 real Bedrock error handling runs without AWS credentials or network access.
@@ -37,9 +40,10 @@ from temporalio.worker import Worker
 from tests.mock_model import MockModel
 
 # The Workflow below is defined in this module, so the sandbox imports it again;
-# botocore's Stubber and BedrockModel are used only outside the Workflow.
+# botocore's Stubber, BedrockModel and httpx are used only outside the Workflow.
 with workflow.unsafe.imports_passed_through():
-    from botocore.exceptions import EventStreamError
+    import httpx
+    from botocore.exceptions import ClientError, EventStreamError
     from botocore.stub import Stubber
     from strands.models import BedrockModel, Model
 
@@ -89,6 +93,19 @@ class _StatusCodeError(Exception):
     def __init__(self, status_code: int) -> None:
         super().__init__(f"Error code: {status_code}")
         self.status_code = status_code
+
+
+class APIStatusError(Exception):
+    """An error shaped like ``openai.APIStatusError``, with the httpx response."""
+
+    def __init__(self, status_code: int, headers: dict[str, str]) -> None:
+        super().__init__(f"Error code: {status_code}")
+        self.status_code = status_code
+        self.response = httpx.Response(
+            status_code,
+            headers=headers,
+            request=httpx.Request("POST", "https://api.openai.com/v1/responses"),
+        )
 
 
 class _RaisingModel(MockModel):
@@ -172,6 +189,27 @@ async def test_bedrock_throttling_stays_retryable() -> None:
     assert not failure.application_failure_info.non_retryable, failure
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        "Throttling",
+        "ThrottledException",
+        "RequestThrottledException",
+        "TooManyRequestsException",
+        "RequestTimeout",
+    ],
+)
+async def test_retryable_bedrock_code_on_400_stays_retryable(code: str) -> None:
+    """Botocore retries these codes whatever the status, and Strands re-raises them."""
+    with _bedrock(code, 400, "Rate exceeded") as model:
+        exc = await _run(model)
+    assert isinstance(exc, ApplicationError)
+    assert isinstance(exc.__cause__, ClientError)
+    assert exc.__cause__.response.get("Error", {}).get("Code") == code
+    assert not exc.non_retryable
+    assert not _recorded(exc).application_failure_info.non_retryable
+
+
 async def test_bedrock_context_overflow_keeps_its_type() -> None:
     """A 400 that Strands reads as a context overflow still reaches TemporalModel as one."""
     with _bedrock(
@@ -194,6 +232,39 @@ async def test_status_code_attribute_is_classified(
     assert exc.__cause__ is error
     failure = _recorded(exc)
     assert failure.application_failure_info.type == "_StatusCodeError", failure
+    assert failure.application_failure_info.non_retryable == non_retryable, failure
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "non_retryable"),
+    [
+        (400, {"x-should-retry": "true"}, False),
+        (401, {"X-Should-Retry": "true"}, False),
+        (503, {"x-should-retry": "false"}, True),
+        (429, {"x-should-retry": "false"}, True),
+        (400, {}, True),
+        (503, {}, False),
+        (400, {"x-should-retry": "yes"}, True),
+    ],
+    ids=[
+        "true_on_400",
+        "true_on_401",
+        "false_on_503",
+        "false_on_429",
+        "none_on_400",
+        "none_on_503",
+        "other_value_on_400",
+    ],
+)
+async def test_should_retry_header_overrides_status(
+    status: int, headers: dict[str, str], non_retryable: bool
+) -> None:
+    """The OpenAI and Anthropic clients follow ``x-should-retry`` before the status."""
+    error = APIStatusError(status, headers)
+    exc = await _run(_RaisingModel(error))
+    assert exc.__cause__ is error
+    failure = _recorded(exc)
+    assert failure.application_failure_info.type == "APIStatusError", failure
     assert failure.application_failure_info.non_retryable == non_retryable, failure
 
 
