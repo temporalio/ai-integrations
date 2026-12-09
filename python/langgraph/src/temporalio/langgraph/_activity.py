@@ -417,10 +417,15 @@ def wrap_activity(
                     result = await invoke()
                 else:
                     result = None
+                    cancellations: list[asyncio.CancelledError] = []
 
                     async def invoke_with_events(_: None) -> Any:
                         nonlocal result
-                        result = await invoke()
+                        try:
+                            result = await invoke()
+                        except asyncio.CancelledError as exc:
+                            cancellations.append(exc)
+                            raise
                         return result
 
                     async for event in RunnableLambda(
@@ -435,6 +440,9 @@ def wrap_activity(
                         if isinstance(chunk, AIMessageChunk) and chunk.text:
                             item["text"] = chunk.text
                         event_writer(item)
+                    # LangChain suppresses cancellation when joining its event producer.
+                    if cancellations:
+                        raise cancellations[0]
                 # A top-level Command keeps its own field for older Workflows.
                 output = (
                     {"langgraph_command": _command_to_payload(result)}

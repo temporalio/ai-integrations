@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
 from uuid import uuid4
@@ -18,6 +19,7 @@ from temporalio import workflow
 from temporalio.client import Client
 from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
 from temporalio.langgraph import LangGraphPlugin, graph
+from temporalio.langgraph._activity import ActivityInput, wrap_activity
 from temporalio.worker import Replayer, Worker
 
 active = asyncio.Event()
@@ -176,3 +178,35 @@ async def test_activity_streams_callbacks_while_running(
         finally:
             continue_model.set()
             release.set()
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_event_streaming_preserves_cancelled_and_none_results(
+    monkeypatch: pytest.MonkeyPatch, cancelled: bool
+) -> None:
+    class Topic:
+        def publish(self, value: Any) -> None:
+            pytest.fail(f"Unexpected model or tool event: {value!r}")
+
+    class Client:
+        def topic(self, name: str) -> Topic:
+            assert name == "events"
+            return Topic()
+
+    @asynccontextmanager
+    async def open_stream(**_: Any) -> AsyncGenerator[Client, None]:
+        yield Client()
+
+    monkeypatch.setattr(WorkflowStreamClient, "from_within_activity", open_stream)
+
+    async def node() -> None:
+        if cancelled:
+            raise asyncio.CancelledError("node cancelled")
+
+    wrapped = wrap_activity(node, stream_events_topic="events")
+    input = ActivityInput(args=(), kwargs={}, langgraph_config={})
+    if cancelled:
+        with pytest.raises(asyncio.CancelledError, match="node cancelled"):
+            await wrapped(input)
+    else:
+        assert (await wrapped(input)).result is None
