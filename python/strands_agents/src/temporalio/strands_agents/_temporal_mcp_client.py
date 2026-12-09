@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import enum
+import math
 import re
 from collections.abc import Sequence
 from datetime import timedelta
@@ -90,12 +91,15 @@ class TemporalMCPClient(ToolProvider):
     instead of sharing the worker's pooled connection, so callers never share a
     connection. The argument is recorded in workflow history as the input of
     every MCP activity, and is visible in the UI without a payload codec: it
-    must not be a secret. It must be JSON data (``str``, ``int``, ``float``,
-    ``bool``, ``None``, and ``list``s and ``dict``s with ``str`` keys of those),
-    which the factory receives unchanged; anything else, including subclasses
-    such as ``StrEnum`` or ``IntEnum`` members, raises ``TypeError`` here. The handle keeps a copy of the argument made here, so changing the
-    list or dict you passed afterwards does not change what the factory
-    receives.
+    must not be a secret. It is chosen by whoever starts the workflow, so it is
+    not proof of who the caller is: check that the caller may act for it
+    before starting the workflow, or in the factory. It must be JSON data
+    (``str``, ``int``, finite ``float``, ``bool``, ``None``, and ``list``s and
+    ``dict``s with ``str`` keys of those), which the factory receives
+    unchanged; anything else, including NaN, infinities and subclasses such as
+    ``StrEnum`` or ``IntEnum`` members, raises ``TypeError`` here. The handle
+    keeps a copy of the argument made here, so changing the list or dict you
+    passed afterwards does not change what the factory receives.
 
     Construct once at module level and pass to ``TemporalAgent(tools=[...])``
     inside the workflow, or construct it in the workflow when the
@@ -210,9 +214,18 @@ def _snapshot_factory_argument(server: str, argument: object) -> Any:
     or Pydantic model as a ``dict``. Lists and dicts are copied, so changing
     the caller's object after the check cannot change what is sent.
     """
-    # Exact types: a subclass such as a StrEnum or IntEnum member passes an
-    # isinstance check but reaches the worker as a plain str or int.
-    if argument is None or type(argument) in _JSON_SCALARS:
+    # Exact types, compared by identity: a subclass such as a StrEnum or
+    # IntEnum member passes an isinstance check, and `in` compares types with
+    # ==, but the worker receives a plain str or int.
+    if argument is None or any(type(argument) is kind for kind in _JSON_SCALARS):
+        # JSON has no NaN or infinities: the default converter writes them as
+        # non-standard tokens that a strict JSON converter rejects.
+        if type(argument) is float and not math.isfinite(argument):
+            raise TypeError(
+                f"TemporalMCPClient(server={server!r}) factory_argument contains "
+                f"the float {argument!r}, which is not JSON data; pass a finite "
+                "number"
+            )
         return argument
     if type(argument) is list:
         return [

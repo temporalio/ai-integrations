@@ -1370,6 +1370,19 @@ class _Tier(enum.IntEnum):
     GOLD = 1
 
 
+class _EqualsInt(type):
+    """A metaclass whose classes compare equal to int."""
+
+    def __eq__(cls, other: object) -> bool:
+        return other is int or super().__eq__(other)
+
+    __hash__ = type.__hash__
+
+
+class _LooksLikeInt(int, metaclass=_EqualsInt):
+    pass
+
+
 @pytest.mark.parametrize(
     "argument",
     [
@@ -1433,8 +1446,42 @@ def test_mcp_client_accepts_json_factory_arguments(argument: object) -> None:
             "TemporalMCPClient(server='echo') factory_argument has a dict key of type "
             "_Caller; use str keys",
         ),
+        (
+            _LooksLikeInt(3),
+            "TemporalMCPClient(server='echo') factory_argument contains "
+            "tests.test_mcp._LooksLikeInt, which the worker would not receive "
+            "unchanged; pass JSON data (str, int, float, bool, None, and lists and "
+            "dicts with str keys of those)",
+        ),
+        (
+            float("nan"),
+            "TemporalMCPClient(server='echo') factory_argument contains the float "
+            "nan, which is not JSON data; pass a finite number",
+        ),
+        (
+            {"limits": [1.5, float("-inf")]},
+            "TemporalMCPClient(server='echo') factory_argument contains the float "
+            "-inf, which is not JSON data; pass a finite number",
+        ),
+        (
+            {"limit": float("inf")},
+            "TemporalMCPClient(server='echo') factory_argument contains the float "
+            "inf, which is not JSON data; pass a finite number",
+        ),
     ],
-    ids=["tuple", "bytes", "uuid", "int-key", "str-enum", "int-enum", "str-enum-key"],
+    ids=[
+        "tuple",
+        "bytes",
+        "uuid",
+        "int-key",
+        "str-enum",
+        "int-enum",
+        "str-enum-key",
+        "type-equal-to-int",
+        "nan",
+        "nested-negative-infinity",
+        "infinity",
+    ],
 )
 def test_mcp_client_refuses_other_factory_arguments(
     argument: object, message: str
