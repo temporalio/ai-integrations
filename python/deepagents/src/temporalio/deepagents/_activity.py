@@ -381,22 +381,53 @@ class DeepAgentActivities:
         if self._stream_events_topic is None:
             return await runnable.ainvoke(value, config=config)
 
-        from langchain_core.messages import (
-            AIMessageChunk,
-            BaseMessageChunk,
-            message_chunk_to_message,
-        )
+        from langchain_core.messages import AIMessageChunk
+        from langchain_core.runnables import Runnable
 
         from temporalio.contrib.workflow_streams import WorkflowStreamClient
 
-        missing = object()
-        result: Any = missing
+        result: Any = None
+        cancellations: list[asyncio.CancelledError] = []
+        event_config = config.copy()
+        invocation_run_id = event_config.pop("run_id", None)
+
+        class Invocation(Runnable[Any, Any]):
+            # The default astream calls this adapter's ainvoke. Pass its event
+            # callbacks to the real runnable without creating a wrapper span or
+            # switching the model to astream, which bypasses the invoke cache.
+            def invoke(
+                self, input: Any, config: RunnableConfig | None = None, **kwargs: Any
+            ) -> Any:
+                return runnable.invoke(input, config=config, **kwargs)
+
+            async def ainvoke(
+                self, input: Any, config: RunnableConfig | None = None, **kwargs: Any
+            ) -> Any:
+                nonlocal result
+                invocation_config = (config or {}).copy()
+                # The stream driver reserves its own ID for tapping iterator
+                # output. The actual invocation emits chunks through callbacks.
+                invocation_config.pop("run_id", None)
+                if invocation_run_id is not None:
+                    invocation_config["run_id"] = invocation_run_id
+                try:
+                    result = await runnable.ainvoke(
+                        input, config=invocation_config, **kwargs
+                    )
+                except asyncio.CancelledError as exc:
+                    cancellations.append(exc)
+                    raise
+                return result
+
         async with WorkflowStreamClient.from_within_activity(
             batch_interval=self._streaming_batch_interval,
         ) as client:
             topic = client.topic(self._stream_events_topic)
-            async for event in runnable.astream_events(
-                value, config=config, version="v2", include_types=["chat_model", "tool"]
+            async for event in Invocation().astream_events(
+                value,
+                config=event_config,
+                version="v2",
+                include_types=["chat_model", "tool"],
             ):
                 item = {"event": event["event"], "name": event["name"]}
                 chunk = event["data"].get("chunk")
@@ -404,13 +435,9 @@ class DeepAgentActivities:
                     item["text"] = chunk.text
                 topic.publish(item)
 
-                if not event["parent_ids"] and "output" in event["data"]:
-                    result = event["data"]["output"]
-
-        if result is missing:
-            raise RuntimeError(f"{runnable!r} finished without emitting a result event")
-        if isinstance(result, BaseMessageChunk):
-            return message_chunk_to_message(result)
+        # LangChain suppresses cancellation when joining its event producer.
+        if cancellations:
+            raise cancellations[0]
         return result
 
     @activity.defn(name=GET_MODEL_PROFILE)

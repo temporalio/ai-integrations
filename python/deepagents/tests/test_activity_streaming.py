@@ -1,23 +1,35 @@
 """Tests for Activity-side events and legacy stream compatibility."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from langchain_core.caches import InMemoryCache
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, BaseCallbackHandler
-from langchain_core.language_models.fake_chat_models import FakeListChatModel
-from langchain_core.load import load
+from langchain_core.language_models.fake_chat_models import (
+    FakeListChatModel,
+    GenericFakeChatModel,
+)
+from langchain_core.load import dumpd, load
 from langchain_core.messages import AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk
+from langsmith import Client as LangSmithClient
+from langsmith import RunTree, tracing_context
 
 from temporalio import workflow
 from temporalio.client import WorkflowExecutionStatus
 from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
+from temporalio.deepagents._activity import (
+    DeepAgentActivities,
+    ModelActivityInput,
+    ToolActivityInput,
+)
 from temporalio.deepagents._tools import get_registered_tool
-from temporalio.testing import WorkflowEnvironment
+from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 from tests.helpers.deepagents import count_scheduled_activities
 
@@ -223,3 +235,89 @@ async def test_existing_chunk_subscribers_still_decode(
                     break
         await handle.signal(LegacyChunks.ack)
         assert await asyncio.wait_for(handle.result(), 8) == "ab"
+
+
+@pytest.fixture
+def published_events(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+
+    class Topic:
+        publish = events.append
+
+    class Client:
+        def topic(self, name: str) -> Topic:
+            assert name == "events"
+            return Topic()
+
+    @asynccontextmanager
+    async def open_stream(**_: Any) -> AsyncGenerator[Client, None]:
+        yield Client()
+
+    monkeypatch.setattr(WorkflowStreamClient, "from_within_activity", open_stream)
+    return events
+
+
+async def test_traced_tool_returns_its_result(
+    published_events: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gate = asyncio.Event()
+    gate.set()
+    monkeypatch.setattr("tests.helpers.activity_streaming.release_tool", gate)
+    activities = DeepAgentActivities(stream_events_topic="events")
+    input = ToolActivityInput(
+        tool_name=uppercase_tool.name, tool_call_id="call", args={"value": "ab"}
+    )
+    client = LangSmithClient(api_url="http://localhost:1", auto_batch_tracing=False)
+    monkeypatch.setattr(LangSmithClient, "create_run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(LangSmithClient, "update_run", lambda *args, **kwargs: None)
+    with tracing_context(
+        parent=RunTree(name="activity", ls_client=client), client=client
+    ):
+        result = await ActivityEnvironment().run(activities.invoke_tool, input)
+
+    assert load(result.message, allowed_objects="messages").content == "AB"
+    assert [event["event"] for event in published_events] == [
+        "on_tool_start",
+        "on_tool_end",
+    ]
+
+
+async def test_event_streaming_uses_the_existing_model_cache(
+    published_events: list[dict[str, Any]],
+) -> None:
+    replies: Iterator[AIMessage | str] = iter(
+        [
+            AIMessage(
+                content="cached",
+                usage_metadata={
+                    "input_tokens": 1,
+                    "output_tokens": 1,
+                    "total_tokens": 2,
+                },
+            ),
+            "extra request",
+        ]
+    )
+    model = GenericFakeChatModel(messages=replies, cache=InMemoryCache())
+    baseline = DeepAgentActivities(model_provider=lambda _: model)
+    streaming = DeepAgentActivities(
+        model_provider=lambda _: model, stream_events_topic="events"
+    )
+    input = ModelActivityInput(
+        model_name="fake:model", messages=[dumpd(HumanMessage(content="test"))]
+    )
+    env = ActivityEnvironment()
+    expected = await env.run(baseline.invoke_model, input)
+    result = await env.run(streaming.invoke_model, input)
+
+    assert (
+        load(result.message, allowed_objects="messages").content
+        == load(expected.message, allowed_objects="messages").content
+        == "cached"
+    )
+    assert next(replies) == "extra request"
+    assert [event["event"] for event in published_events] == [
+        "on_chat_model_start",
+        "on_chat_model_end",
+    ]
