@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime
 import uuid
 from collections.abc import AsyncIterator
@@ -14,6 +15,7 @@ from locus.agent import Agent
 from locus.core.events import ModelChunkEvent
 from locus.core.messages import Message, Role, ToolCall
 from locus.models.base import ModelResponse
+from locus.tools.context import ToolContext
 from locus.tools.output import ToolOutput
 from pydantic import BaseModel
 
@@ -193,6 +195,8 @@ LOSSY_OPTIONS: dict[str, dict[str, Any]] = {
     "bytes": {"extra_body": {"blob": b"abc"}},
     "tuple": {"stop": ("END",)},
     "int key": {"logit_bias": {50256: -100}},
+    "infinity": {"extra_body": {"limits": [1.0, float("inf")]}},
+    "nan": {"temperature_floor": float("nan")},
 }
 
 
@@ -368,6 +372,156 @@ def test_plain_tool_output_stays_a_json_string() -> None:
         {"a": 1},
         False,
     )
+
+
+@dataclasses.dataclass
+class Found:
+    items: list[str]
+
+    def __str__(self) -> str:
+        return f"Found {len(self.items)} items"
+
+
+class Stock(BaseModel):
+    sku: str
+    count: int
+
+
+@activity.defn
+async def find(query: str) -> Found:
+    """Find items."""
+    return Found(items=[query, "b", "c"])
+
+
+@activity.defn
+async def stock(sku: str) -> Stock:
+    """Count stock."""
+    return Stock(sku=sku, count=3)
+
+
+@activity.defn
+async def with_context(query: str, context: ToolContext) -> str:
+    """Read the run's context."""
+    del context
+    return query
+
+
+@activity.defn
+async def with_typed_context(query: str, run: ToolContext | None = None) -> str:
+    """Read the run's context."""
+    del run
+    return query
+
+
+class TwoToolModel:
+    """Calls ``find`` and ``stock``, then answers."""
+
+    def __init__(self) -> None:
+        self.seen_messages: list[list[Message]] = []
+
+    async def complete(
+        self,
+        messages: list[Message],
+        tools: list[dict[str, Any]] | None = None,
+        **kwargs: Any,
+    ) -> ModelResponse:
+        del tools, kwargs
+        self.seen_messages.append(messages)
+        if not [m for m in messages if m.role == Role.TOOL]:
+            return ModelResponse(
+                message=Message.assistant(
+                    content=None,
+                    tool_calls=[
+                        ToolCall(id="call_1", name="find", arguments={"query": "a"}),
+                        ToolCall(id="call_2", name="stock", arguments={"sku": "S1"}),
+                    ],
+                ),
+                stop_reason="tool_calls",
+            )
+        return ModelResponse(
+            message=Message.assistant(content="done"), stop_reason="stop"
+        )
+
+
+@workflow.defn
+class TypedResultWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        agent = Agent(
+            model=TemporalModel("m", start_to_close_timeout=timedelta(seconds=30)),
+            tools=[
+                activity_as_tool(find, start_to_close_timeout=timedelta(seconds=30)),
+                activity_as_tool(stock, start_to_close_timeout=timedelta(seconds=30)),
+            ],
+        )
+        return (await agent.arun(prompt)).message or ""
+
+
+async def test_activity_tool_result_is_decoded_as_its_declared_type(
+    client: Client,
+) -> None:
+    model = TwoToolModel()
+    client = _client(client, model)
+    task_queue = f"locus-{uuid.uuid4()}"
+    async with Worker(
+        client,
+        task_queue=task_queue,
+        workflows=[TypedResultWorkflow],
+        activities=[find, stock],
+    ):
+        await client.execute_workflow(
+            TypedResultWorkflow.run,
+            "look",
+            id=f"typed-result-{uuid.uuid4()}",
+            task_queue=task_queue,
+            execution_timeout=timedelta(seconds=30),
+        )
+    # Locus formatted the objects the Activities returned, as it does for a
+    # ``@tool``: ``str()`` of the dataclass, the model's JSON.
+    results = {
+        m.tool_call_id: m.content for m in model.seen_messages[1] if m.role == Role.TOOL
+    }
+    assert results == {
+        "call_1": "Found 3 items",
+        "call_2": Stock(sku="S1", count=3).model_dump_json(),
+    }
+
+
+@pytest.mark.parametrize("fn", [with_context, with_typed_context])
+def test_activity_tool_refuses_a_tool_context_parameter(fn: Any) -> None:
+    with pytest.raises(ValueError, match="ToolContext"):
+        activity_as_tool(fn, start_to_close_timeout=timedelta(seconds=30))
+
+
+class StatefulModel(RecordingModel):
+    """Says the provider keeps the conversation, as ``OCIResponsesModel`` can."""
+
+    server_stateful = True
+
+
+async def test_stateful_model_fails_the_run_before_it_is_called(
+    client: Client,
+) -> None:
+    model = StatefulModel()
+    client = _client(client, model)
+    task_queue = f"locus-{uuid.uuid4()}"
+    async with Worker(client, task_queue=task_queue, workflows=[RefundWorkflow]):
+        with pytest.raises(WorkflowFailureError) as raised:
+            await client.execute_workflow(
+                RefundWorkflow.run,
+                "hello",
+                id=f"stateful-{uuid.uuid4()}",
+                task_queue=task_queue,
+                execution_timeout=timedelta(seconds=20),
+            )
+    types = []
+    cause: BaseException | None = raised.value.cause
+    while cause is not None:
+        if isinstance(cause, ApplicationError):
+            types.append(cause.type)
+        cause = cause.__cause__
+    assert "LocusStatefulModel" in types
+    assert model.seen_options == []
 
 
 class HangingModel:

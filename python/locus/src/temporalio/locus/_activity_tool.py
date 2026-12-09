@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
-from typing import Any, get_type_hints
+from typing import Any, get_args, get_type_hints
 
+from pydantic import TypeAdapter
+
+from locus.tools.context import ToolContext
 from locus.tools.decorator import Tool, tool
+from locus.tools.output import ToolOutput
 from temporalio import activity, workflow
 
 
@@ -44,6 +48,19 @@ def activity_as_tool(
     # raises here, as it does in ``@tool``.
     hints = get_type_hints(activity_fn, include_extras=True)
     signature = inspect.signature(activity_fn)
+    for parameter in signature.parameters.values():
+        # Locus fills such a parameter with the run's live ToolContext, which
+        # cannot be sent to an Activity: its state would arrive as a dict.
+        if parameter.name in ("ctx", "context") or _is_tool_context(
+            hints.get(parameter.name)
+        ):
+            raise ValueError(
+                f"activity_as_tool({defn.name}): parameter {parameter.name!r} "
+                "would receive Locus's ToolContext, which cannot be sent to an "
+                "Activity. Pass the values the Activity needs as its own "
+                "parameters, or read the context in a @tool in the Workflow."
+            )
+    result_type = _result_type(hints.get("return"))
     parameters = [
         p.replace(annotation=hints.get(p.name, p.annotation))
         for p in signature.parameters.values()
@@ -58,7 +75,9 @@ def activity_as_tool(
         bound = signature.bind(**kwargs)
         bound.apply_defaults()
         args = list(bound.arguments.values())
-        return await workflow.execute_activity(name, args=args, **activity_options)
+        return await workflow.execute_activity(
+            name, args=args, result_type=result_type, **activity_options
+        )
 
     # Locus builds the tool's schema from the function it is given, so give the
     # dispatcher the activity's own name, docstring and parameters.
@@ -68,3 +87,36 @@ def activity_as_tool(
     run.__signature__ = signature  # type: ignore[attr-defined]
     run.__annotations__ = {k: v for k, v in hints.items() if k != "self"}
     return tool(name=name, idempotent=idempotent)(run)
+
+
+def _is_tool_context(hint: Any) -> bool:
+    if isinstance(hint, type):
+        return issubclass(hint, ToolContext)
+    return any(_is_tool_context(arg) for arg in get_args(hint))
+
+
+def _mentions_tool_output(hint: Any) -> bool:
+    if isinstance(hint, type):
+        return issubclass(hint, ToolOutput)
+    return any(_mentions_tool_output(arg) for arg in get_args(hint))
+
+
+def _result_type(hint: Any) -> type | None:
+    """Return the type to decode the activity's result as, if it declares one.
+
+    With it the workflow hands Locus the value the activity returned (a
+    dataclass, a Pydantic model), which Locus formats as it does a ``@tool``
+    result, and not the dict its JSON decodes to.
+    """
+    if hint is None or hint is Any or hint is type(None):
+        return None
+    # The payload converter rebuilds a ToolOutput itself; one that is only
+    # text is a plain string, which is what Locus needs.
+    if _mentions_tool_output(hint):
+        return None
+    try:
+        TypeAdapter(hint)
+    except Exception:
+        # A return type the converter cannot rebuild is decoded as plain JSON.
+        return None
+    return hint

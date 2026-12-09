@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from typing import Any
@@ -188,6 +189,9 @@ def _changed_by_json(sent: Any, received: Any, path: str) -> str | None:
             f"{path} is a {type(sent).__name__} and would arrive as a "
             f"{type(received).__name__}"
         )
+    if isinstance(sent, float) and not math.isfinite(sent):
+        # The JSON converter writes NaN and the infinities as null.
+        return f"{path} is {sent!r} and would arrive as None"
     if isinstance(sent, dict):
         for key, value in sent.items():
             if not isinstance(key, str):

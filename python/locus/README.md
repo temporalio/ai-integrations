@@ -87,7 +87,7 @@ Build the `Agent` and its `TemporalModel` in Workflow code. Build the real model
 
 ## Tool results
 
-An Activity used with `activity_as_tool` can return what a Locus `@tool` returns. The tool's parameters come from the Activity's signature, resolved in the module that defines it. A `ToolOutput` keeps its `is_error`, `structured_content` and `content_blocks`: one flagged `is_error` is recorded as a failed tool call, as Locus does for its own tools.
+An Activity used with `activity_as_tool` can return what a Locus `@tool` returns. The tool's parameters come from the Activity's signature, resolved in the module that defines it. A result is decoded as the Activity's declared return type, so a dataclass or Pydantic model reaches Locus as that object and is formatted as Locus formats it. A `ToolOutput` keeps its `is_error`, `structured_content` and `content_blocks`: one flagged `is_error` is recorded as a failed tool call, as Locus does for its own tools.
 
 The plugin's payload converter, `LocusPayloadConverter`, is what keeps those fields. The plugin installs it over the SDK's default and Pydantic converters. If you set your own payload converter class, the plugin leaves it in place; build it on `LocusPayloadConverter`, or a `ToolOutput` reaches the Workflow as its text alone. The same happens when the Activity runs on a Worker without the plugin.
 
@@ -271,7 +271,10 @@ The plugin installs its sources through `locus.core.sources`, the one place Locu
 
 - `agent.run_sync(...)`: it starts a thread. Use `await agent.arun(...)` or `agent.run(...)`.
 - Checkpointers, memory managers, Locus's `MCPClient`, RAG stores and other Locus features that do their own I/O. Event History is the state store; call such features from an Activity. For MCP use `TemporalMCPClient`.
-- Model call options that are not JSON values: a callback, which cannot be sent, or a `date`, `bytes`, a tuple or a Pydantic model, which would reach the model Activity as a string, a list or a dict. The run fails with `LocusUnserializableModelOption` before the model is called; pass JSON values, or set such an option on the model the factory builds.
+- A model that keeps the conversation on the provider (`server_stateful`), such as `OCIResponsesModel` with its default `store="auto"`. Locus reads that flag from the `TemporalModel`, so it would never send the provider's continuation and each turn would start a new stored chain. The model call fails with `LocusStatefulModel`; build the model with `store=False`.
+- An Activity with a `ctx` or `context` parameter, or one typed `ToolContext`, in `activity_as_tool`. Locus fills it with the run's live context, which cannot be sent to an Activity; `activity_as_tool` raises `ValueError`.
+- Provider objects in a model's reply. `ModelResponse.logprobs` holds the provider SDK's own object on a direct model call; through `TemporalModel` it is the same data as a plain `dict`, so read `response.logprobs["content"]`, not `response.logprobs.content`.
+- Model call options that are not JSON values: a callback, which cannot be sent, or a `date`, `bytes`, a tuple, a Pydantic model, `NaN` or an infinity, which would reach the model Activity as a string, a list, a dict or `null`. The run fails with `LocusUnserializableModelOption` before the model is called; pass JSON values, or set such an option on the model the factory builds.
 
 ## Payload size
 

@@ -59,7 +59,21 @@ class ModelActivities:
                     non_retryable=True,
                 )
             self._models[name] = self._factories[name]()
-        return self._models[name]
+        model = self._models[name]
+        # Locus asks the model it holds, the ``TemporalModel``, whether the
+        # provider keeps the conversation, so it would never send this model
+        # the continuation it expects: every turn would start a new stored
+        # chain. Checked on each call because a model can change its answer.
+        if getattr(model, "server_stateful", False) is True:
+            raise ApplicationError(
+                f"Model {name!r} keeps the conversation on the provider "
+                "(server_stateful), which a TemporalModel cannot continue. "
+                "Build it without provider-side storage, for example "
+                "OCIResponsesModel(store=False).",
+                type="LocusStatefulModel",
+                non_retryable=True,
+            )
+        return model
 
     @activity.defn(name=COMPLETE_ACTIVITY)
     async def complete(self, input: ModelCallInput) -> ModelResponse:
