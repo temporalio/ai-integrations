@@ -51,8 +51,10 @@ from openai import (
 )
 from openai.types.responses import (
     CustomToolParam,
+    ResponseCompletedEvent,
     ResponseCreatedEvent,
     ResponseErrorEvent,
+    ResponseOutputItemDoneEvent,
 )
 from openai.types.responses.tool_param import Mcp
 from typing_extensions import Required, TypedDict
@@ -239,6 +241,14 @@ class StreamingActivityModelInput(ActivityModelInput, total=False):
 
     streaming_topic: Required[str]
     streaming_batch_interval: timedelta
+    streaming_return_terminal_events_only: bool
+
+
+def _is_terminal_stream_event(event: TResponseStreamEvent) -> bool:
+    """Return whether ``event`` is a terminal event the Agents runner acts on."""
+    return isinstance(event, ResponseCompletedEvent) or getattr(
+        event, "type", None
+    ) in {"response.incomplete", "response.failed", "error", "response.error"}
 
 
 async def _empty_on_invoke_tool(_ctx: RunContextWrapper[Any], _input: str) -> str:
@@ -554,7 +564,10 @@ class ModelActivity:
         batch_interval = input.get(
             "streaming_batch_interval", timedelta(milliseconds=100)
         )
+        return_terminal_only = input.get("streaming_return_terminal_events_only", False)
         events: list[TResponseStreamEvent] = []
+        output_item_done_events: list[TResponseStreamEvent] = []
+        event_count = 0
         # From the call's response.created event, to name the response a cancel ends.
         response_id: str | None = None
 
@@ -588,8 +601,14 @@ class ModelActivity:
                             type(event).model_rebuild()
                             if isinstance(event, ResponseCreatedEvent):
                                 response_id = event.response.id
-                            events.append(event)
+                            event_count += 1
                             events_topic.publish(event)
+                            if not return_terminal_only or _is_terminal_stream_event(
+                                event
+                            ):
+                                events.append(event)
+                            elif isinstance(event, ResponseOutputItemDoneEvent):
+                                output_item_done_events.append(event)
                     except APIStatusError as e:
                         _raise_for_openai_status(e)
                     except (APIError, ResponsesWebSocketError) as e:
@@ -616,7 +635,7 @@ class ModelActivity:
                                 code="cancelled",
                                 message="The model call was cancelled.",
                                 param=response_id,
-                                sequence_number=len(events),
+                                sequence_number=event_count,
                             )
                         )
                         await stream.flush()
@@ -626,4 +645,9 @@ class ModelActivity:
                     )
             raise
 
+        if return_terminal_only and any(
+            isinstance(event, ResponseCompletedEvent) and not event.response.output
+            for event in events
+        ):
+            return [*output_item_done_events, *events]
         return events
