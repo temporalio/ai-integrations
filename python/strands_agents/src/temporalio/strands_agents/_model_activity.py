@@ -42,6 +42,7 @@ class _InvokeModelInput:
     # Sent only to the stateful model activities: the agent's model state, such
     # as the last response id.
     model_state: dict[str, Any] | None = None
+    dynamic_trailing_blocks: int | None = None
 
     def __post_init__(self) -> None:
         self.messages = encode_messages(self.messages)
@@ -77,6 +78,7 @@ class _ModelConfig:
     model_id: str | None = None
     context_window_limit: int | None = None
     stateful: bool = False
+    temporary_messages: bool = False
 
 
 class ModelActivity:
@@ -120,7 +122,7 @@ class ModelActivity:
 
     @activity.defn(name="strands_get_model_config")
     async def get_model_config(self, input: _ModelConfigInput) -> _ModelConfig:
-        """Return the named model's id and context window limit."""
+        """Return the model settings used by the Workflow."""
         model = self._get_model(input.model_name)
         config = model.get_config()
         model_id = (
@@ -133,6 +135,9 @@ class ModelActivity:
             model_id=model_id if isinstance(model_id, str) else None,
             context_window_limit=limit if isinstance(limit, int) else None,
             stateful=bool(model.stateful),
+            temporary_messages=bool(
+                getattr(model.model_info.capabilities, "temporary_messages", False)
+            ),
         )
 
     @activity.defn
@@ -260,6 +265,8 @@ def _stream(
     kwargs: dict[str, Any] = {}
     if model_state is not None:
         kwargs["model_state"] = model_state
+    if input.dynamic_trailing_blocks is not None:
+        kwargs["dynamic_trailing_blocks"] = input.dynamic_trailing_blocks
     return model.stream(
         decode_messages(input.messages),
         input.tool_specs,

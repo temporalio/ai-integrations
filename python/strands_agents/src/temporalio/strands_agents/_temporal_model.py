@@ -1,10 +1,11 @@
 import asyncio
 import json
 from collections.abc import AsyncIterable
+from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 
-from strands.models import Model
+from strands.models import Model, ModelInfo
 from strands.types.content import Messages, SystemContentBlock
 from strands.types.exceptions import ContextWindowOverflowException
 from strands.types.streaming import StreamEvent
@@ -102,6 +103,7 @@ class TemporalModel(Model):
         self._config_loaded = False
         self._config_load: asyncio.Task[None] | None = None
         self._stateful = False
+        self._temporary_messages = False
 
     def update_config(self, **_model_config: Any) -> None:
         """No-op; the real model is configured worker-side via the plugin's factories."""
@@ -124,6 +126,19 @@ class TemporalModel(Model):
     def stateful(self) -> bool:
         """Whether the worker-side model keeps the conversation server-side."""
         return self._stateful
+
+    @property
+    def model_info(self) -> ModelInfo:
+        """Report temporary-message support so Strands can format injected context."""
+        info = super().model_info
+        # Strands versions before 1.65 do not have this capability.
+        if self._temporary_messages and hasattr(
+            info.capabilities, "temporary_messages"
+        ):
+            return replace(
+                info, capabilities=replace(info.capabilities, temporary_messages=True)
+            )
+        return info
 
     async def _load_config(self) -> None:
         """Read the worker-side model's config once, as an activity.
@@ -157,6 +172,7 @@ class TemporalModel(Model):
         if result.context_window_limit is not None:
             self._config["context_window_limit"] = result.context_window_limit
         self._stateful = result.stateful
+        self._temporary_messages = result.temporary_messages
         self._config_loaded = True
 
     def structured_output(self, *_args: Any, **_kwargs: Any) -> Any:
@@ -176,6 +192,7 @@ class TemporalModel(Model):
         tool_choice: ToolChoice | None = None,
         system_prompt_content: list[SystemContentBlock] | None = None,
         invocation_state: dict[str, Any] | None = None,
+        dynamic_trailing_blocks: int | None = None,
         **kwargs: Any,
     ) -> AsyncIterable[StreamEvent]:
         """Run the model via the registered Temporal activity and yield events."""
@@ -198,6 +215,7 @@ class TemporalModel(Model):
                     streaming_topic=self._streaming_topic,
                     streaming_batch_interval_seconds=self._streaming_batch_interval.total_seconds(),
                     model_state=sent_state,
+                    dynamic_trailing_blocks=dynamic_trailing_blocks,
                 )
                 if sent_state is None:
                     events = await workflow.execute_activity_method(
@@ -222,6 +240,7 @@ class TemporalModel(Model):
                     tool_choice=tool_choice,
                     system_prompt_content=system_prompt_content,
                     model_state=sent_state,
+                    dynamic_trailing_blocks=dynamic_trailing_blocks,
                 )
                 if sent_state is None:
                     events = await workflow.execute_activity_method(
