@@ -163,16 +163,35 @@ def _item_annotations(annotation: Any, count: int) -> list[Any] | None:
     return None
 
 
+def _declares_tool_output(annotation: Any) -> bool:
+    """Return whether ``annotation`` is a text, image or file output, or a list or tuple of them."""
+    if _tool_output_models(annotation):
+        return True
+    if typing.get_origin(annotation) is typing.Annotated:
+        annotation = typing.get_args(annotation)[0]
+    args = [arg for arg in typing.get_args(annotation) if arg is not Ellipsis]
+    return (
+        typing.get_origin(annotation) in (list, tuple, collections.abc.Sequence)
+        and bool(args)
+        and all(_tool_output_models(arg) for arg in args)
+    )
+
+
 def _as_tool_output(value: Any, annotation: Any) -> BaseModel | None:
     """Return ``value`` as the one declared text, image or file output it fits, or None.
 
-    The result was decoded without its declared type, so a model arrives as the dict
-    of the fields that were set. A file and an image that only have a ``file_id`` fit
-    both models; such a value is not taken as either.
+    An activity result was decoded without its declared type, so a model arrives as the
+    dict of the fields that were set. A Nexus result was decoded with its declared type;
+    if that is a single model, the decoded model is sent as it is. A file and an image
+    that only have a ``file_id`` fit both models; such a value is not taken as either.
+    A value that a model can't be rebuilt from, for example because a validator needs
+    a validation context, is not taken as that model.
     """
     models = _tool_output_models(annotation)
     if not models:
         return None
+    if len(models) == 1 and isinstance(value, models[0]):
+        return value
     fields = (
         value.model_dump(exclude_unset=True) if isinstance(value, BaseModel) else value
     )
@@ -182,7 +201,7 @@ def _as_tool_output(value: Any, annotation: Any) -> BaseModel | None:
     for model in models:
         try:
             fits.append(model.model_validate(fields))
-        except ValidationError:
+        except Exception:  # A model that can't be rebuilt keeps the string, as on main.
             pass
     return fits[0] if len(fits) == 1 else None
 
@@ -217,11 +236,14 @@ def _tool_output(result: Any, annotation: Any) -> Any:
     Raises:
         ToolSerializationError: If the result is sent as a string and ``str()`` fails.
     """
-    structured = _structured_tool_output(result, annotation)
-    if structured is not None and temporal_workflow.patched(
+    # Check the patch before rebuilding any model, so runs that started before this
+    # behavior never run a model's validators.
+    if _declares_tool_output(annotation) and temporal_workflow.patched(
         _STRUCTURED_TOOL_OUTPUT_PATCH
     ):
-        return structured
+        structured = _structured_tool_output(result, annotation)
+        if structured is not None:
+            return structured
     try:
         return str(result)
     except Exception as e:

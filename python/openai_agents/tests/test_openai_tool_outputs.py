@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any, NamedTuple
 
 import nexusrpc
@@ -26,7 +27,7 @@ from agents import (
     ToolOutputText,
 )
 from agents.items import ToolCallOutputItem
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 import temporalio.openai_agents as openai_agents
 from temporalio import activity, workflow
@@ -65,6 +66,19 @@ class DefaultChart(ToolOutputImage):
     image_url: str | None = IMAGE_URL
 
 
+class SignedText(ToolOutputText):
+    """A text output whose validator needs a validation context."""
+
+    @field_validator("text")
+    @classmethod
+    def _sign(cls, text: str, info: ValidationInfo) -> str:
+        return text + info.context["suffix"]  # type: ignore[index]
+
+
+class AliasedChart(ToolOutputImage):
+    image_url: str = Field(alias="url")  # type: ignore[assignment]
+
+
 class CaptionedChart(NamedTuple):
     caption: ToolOutputText
     chart: ToolOutputImage
@@ -90,6 +104,11 @@ async def file_and_image() -> tuple[ToolOutputFileContent, ToolOutputImage]:
 @activity.defn
 async def default_chart() -> DefaultChart:
     return DefaultChart()
+
+
+@activity.defn
+async def signed_text() -> SignedText:
+    return SignedText.model_validate({"text": "Sales"}, context={"suffix": "!"})
 
 
 @activity.defn
@@ -135,6 +154,7 @@ ACTIVITIES = {
     "file_and_image": file_and_image,
     "default_chart": default_chart,
     "file_or_image": file_or_image,
+    "signed_text": signed_text,
     "chart_dict": chart_dict,
     "captioned_mixed": captioned_mixed,
     "captioned_chart_named": captioned_chart_named,
@@ -148,6 +168,7 @@ class ChartService:
     chart: nexusrpc.Operation[str, ToolOutputImage]
     report: nexusrpc.Operation[str, ToolOutputImage | ToolOutputFileContent]
     raw: nexusrpc.Operation[str, RawValue]
+    aliased: nexusrpc.Operation[str, AliasedChart]
 
 
 @nexusrpc.handler.service_handler(service=ChartService)
@@ -175,6 +196,14 @@ class ChartServiceHandler:
         input: str,  # type: ignore[reportUnusedParameter]
     ) -> RawValue:
         return {"answer": 42}  # type: ignore[return-value]
+
+    @nexusrpc.handler.sync_operation
+    async def aliased(
+        self,
+        ctx: nexusrpc.handler.StartOperationContext,  # type: ignore[reportUnusedParameter]
+        input: str,  # type: ignore[reportUnusedParameter]
+    ) -> AliasedChart:
+        return AliasedChart(url=IMAGE_URL)
 
 
 @workflow.defn
@@ -264,6 +293,8 @@ def _model(tool_name: str, arguments: str = "{}") -> TestModel:
         ("default_chart", [IMAGE_ITEM]),
         # A file and an image with only a file_id fit both models, so it stays a string.
         ("file_or_image", "{'file_id': 'file-abc'}"),
+        # A model that can't be rebuilt without a validation context stays a string.
+        ("signed_text", "{'text': 'Sales!'}"),
         # Declared types that aren't only tool outputs are sent as strings, as before.
         (
             "chart_dict",
@@ -330,6 +361,8 @@ async def test_activity_tool_with_default_payload_converter(client: Client):
         ("report", str(ToolOutputImage(file_id="file-abc"))),
         # A RawValue result is decoded and sent as before.
         ("raw", None),
+        # Decoded as its one declared model, the result is sent as decoded.
+        ("aliased", [IMAGE_ITEM]),
     ],
 )
 async def test_nexus_tool_output(
@@ -363,3 +396,16 @@ async def test_nexus_tool_output(
         assert '{\\"answer\\":42}' in output
     else:
         assert outputs == [expected]
+
+
+def test_unpatched_run_does_not_rebuild_tool_outputs(monkeypatch: pytest.MonkeyPatch):
+    """A run that started before structured outputs sends the string without running validators."""
+    monkeypatch.setattr(
+        openai_agents.workflow,
+        "temporal_workflow",
+        SimpleNamespace(patched=lambda _: False),
+    )
+    output = openai_agents.workflow._tool_output(  # type: ignore[reportPrivateUsage]
+        {"text": "Sales!"}, SignedText
+    )
+    assert output == "{'text': 'Sales!'}"
