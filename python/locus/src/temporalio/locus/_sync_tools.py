@@ -6,6 +6,9 @@ be handed a bare ``NotImplementedError``. In workflow code such a tool runs
 inline instead, as an ``async def`` tool does. Like any workflow code it must
 be deterministic; a tool that does I/O belongs in an activity
 (``activity_as_tool``).
+
+A sandboxed tool (``@tool(sandbox=...)``) starts a process, which workflow
+code cannot do, so in workflow code it is refused with an error that says so.
 """
 
 from __future__ import annotations
@@ -33,12 +36,17 @@ def run_sync_tools_in_workflows() -> None:
         @functools.wraps(original)
         async def execute(self: Tool, ctx: Any = None, **kwargs: Any) -> Any:
             fn = self.fn
-            if (
-                not workflow.in_workflow()
-                or workflow.unsafe.is_sandbox_unrestricted()
-                or self.sandbox is not None
-                or inspect.iscoroutinefunction(fn)
-            ):
+            if not workflow.in_workflow() or workflow.unsafe.is_sandbox_unrestricted():
+                return await original(self, ctx, **kwargs)
+            if self.sandbox is not None:
+                # Locus's tool executor reports this to the model as the tool's
+                # error, as it does any exception a tool raises.
+                raise RuntimeError(
+                    f"Tool {self.name!r} is sandboxed. A sandbox starts a process, "
+                    "which Workflow code cannot do. Call the tool from an Activity "
+                    "and register that Activity with activity_as_tool."
+                )
+            if inspect.iscoroutinefunction(fn):
                 return await original(self, ctx, **kwargs)
 
             # Same name, docstring and signature, so Locus coerces and binds the

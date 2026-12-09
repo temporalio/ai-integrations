@@ -15,6 +15,7 @@ from temporalio.plugin import SimplePlugin
 from temporalio.worker import WorkflowRunner
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
+from ._external_hooks import refuse_external_hooks_in_workflows
 from ._model_activity import ModelActivities
 from ._payload_converter import LocusPayloadConverter
 from ._sync_tools import run_sync_tools_in_workflows
@@ -118,6 +119,7 @@ def _workflow_runner(runner: WorkflowRunner | None) -> WorkflowRunner:
         raise ValueError("No WorkflowRunner provided to the Locus plugin.")
     install_workflow_determinism()
     run_sync_tools_in_workflows()
+    refuse_external_hooks_in_workflows()
     if isinstance(runner, SandboxedWorkflowRunner):
         return dataclasses.replace(
             runner,

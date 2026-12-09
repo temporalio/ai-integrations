@@ -14,8 +14,10 @@ import pytest
 from locus.agent import Agent
 from locus.core.events import ModelChunkEvent
 from locus.core.messages import Message, Role, ToolCall
+from locus.hooks import ExternalHooks, HookCommand, HookConfig
 from locus.models.base import ModelResponse
 from locus.tools.context import ToolContext
+from locus.tools.decorator import tool
 from locus.tools.output import ToolOutput
 from pydantic import BaseModel
 
@@ -521,6 +523,86 @@ async def test_stateful_model_fails_the_run_before_it_is_called(
             types.append(cause.type)
         cause = cause.__cause__
     assert "LocusStatefulModel" in types
+    assert model.seen_options == []
+
+
+@tool(sandbox=True)
+def boxed(request: dict[str, Any]) -> str:
+    """Refund an order in a sandbox."""
+    del request
+    return "ran"
+
+
+@workflow.defn
+class SandboxedToolWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> list[str | None]:
+        agent = Agent(
+            model=TemporalModel("m", start_to_close_timeout=timedelta(seconds=30)),
+            tools=[boxed.model_copy(update={"name": "refund"})],
+        )
+        return [
+            getattr(event, "error", None)
+            async for event in agent.run(prompt)
+            if type(event).__name__ == "ToolCompleteEvent"
+        ]
+
+
+async def test_sandboxed_tool_is_refused_with_a_tool_error(client: Client) -> None:
+    client = _client(client, RefundModel())
+    task_queue = f"locus-{uuid.uuid4()}"
+    async with Worker(client, task_queue=task_queue, workflows=[SandboxedToolWorkflow]):
+        errors = await client.execute_workflow(
+            SandboxedToolWorkflow.run,
+            "hello",
+            id=f"sandboxed-{uuid.uuid4()}",
+            task_queue=task_queue,
+            execution_timeout=timedelta(seconds=20),
+        )
+    assert len(errors) == 1
+    error = errors[0] or ""
+    assert "is sandboxed" in error
+    assert "activity_as_tool" in error
+
+
+@workflow.defn
+class ExternalHooksWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        hooks = ExternalHooks(
+            HookConfig(
+                hooks={"PreToolUse": (HookCommand(type="command", target="true"),)}
+            )
+        )
+        agent = Agent(
+            model=TemporalModel("m", start_to_close_timeout=timedelta(seconds=30)),
+            hooks=[hooks],
+        )
+        return (await agent.arun(prompt)).message
+
+
+async def test_external_hooks_fail_the_run_before_the_model_is_called(
+    client: Client,
+) -> None:
+    model = RecordingModel()
+    client = _client(client, model)
+    task_queue = f"locus-{uuid.uuid4()}"
+    async with Worker(client, task_queue=task_queue, workflows=[ExternalHooksWorkflow]):
+        with pytest.raises(WorkflowFailureError) as raised:
+            await client.execute_workflow(
+                ExternalHooksWorkflow.run,
+                "hello",
+                id=f"external-hooks-{uuid.uuid4()}",
+                task_queue=task_queue,
+                execution_timeout=timedelta(seconds=20),
+            )
+    types = []
+    cause: BaseException | None = raised.value.cause
+    while cause is not None:
+        if isinstance(cause, ApplicationError):
+            types.append(cause.type)
+        cause = cause.__cause__
+    assert "LocusExternalHooks" in types
     assert model.seen_options == []
 
 
