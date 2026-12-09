@@ -1,6 +1,6 @@
 # Microsoft Agent Framework
 
-> Release stage: [Pre-release](https://docs.temporal.io/develop/dotnet/integrations/microsoft-agent-framework).
+> Release stage: [Public Preview](https://docs.temporal.io/develop/dotnet/integrations/microsoft-agent-framework).
 
 This Temporal [Plugin](https://docs.temporal.io/develop/plugins-guide) runs [Microsoft Agent Framework](https://github.com/microsoft/agent-framework) agents inside Temporal Workflows. You write the Workflow, build the agent in it with Agent Framework and Microsoft.Extensions.AI types, and call `RunAsync`. Every model call, every MCP call and every tool you opt in runs as a Temporal Activity, so a worker crash, a provider outage or a week-long approval wait does not lose the run. The provider client and its credentials live on the worker; Workflow code passes a model name.
 
@@ -9,7 +9,7 @@ The package targets `net10.0` and is tested on .NET 10 and .NET 11. It requires 
 ## Installation
 
 ```sh
-dotnet add package Temporalio.Extensions.MicrosoftAgentFramework --prerelease
+dotnet add package Temporalio.Extensions.MicrosoftAgentFramework
 dotnet add package Microsoft.Extensions.AI.OpenAI
 ```
 
