@@ -525,23 +525,25 @@ def wrap_execute_activity(
                     cached.get(f"{key}:types"),
                 )
 
-        arg_types: list[Any] = []
-        values = known.encode({"args": args, "kwargs": kwargs}, [], arg_types)
-        input = ActivityInput(
-            args=tuple(values["args"]),
-            kwargs=values["kwargs"],
-            langgraph_config=langgraph_config,
-            value_types=arg_types or None,
-        )
-        # Compute a dynamic activity summary (if configured) on the schedule
-        # path only; a cache hit above returns before reaching here, so no
-        # activity is scheduled and no summary is needed.
-        call_kwargs = dict(execute_activity_kwargs)
-        if summary_fn is not None:
-            summary = summary_fn(args, kwargs)
-            if summary:
-                call_kwargs["summary"] = summary
+        # A failure from here on, in encoding the input or in summary_fn too,
+        # gives the call's place back, as a failed Activity does.
         try:
+            arg_types: list[Any] = []
+            values = known.encode({"args": args, "kwargs": kwargs}, [], arg_types)
+            input = ActivityInput(
+                args=tuple(values["args"]),
+                kwargs=values["kwargs"],
+                langgraph_config=langgraph_config,
+                value_types=arg_types or None,
+            )
+            # Compute a dynamic activity summary (if configured) on the schedule
+            # path only; a cache hit above returns before reaching here, so no
+            # activity is scheduled and no summary is needed.
+            call_kwargs = dict(execute_activity_kwargs)
+            if summary_fn is not None:
+                summary = summary_fn(args, kwargs)
+                if summary:
+                    call_kwargs["summary"] = summary
             output = await workflow.execute_activity(afunc, input, **call_kwargs)
             if output.langgraph_interrupts is not None:
                 raise GraphInterrupt(output.langgraph_interrupts)

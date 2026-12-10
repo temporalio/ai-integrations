@@ -373,10 +373,22 @@ def _reclaim(keys: list[str]) -> None:
 
 
 def _restart(keys: list[str]) -> None:
-    """Count the calls under ``keys`` from their first place again."""
+    """Count the calls under ``keys`` from their first place again.
+
+    The places they still hold count as given back, so an enclosing
+    invocation that fails later gives each place back once (see
+    :func:`invocation_scope`).
+    """
     run = _counting_run()
     if run is None:
         return
+    returned = _returned.get()
+    if returned is not None:
+        for key in dict.fromkeys(keys):
+            base, sep, n = key.rpartition("#")
+            base, place = (base, int(n)) if sep else (key, 0)
+            if place not in run.free.get(base, ()):
+                returned.append(key)
     for key in keys:
         base, sep, _ = key.rpartition("#")
         base = base if sep else key

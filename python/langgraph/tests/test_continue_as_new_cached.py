@@ -9,11 +9,14 @@ import operator
 import os
 import subprocess
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
 from numbers import Number
+from types import SimpleNamespace
 from typing import Annotated, Any
 from uuid import uuid4
 
@@ -37,6 +40,7 @@ from temporalio import workflow
 from temporalio.client import Client
 from temporalio.common import RetryPolicy
 from temporalio.langgraph import LangGraphPlugin, cache, graph
+from temporalio.langgraph._activity import ActivityOutput, wrap_execute_activity
 from temporalio.langgraph._task_cache import (
     _RUN_CACHE,
     _RunCache,
@@ -578,6 +582,75 @@ def test_repeated_calls_get_their_own_keys():
         loop.run_until_complete(_occurrence_keys())
     finally:
         loop.close()
+
+
+@contextmanager
+def _in_task(namespace: str) -> Generator[None, None, None]:
+    """Run the block as the LangGraph task with checkpoint namespace ``namespace``."""
+    token = var_child_runnable_config.set(
+        RunnableConfig(metadata={"langgraph_checkpoint_ns": namespace})
+    )
+    try:
+        yield
+    finally:
+        var_child_runnable_config.reset(token)
+
+
+async def _keys_after_retry_in_failed_invocation() -> list[str]:
+    key = cache_key("task", ("job-42",), {})
+    _new_run()
+    with pytest.raises(ValueError), invocation_scope("entry"):
+        with pytest.raises(ValueError), _in_task("task:1"), call_scope("task"):
+            occurrence_key(key)
+            occurrence_key(key)
+            raise ValueError
+        with _in_task("task:2"), call_scope("task"):
+            occurrence_key(key)
+        raise ValueError
+    with invocation_scope("entry"), call_scope("task"):
+        return [occurrence_key(key) for _ in range(2)]
+
+
+def test_retried_task_gives_its_places_back_once():
+    """An invocation that fails after retrying a task gives each place back once.
+
+    The retry makes the failed attempt's calls under the same keys. Given
+    back twice, a place would go to both identical calls of the next
+    invocation, and one result would replace the other.
+    """
+    first, second = asyncio.run(_keys_after_retry_in_failed_invocation())
+    assert first != second
+
+
+def test_failed_summary_gives_its_place_back(monkeypatch: pytest.MonkeyPatch):
+    """A summary_fn that raises gives the call's place back, as a failed Activity does.
+
+    The retry then caches its result under the call's own key, where the
+    next run's first identical call looks for it.
+    """
+    summaries: list[str | None] = [None, "job"]
+
+    def summary_fn(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str | None:  # pyright: ignore[reportUnusedParameter]
+        summary = summaries.pop(0)
+        if summary is None:
+            raise ValueError("no summary")
+        return summary
+
+    async def execute_activity(*args: Any, **kwargs: Any) -> ActivityOutput:  # pyright: ignore[reportUnusedParameter]
+        return ActivityOutput(result="done")
+
+    monkeypatch.setattr(workflow, "info", lambda: SimpleNamespace(run_id="run"))
+    monkeypatch.setattr(workflow, "execute_activity", execute_activity)
+    call = wrap_execute_activity(execute_activity, "task", summary_fn)
+
+    async def run() -> dict[str, Any]:
+        _new_run()
+        with pytest.raises(ValueError):
+            await call("job-42")
+        assert await call("job-42") == "done"
+        return get_task_cache()
+
+    assert asyncio.run(run()) == {cache_key("task", ("job-42",), {}): "done"}
 
 
 async def _wrapped_scope(injected: frozenset[str], **kwargs: Any) -> str:
