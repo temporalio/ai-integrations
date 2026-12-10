@@ -73,6 +73,7 @@ from temporalio import activity, workflow
 from temporalio.api.common.v1 import Payload
 from temporalio.api.enums.v1 import EventType
 from temporalio.client import Client, WorkflowFailureError, WorkflowHandle
+from temporalio.common import RetryPolicy
 from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
 from temporalio.converter import (
     ActivitySerializationContext,
@@ -81,6 +82,7 @@ from temporalio.converter import (
     SerializationContext,
     WithSerializationContext,
 )
+from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.openai_agents import (
     ModelActivityParameters,
     OpenAIAgentsPlugin,
@@ -1308,14 +1310,20 @@ class LargeDeltaStreamingModel(StreamingTestModel):
     ) -> AsyncIterator[TResponseStreamEvent]:
         self.calls += 1
         for seq in range(self.delta_count):
-            yield ResponseTextDeltaEvent(
-                content_index=0,
-                delta=self.chunk,
-                item_id="item1",
-                output_index=0,
-                sequence_number=seq,
-                type="response.output_text.delta",
-                logprobs=[],
+            # Include a 16-char obfuscation field matching real OpenAI Responses
+            # deltas (retained via extra="allow"), pushing the uncompacted
+            # 13,000-delta list to ~2.39 MB (above Temporal's 2 MiB limit).
+            yield ResponseTextDeltaEvent.model_validate(
+                {
+                    "content_index": 0,
+                    "delta": self.chunk,
+                    "item_id": "item1",
+                    "output_index": 0,
+                    "sequence_number": seq,
+                    "type": "response.output_text.delta",
+                    "logprobs": [],
+                    "obfuscation": "0123456789abcdef",
+                }
             )
             if self.pause_every and (seq + 1) % self.pause_every == 0:
                 await asyncio.sleep(0.06)
@@ -1496,9 +1504,37 @@ class IncompleteStreamingModel(StreamingTestModel):
 
 @pytest.mark.asyncio
 async def test_streaming_return_terminal_events_only_large_answer(client: Client):
-    """With streaming_return_terminal_events_only=True, a 13,000-delta (78 KB)
-    answer that exceeds Temporal's 2 MiB activity limit uncompacted completes
-    in one attempt while still publishing every raw delta live to the topic."""
+    """A 13,000-delta (78 KB) stream with OpenAI's obfuscation field exceeds
+    Temporal's 2 MiB activity result limit in default mode (PayloadsTooLarge),
+    but completes in one attempt with streaming_return_terminal_events_only=True
+    while still publishing every raw delta live to the topic."""
+    default_model = LargeDeltaStreamingModel(delta_count=13_000, chunk="tokens")
+    async with AgentEnvironment(
+        model=default_model,
+        model_params=ModelActivityParameters(
+            start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=RetryPolicy(maximum_attempts=1),
+            streaming_topic="events",
+            streaming_batch_interval=timedelta(milliseconds=50),
+        ),
+    ) as env:
+        default_client = env.applied_on_client(client)
+        async with new_worker(
+            default_client, StreamingOpenAIWorkflow, max_cached_workflows=0
+        ) as worker:
+            with pytest.raises(WorkflowFailureError) as exc_info:
+                await default_client.execute_workflow(
+                    StreamingOpenAIWorkflow.run,
+                    "Write a long answer",
+                    id=f"openai-streaming-default-large-{uuid.uuid4()}",
+                    task_queue=worker.task_queue,
+                    execution_timeout=timedelta(seconds=30),
+                )
+    assert default_model.calls == 1
+    assert isinstance(exc_info.value.cause, ActivityError)
+    assert isinstance(exc_info.value.cause.cause, ApplicationError)
+    assert exc_info.value.cause.cause.type == "PayloadsTooLarge"
+
     model = LargeDeltaStreamingModel(delta_count=13_000, chunk="tokens")
     async with AgentEnvironment(
         model=model,
@@ -1509,13 +1545,13 @@ async def test_streaming_return_terminal_events_only_large_answer(client: Client
             streaming_return_terminal_events_only=True,
         ),
     ) as env:
-        client = env.applied_on_client(client)
+        compact_client = env.applied_on_client(client)
         workflow_id = f"openai-streaming-compact-large-{uuid.uuid4()}"
 
         async with new_worker(
-            client, StreamingOpenAIWorkflow, max_cached_workflows=0
+            compact_client, StreamingOpenAIWorkflow, max_cached_workflows=0
         ) as worker:
-            handle = await client.start_workflow(
+            handle = await compact_client.start_workflow(
                 StreamingOpenAIWorkflow.run,
                 "Write a long answer",
                 id=workflow_id,
@@ -1523,7 +1559,7 @@ async def test_streaming_return_terminal_events_only_large_answer(client: Client
                 execution_timeout=timedelta(seconds=30),
             )
 
-            stream = WorkflowStreamClient.create(client, workflow_id)
+            stream = WorkflowStreamClient.create(compact_client, workflow_id)
             published: list[TResponseStreamEvent] = []
 
             async def collect_events() -> None:
