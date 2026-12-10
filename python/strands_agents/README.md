@@ -122,7 +122,7 @@ Before its first invocation in a workflow, each `TemporalAgent` reads the worker
 
 If you scaled `compression_threshold` by the model's window divided by 200,000 to work around the missing limit, remove that scaling: the threshold now applies to the model's own window.
 
-The adapter supports plain-text summarization through the model activity. New Workflows report `server_side_summary=False` for models that advertise provider-native summarization. Existing histories replay with their previous capability settings.
+The adapter supports plain-text summarization through the model activity. New Workflows report `server_side_summary=False` for models that advertise provider-native summarization. The Workflow patch preserves the earlier capability lookup for existing histories.
 
 `ContextInjector` with Strands 1.65.0 or later uses temporary messages when the worker model supports them. Injected context stays available to the model through a tool call in the same user turn. The config activity only reports capabilities when the Workflow requests them. Runs that recorded config without capabilities keep using Strands' plain-text fallback, including when an upgraded Activity Worker handles a request from older Workflow code. When Strands sends a cache hint for changing content at the end of a message, the model activity passes it to the provider so it can place the cache point before that content.
 
@@ -130,7 +130,12 @@ Calls carrying injected blocks use the `strands_invoke_model_with_injected_conte
 
 If a model loses temporary-message support, restore a compatible Activity Worker for the same model name and Task Queue so pending retries can succeed. Existing runs keep their recorded capability. To retire it, cancel the affected run and start a fresh Workflow using the replacement model. Set a `schedule_to_close_timeout` or a finite `retry_policy.maximum_attempts` to bound retries for new model calls.
 
-Upgrading from Strands versions before 1.65.0 can break replay for in-flight `ContextInjector` runs. Starting in 1.65.0, Strands stores injected text on the user message and can skip the render callback when the model call is retried. If the callback scheduled an Activity on a retry that is already in history, replay requires the original Strands version. Let affected runs finish on their original Workers before upgrading, or use [Worker Versioning](https://docs.temporal.io/worker-versioning) to keep them on the original deployment. The callback change comes from [Strands 1.65.0](https://strandsagents.com/changelog/sdk/python-v1.65.0/).
+Upgrading to [Strands 1.65.0](https://strandsagents.com/changelog/sdk/python-v1.65.0/) from an earlier Strands version can break replay for in-flight Workflows.
+
+- `ContextInjector` now stores injected text on the user message and can skip the render callback when a model call is retried. Replay can fail if the callback scheduled an Activity on a retry or if the Workflow schedules commands based on the changed message contents.
+- Context summarization can replace more of the conversation. When an earlier history has no recorded capabilities or summarization patch marker, the adapter can infer `server_side_summary` from the new Strands model table. If Strands selects server-side summarization, it can replace messages earlier in the conversation that were outside the summarization threshold. A Workflow that schedules Activities or timers based on the compacted `agent.messages` can fail replay.
+
+Let affected runs finish on their original Workers before upgrading, or pin them to the deployment running the original Strands version with [Worker Versioning](https://docs.temporal.io/worker-versioning#pinned-workflows).
 
 A worker model that keeps the conversation server-side, such as `OpenAIResponsesModel(stateful=True)`, works as it does natively: each model call gets the agent's model state, such as the last response id, and the agent clears its messages after each turn. As in Strands, such an agent cannot use a `conversation_manager` or `context_manager`; because `TemporalAgent` learns that the model is stateful when it reads the config, it raises `ValueError` at the agent's first invocation instead of at construction. Remove the manager from those agents.
 
