@@ -5,7 +5,7 @@ import inspect
 import logging
 import time
 from collections.abc import AsyncIterable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import timedelta
 from typing import Any
 from uuid import uuid4
@@ -14,6 +14,7 @@ import pytest
 import strands._async
 from strands import Agent, tool
 from strands.agent.conversation_manager import SlidingWindowConversationManager
+from strands.models import ModelInfo
 from strands.multiagent import Swarm
 from strands.multiagent.graph import Graph
 from strands.types.content import Messages
@@ -247,6 +248,17 @@ class ConfiguredMockModel(MockModel):
     def get_config(self) -> dict[str, Any]:
         return {"model_id": "mock-1", "context_window_limit": 1000, "api_key": "k"}
 
+    @property
+    def model_info(self) -> ModelInfo:
+        info = super().model_info
+        capabilities: dict[str, Any] = {
+            "prompt_caching": "auto",
+            "forced_tool_choice": False,
+        }
+        if hasattr(info.capabilities, "server_side_summary"):
+            capabilities["server_side_summary"] = False
+        return replace(info, capabilities=replace(info.capabilities, **capabilities))
+
 
 @workflow.defn
 class ModelConfigWorkflow:
@@ -295,11 +307,12 @@ class ModelConfigWorkflow:
             ],
             "context_window_limit": agent.model.context_window_limit,
             "config": agent.model.get_config(),
+            "capabilities": asdict(agent.model.model_info.capabilities),
         }
 
 
 async def test_model_config_reaches_workflow(client: Client):
-    """Workflow code sees the worker model's id and context window limit."""
+    """Workflow code sees the Worker model's public metadata."""
     task_queue = f"test_model_config_reaches_workflow-{uuid4()}"
     # One spare response, so a duplicate that wrongly runs fails the asserts.
     plugin = StrandsPlugin(
@@ -330,6 +343,7 @@ async def test_model_config_reaches_workflow(client: Client):
             "prompts": ["Hello"],
             "context_window_limit": 1000,
             "config": {"model_id": "mock-1", "context_window_limit": 1000},
+            "capabilities": asdict(ConfiguredMockModel([]).model_info.capabilities),
         }
 
     history = await handle.fetch_history()

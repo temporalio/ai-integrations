@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 
-from strands.models import Model, ModelInfo
+from strands.models import Model, ModelCapabilities, ModelInfo
 from strands.types.content import Messages, SystemContentBlock
 from strands.types.exceptions import ContextWindowOverflowException
 from strands.types.streaming import StreamEvent
@@ -25,6 +25,7 @@ from ._model_activity import (
     _ModelConfig,
     _ModelConfigInput,
     _StreamingInvokeModelInput,
+    _supports_temporary_messages,
 )
 
 
@@ -104,7 +105,7 @@ class TemporalModel(Model):
         self._config_loaded = False
         self._config_load: asyncio.Task[None] | None = None
         self._stateful = False
-        self._temporary_messages = False
+        self._capabilities: ModelCapabilities | None = None
 
     def update_config(self, **_model_config: Any) -> None:
         """No-op; the real model is configured worker-side via the plugin's factories."""
@@ -130,16 +131,10 @@ class TemporalModel(Model):
 
     @property
     def model_info(self) -> ModelInfo:
-        """Report temporary-message support so Strands can format injected context."""
+        """Use the Worker model's recorded capabilities to format model requests."""
         info = super().model_info
-        # Strands versions before 1.65 do not have this capability.
-        if self._temporary_messages and hasattr(
-            info.capabilities, "temporary_messages"
-        ):
-            capabilities: dict[str, Any] = {"temporary_messages": True}
-            return replace(
-                info, capabilities=replace(info.capabilities, **capabilities)
-            )
+        if self._capabilities is not None:
+            return replace(info, capabilities=self._capabilities)
         return info
 
     async def _load_config(self) -> None:
@@ -163,7 +158,9 @@ class TemporalModel(Model):
         try:
             result: _ModelConfig = await workflow.execute_activity_method(
                 ModelActivity.get_model_config,
-                _ModelConfigInput(model_name=self._model_name),
+                _ModelConfigInput(
+                    model_name=self._model_name, include_capabilities=True
+                ),
                 **options,
             )
         except BaseException:
@@ -174,7 +171,7 @@ class TemporalModel(Model):
         if result.context_window_limit is not None:
             self._config["context_window_limit"] = result.context_window_limit
         self._stateful = result.stateful
-        self._temporary_messages = result.temporary_messages
+        self._capabilities = result.capabilities
         self._config_loaded = True
 
     def structured_output(self, *_args: Any, **_kwargs: Any) -> Any:
@@ -205,9 +202,9 @@ class TemporalModel(Model):
         model_state: dict[str, Any] | None = kwargs.get("model_state")
         sent_state = dict(model_state or {}) if self._stateful else None
         # Only Workers with the capability check register the injected-context Activity.
-        has_injected_context = self._temporary_messages and _has_injected_context(
-            messages
-        )
+        has_injected_context = _supports_temporary_messages(
+            self._capabilities
+        ) and _has_injected_context(messages)
         try:
             if self._streaming_topic is not None or has_injected_context:
                 streaming_input = _StreamingInvokeModelInput(

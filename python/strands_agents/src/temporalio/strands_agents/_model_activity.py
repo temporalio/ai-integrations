@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
-from strands.models import Model
+from strands.models import Model, ModelCapabilities
 from strands.types.content import Messages
 from strands.types.streaming import StreamEvent
 
@@ -67,6 +67,9 @@ class _StreamingInvokeModelInput(_InvokeModelInput):
 @dataclass
 class _ModelConfigInput:
     model_name: str | None
+    # Old Workflows send only the name. Their histories must keep using the
+    # capabilities inferred by the Workflow adapter, even on upgraded Workers.
+    include_capabilities: bool = False
 
 
 @dataclass
@@ -80,7 +83,7 @@ class _ModelConfig:
     model_id: str | None = None
     context_window_limit: int | None = None
     stateful: bool = False
-    temporary_messages: bool = False
+    capabilities: ModelCapabilities | None = None
 
 
 class ModelActivity:
@@ -137,7 +140,9 @@ class ModelActivity:
             model_id=model_id if isinstance(model_id, str) else None,
             context_window_limit=limit if isinstance(limit, int) else None,
             stateful=bool(model.stateful),
-            temporary_messages=_supports_temporary_messages(model),
+            capabilities=model.model_info.capabilities
+            if input.include_capabilities
+            else None,
         )
 
     @activity.defn
@@ -275,9 +280,9 @@ def _topic_payload(event: StreamEvent, converter: PayloadConverter) -> Payload:
         return converter.to_payload(blanked)
 
 
-def _supports_temporary_messages(model: Model) -> bool:
+def _supports_temporary_messages(capabilities: ModelCapabilities | None) -> bool:
     # Strands versions before 1.65 do not have this capability.
-    return bool(getattr(model.model_info.capabilities, "temporary_messages", False))
+    return getattr(capabilities, "temporary_messages", False) is True
 
 
 def _has_injected_context(messages: Messages) -> bool:
@@ -290,7 +295,9 @@ def _stream(
     model: Model, input: _InvokeModelInput, model_state: dict[str, Any] | None = None
 ) -> AsyncIterable[StreamEvent]:
     messages: Messages = decode_messages(input.messages)
-    if _has_injected_context(messages) and not _supports_temporary_messages(model):
+    if _has_injected_context(messages) and not _supports_temporary_messages(
+        model.model_info.capabilities
+    ):
         raise ApplicationError(
             f"Worker model {input.model_name or 'default'!r} does not support temporary "
             "messages, but the Workflow sent injected context. Run this Activity on "

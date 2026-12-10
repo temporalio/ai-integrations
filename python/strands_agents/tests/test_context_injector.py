@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterable
 from copy import deepcopy
 from dataclasses import replace
@@ -15,10 +16,13 @@ from strands.vended_plugins.context_injector import ContextInjector
 from temporalio import workflow
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.common import RetryPolicy
+from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
+from temporalio.converter import DataConverter
 from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.strands_agents import StrandsPlugin, TemporalAgent
-from temporalio.strands_agents._model_activity import ModelActivity
-from temporalio.worker import Worker
+from temporalio.strands_agents._model_activity import ModelActivity, _ModelConfigInput
+from temporalio.worker import Replayer, Worker
+from tests.common import get_activities, load_history
 from tests.mock_model import MockModel
 
 _CONTEXT = "Today is December 9."
@@ -72,6 +76,10 @@ class RecordingModel(MockModel):
 
 @workflow.defn
 class ContextInjectorWorkflow:
+    @workflow.init
+    def __init__(self, streaming: bool) -> None:
+        self.stream = WorkflowStream() if streaming else None
+
     @workflow.run
     async def run(self, streaming: bool) -> None:
         agent = TemporalAgent(
@@ -126,8 +134,31 @@ async def test_context_injector_matches_plain_strands(
         workflows=[ContextInjectorWorkflow],
         plugins=[plugin],
     ):
-        await client.execute_workflow(
+        handle = await client.start_workflow(
             ContextInjectorWorkflow.run, streaming, id=task_queue, task_queue=task_queue
+        )
+        await handle.result()
+        if streaming:
+            stream = WorkflowStreamClient.create(client, handle.id)
+            async with asyncio.timeout(10):
+                events = [
+                    item.data
+                    async for item in stream.subscribe(
+                        "events", result_type=StreamEvent
+                    )
+                ]
+            assert [
+                event["messageStop"].get("stopReason")
+                for event in events
+                if "messageStop" in event
+            ] == ["tool_use", "end_turn", "end_turn"]
+
+    if temporary_messages:
+        assert (
+            get_activities(await handle.fetch_history()).count(
+                "strands_invoke_model_with_injected_context"
+            )
+            == 3
         )
 
     assert worker_model.calls == native_model.calls
@@ -148,6 +179,30 @@ async def test_context_injector_matches_plain_strands(
             )
     else:
         assert [first[1], after_tool[1], second_turn[1]] == [1, None, 1]
+
+
+async def test_replay_pre_capability_context_injector() -> None:
+    # Recorded with the pre-change adapter and Strands 1.63.0.
+    history = load_history("legacy_context_injector")
+    await Replayer(
+        workflows=[ContextInjectorWorkflow],
+        plugins=[StrandsPlugin(models={"recording": lambda: RecordingModel(False)})],
+    ).replay_workflow(history)
+
+
+@_REQUIRES_TEMPORARY_MESSAGES
+async def test_legacy_workflow_request_does_not_record_capabilities() -> None:
+    converter = DataConverter.default
+    payloads = await converter.encode([{"model_name": "recording"}])
+    (request,) = await converter.decode(payloads, [_ModelConfigInput])
+    config = ModelActivity({"recording": lambda: RecordingModel(True)})
+
+    assert (await config.get_model_config(request)).capabilities is None
+    assert (
+        await config.get_model_config(
+            _ModelConfigInput(model_name="recording", include_capabilities=True)
+        )
+    ).capabilities == RecordingModel(True).model_info.capabilities
 
 
 @_REQUIRES_TEMPORARY_MESSAGES
