@@ -39,6 +39,9 @@ from temporalio import workflow
 # a cache, no other Workflow and no Replayer's instance of the same run sees
 # it, and it is freed with the instance.
 _RUN_CACHE = "_temporal_langgraph_task_cache"
+# The configurable key that marks the runs of a graph compiled with
+# checkpointer=False (see track_reruns() in _workflow.py).
+NO_CHECKPOINTER = "__temporal_langgraph_no_checkpointer"
 
 
 class _RunCache:
@@ -62,16 +65,21 @@ class _RunCache:
         # task call that then failed (see call_scope()). Not part of the
         # cache either.
         self.stale: set[str] = set()
+        # The keys whose places calls in a graph compiled with
+        # checkpointer=False took last (see occurrence_key()). Not part of
+        # the cache either.
+        self.rerun: set[str] = set()
         # Per scope whose last call failed or was interrupted: the LangGraph
-        # task that call ran as, the keys the calls made in it took, those of
-        # earlier attempts resumed from the checkpoint included, and whether
-        # it failed (see call_scope()). Not part of the cache either.
+        # task that call ran as, the keys the calls made in it took that a
+        # checkpoint can restore, those of earlier attempts resumed from the
+        # checkpoint included, and whether it failed (see call_scope()). Not
+        # part of the cache either.
         self.failed: dict[str, tuple[str | None, list[str], bool]] = {}
         # Per LangGraph task of an entrypoint invocation that failed, was
         # cancelled or was interrupted: its place in the enclosing scope if it
-        # is nested, and the places its finished calls held, which it gave
-        # back unless it was interrupted (see invocation_scope()). Not part of
-        # the cache either.
+        # is nested, and the places its finished calls held that a checkpoint
+        # can restore, which it gave back unless it was interrupted (see
+        # invocation_scope()). Not part of the cache either.
         self.failed_invocations: dict[str, tuple[str | None, list[str]]] = {}
 
 
@@ -147,7 +155,10 @@ def occurrence_key(key: str) -> str:
     it does not find an earlier call's result and runs again, while the same
     calls made in the same order after continue-as-new find theirs. A call
     takes the first place that a failed or interrupted call gave back (see
-    :func:`release`).
+    :func:`release`). A call made in a graph compiled with
+    ``checkpointer=False`` is noted, since LangGraph makes it again when it
+    resumes the node, task or entrypoint that ran the graph (see
+    :func:`call_scope`).
     """
     scope = _scope.get()
     base = f"{key}@{scope}" if scope else key
@@ -161,6 +172,11 @@ def occurrence_key(key: str) -> str:
         n = uses.get(base, 0)
         uses[base] = n + 1
     key = base if n == 0 else f"{base}#{n}"
+    config = var_child_runnable_config.get() or {}
+    if (config.get("configurable") or {}).get(NO_CHECKPOINTER):
+        run.rerun.add(key)
+    else:
+        run.rerun.discard(key)
     taken = _taken.get()
     if taken is not None:
         taken.append(key)
@@ -214,7 +230,10 @@ def invocation_scope(
     made again, so they keep or take back their places and their results for
     the next run, and the call that failed takes the place it gave back. If
     the resumed attempt fails, the restored calls still count as the
-    invocation's own.
+    invocation's own. Calls made in a graph compiled with
+    ``checkpointer=False`` are not restored, since LangGraph runs that graph
+    again: they give their places back when the invocation fails or is
+    interrupted, so the graph makes them again under the same keys.
 
     An entrypoint invoked inside another invocation, or inside a
     workflow-side node or task, is tracked the same way, so a failure the
@@ -254,12 +273,14 @@ def invocation_scope(
         # A place given back may have been taken again since, by this
         # invocation or another, so only the places still held count.
         held = list((Counter(taken) - Counter(returned)).elements())
+        rerun = set(_reruns(held))
         if _abandoned(err):
             _retire(taken)
-            for taken_key in held:
+        for taken_key in held:
+            if _abandoned(err) or taken_key in rerun:
                 release(taken_key)
         if failed is not None and task is not None:
-            failed[task] = (key, held)
+            failed[task] = (key, [k for k in held if k not in rerun])
         if key is not None:
             release(key)
         raise
@@ -296,10 +317,14 @@ def call_scope(
     calls keep their places: one LangGraph restores from the checkpoint is
     not made again and keeps its result for the next run, and the one that
     failed takes the place it gave back. If the resumed attempt fails, the
-    restored calls still count as the call's own. When a failed call is
-    called again as another task, such as by a retry, its calls count from
-    the first place again, so they are made under the same keys, run again
-    and replace their results.
+    restored calls still count as the call's own. Calls made in a graph
+    compiled with ``checkpointer=False`` are not restored, since LangGraph
+    runs that graph again from its start: when the block fails or is
+    interrupted, they give back the places they still hold, so the graph
+    makes them again under the same keys. When a failed call is called
+    again as another task, such as by a retry, its calls count from the
+    first place again, so they are made under the same keys, run again and
+    replace their results.
     """
     key = occurrence_key(_scope_key(name, args, kwargs or {}))
     scope = sha256(key.encode()).hexdigest()[:16]
@@ -321,8 +346,12 @@ def call_scope(
     except BaseException as err:
         if _abandoned(err):
             _retire(taken)
+        rerun = _reruns(taken)
+        _give_back(rerun)
         if failed is not None:
-            failed[scope] = (task, taken, _abandoned(err))
+            made_again = set(rerun)
+            restorable = [k for k in taken if k not in made_again]
+            failed[scope] = (task, restorable, _abandoned(err))
         release(key)
         raise
     finally:
@@ -394,6 +423,31 @@ def _restart(keys: list[str]) -> None:
         base = base if sep else key
         run.uses.pop(base, None)
         run.free.pop(base, None)
+
+
+def _reruns(keys: list[str]) -> list[str]:
+    """Return the keys among ``keys`` of calls that LangGraph makes again on resume.
+
+    Those calls were made in a graph compiled with ``checkpointer=False``,
+    which LangGraph runs again from its start when it resumes the node, task
+    or entrypoint that ran it, so it restores none of them.
+    """
+    run = _counting_run()
+    if run is None:
+        return []
+    return [key for key in dict.fromkeys(keys) if key in run.rerun]
+
+
+def _give_back(keys: list[str]) -> None:
+    """Give back the places that the calls under ``keys`` still hold."""
+    run = _counting_run()
+    if run is None:
+        return
+    for key in keys:
+        base, sep, n = key.rpartition("#")
+        base, place = (base, int(n)) if sep else (key, 0)
+        if place < run.uses.get(base, 0) and place not in run.free.get(base, ()):
+            release(key)
 
 
 def task_id(func: Any) -> str:

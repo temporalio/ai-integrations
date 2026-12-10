@@ -27,13 +27,17 @@ from langchain_core.runnables.config import var_child_runnable_config
 from langgraph._internal._runnable import (  # pyright: ignore[reportMissingTypeStubs]
     RunnableCallable,
 )
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphInterrupt
+from langgraph.func import (  # pyright: ignore[reportMissingTypeStubs]
+    entrypoint as lg_entrypoint,
+)
 from langgraph.graph import (  # pyright: ignore[reportMissingTypeStubs]
     END,
     START,
     StateGraph,
 )
-from langgraph.types import Command, Send
+from langgraph.types import Command, Send, interrupt
 from typing_extensions import TypedDict
 
 from temporalio import workflow
@@ -41,6 +45,7 @@ from temporalio.client import Client
 from temporalio.common import RetryPolicy
 from temporalio.langgraph import LangGraphPlugin, cache, graph
 from temporalio.langgraph._activity import ActivityOutput, wrap_execute_activity
+from temporalio.langgraph._interceptor import _workflow_graphs
 from temporalio.langgraph._task_cache import (
     _RUN_CACHE,
     _RunCache,
@@ -54,7 +59,11 @@ from temporalio.langgraph._task_cache import (
     release,
     set_task_cache,
 )
-from temporalio.langgraph._workflow import scope_router, wrap_workflow
+from temporalio.langgraph._workflow import (
+    scope_router,
+    track_invocations,
+    wrap_workflow,
+)
 from temporalio.worker import Worker
 
 # Track execution counts to verify caching
@@ -651,6 +660,112 @@ def test_failed_summary_gives_its_place_back(monkeypatch: pytest.MonkeyPatch):
         return get_task_cache()
 
     assert asyncio.run(run()) == {cache_key("task", ("job-42",), {}): "done"}
+
+
+def _subgraph_after_resume(
+    monkeypatch: pytest.MonkeyPatch,
+    checkpointer: bool | None,
+    caller: str,
+    stop: str,
+) -> tuple[Any, Any, int]:
+    """Run a subgraph in a node or entrypoint that then stops once, and resume it.
+
+    The caller runs ``graph("child")`` compiled with ``checkpointer`` and
+    then fails or is interrupted once, and LangGraph resumes it from its
+    checkpoint as the same task. A new run then gets the cache and makes the
+    same calls. Return the resumed result, the new run's result and the
+    number of Activities the new run executed.
+    """
+    executed: list[dict[str, int]] = []
+
+    async def execute_activity(*args: Any, **kwargs: Any) -> ActivityOutput:  # pyright: ignore[reportUnusedParameter]
+        executed.append({"value": len(executed) + 1})
+        return ActivityOutput(result=executed[-1])
+
+    monkeypatch.setattr(workflow, "info", lambda: SimpleNamespace(run_id="run"))
+    monkeypatch.setattr(workflow, "execute_activity", execute_activity)
+    fetch = wrap_execute_activity(execute_activity, "graph-node:child.fetch")
+
+    async def fetch_node(state: State) -> dict[str, int]:
+        return await fetch(state)
+
+    child = StateGraph(State)
+    child.add_node("fetch", fetch_node)
+    child.add_edge(START, "fetch")
+    monkeypatch.setitem(_workflow_graphs, "run", {"child": child})
+    failures = [ValueError("failed after the subgraph")] if stop == "fail" else []
+    pauses = [stop == "interrupt"]
+
+    async def run_child(state: State) -> dict[str, int]:
+        result = await graph("child").compile(checkpointer=checkpointer).ainvoke(state)
+        if failures:
+            raise failures.pop()
+        if pauses[0]:
+            interrupt("continue?")
+        return result
+
+    if caller == "node":
+        parent = StateGraph(State)
+        parent.add_node("run_child", wrap_workflow("parent.run_child", run_child))
+        parent.add_edge(START, "run_child")
+        app: Any = parent.compile(checkpointer=InMemorySaver())
+    else:
+        app = lg_entrypoint(checkpointer=InMemorySaver())(run_child)
+        for node in app.nodes.values():
+            track_invocations(node.bound)
+
+    async def run() -> tuple[Any, Any, int]:
+        _new_run()
+        config = RunnableConfig(configurable={"thread_id": "1"})
+        if failures:
+            with pytest.raises(ValueError):
+                await app.ainvoke({"value": 0}, config)
+            resumed = await app.ainvoke(None, config)
+        else:
+            await app.ainvoke({"value": 0}, config)
+            resumed = await app.ainvoke(Command(resume="yes"), config)
+        pauses[0] = False
+        _new_run(get_task_cache())
+        before = len(executed)
+        config = RunnableConfig(configurable={"thread_id": "2"})
+        return resumed, await app.ainvoke({"value": 0}, config), len(executed) - before
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("stop", ["fail", "interrupt"])
+@pytest.mark.parametrize("caller", ["node", "entrypoint"])
+def test_rerun_subgraph_gives_its_places_back(
+    monkeypatch: pytest.MonkeyPatch, caller: str, stop: str
+):
+    """A subgraph compiled with checkpointer=False makes its calls again under their keys.
+
+    LangGraph runs it again when it resumes the node or entrypoint that ran
+    it. Its call replaces the result of the first attempt, so after
+    continue-as-new the call gets the result the resumed run returned and
+    no Activity runs.
+    """
+    resumed, again, ran = _subgraph_after_resume(monkeypatch, False, caller, stop)
+    assert resumed == {"value": 2}
+    assert again == resumed
+    assert ran == 0
+
+
+@pytest.mark.parametrize("stop", ["fail", "interrupt"])
+@pytest.mark.parametrize("caller", ["node", "entrypoint"])
+def test_restored_subgraph_keeps_its_places(
+    monkeypatch: pytest.MonkeyPatch, caller: str, stop: str
+):
+    """A subgraph that inherits the checkpointer keeps its calls' places.
+
+    LangGraph restores it when it resumes the node or entrypoint that ran
+    it, so it makes no call again, and after continue-as-new the call gets
+    the first attempt's result and no Activity runs.
+    """
+    resumed, again, ran = _subgraph_after_resume(monkeypatch, None, caller, stop)
+    assert resumed == {"value": 1}
+    assert again == resumed
+    assert ran == 0
 
 
 async def _wrapped_scope(injected: frozenset[str], **kwargs: Any) -> str:

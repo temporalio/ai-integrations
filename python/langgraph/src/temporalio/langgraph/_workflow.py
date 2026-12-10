@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import weakref
 from collections.abc import Awaitable
 from inspect import iscoroutinefunction
@@ -14,11 +15,17 @@ from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_core.runnables.config import var_child_runnable_config
 from langgraph._internal._constants import CONFIG_KEY_RUNTIME
 from langgraph._internal._runnable import RunnableCallable
+from langgraph.graph import StateGraph
+from langgraph.graph.state import CompiledStateGraph
 
 from temporalio import workflow
 from temporalio.contrib.workflow_streams._stream import _PUBLISH_SIGNAL
 from temporalio.langgraph._langgraph_config import refuse_idle_timeout
-from temporalio.langgraph._task_cache import call_scope, invocation_scope
+from temporalio.langgraph._task_cache import (
+    NO_CHECKPOINTER,
+    call_scope,
+    invocation_scope,
+)
 
 
 def wrap_workflow(
@@ -142,6 +149,31 @@ def track_invocations(runnable: RunnableCallable) -> None:
 
         runnable.afunc = atracked
     _tracked.add(runnable)
+
+
+def track_reruns(builder: StateGraph[Any, Any, Any, Any]) -> None:
+    """Mark the runs of a graph that ``builder`` compiles with ``checkpointer=False``.
+
+    LangGraph runs such a graph again from its start when it resumes the
+    node or task that ran it, so it restores none of the calls made in the
+    graph. The mark goes into the compiled graph's config, which LangGraph
+    gives to every run of the graph and to its nodes, so each call made in
+    a run is noted as one that LangGraph makes again (see
+    :func:`call_scope`). A graph that inherits the checkpointer of the graph
+    that runs it is resumed from its checkpoint, and is not marked.
+    """
+    compile_graph = builder.compile
+
+    @functools.wraps(compile_graph)
+    def compile_marked(
+        *args: Any, **kwargs: Any
+    ) -> CompiledStateGraph[Any, Any, Any, Any]:
+        compiled = compile_graph(*args, **kwargs)
+        if compiled.checkpointer is False:
+            return compiled.with_config(configurable={NO_CHECKPOINTER: True})
+        return compiled
+
+    setattr(builder, "compile", compile_marked)
 
 
 def _task_path(config: RunnableConfig) -> Any:

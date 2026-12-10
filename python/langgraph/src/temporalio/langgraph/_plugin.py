@@ -42,6 +42,7 @@ from temporalio.langgraph._task_cache import (
 from temporalio.langgraph._workflow import (
     scope_router,
     track_invocations,
+    track_reruns,
     wrap_workflow,
 )
 from temporalio.plugin import SimplePlugin
@@ -602,7 +603,9 @@ def graph(
 
     Each call returns a shallow copy of the graph with its own nodes, so
     ``compile()`` can add to it and set node defaults without changing the
-    registered graph.
+    registered graph. A graph compiled from it with ``checkpointer=False``
+    marks its runs, since LangGraph runs it again when it resumes the node
+    that ran it: the calls made in it then run again under their own keys.
 
     Args:
         name: Graph name as registered with LangGraphPlugin.
@@ -629,6 +632,7 @@ def graph(
     registered = graphs[name]
     builder = copy.copy(registered)
     builder.nodes = {key: copy.copy(node) for key, node in registered.nodes.items()}
+    track_reruns(builder)
     return builder
 
 
