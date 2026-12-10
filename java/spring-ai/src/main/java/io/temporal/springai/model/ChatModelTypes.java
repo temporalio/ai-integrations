@@ -143,7 +143,13 @@ public final class ChatModelTypes {
       public record Usage(
           @JsonProperty("prompt_tokens") Integer promptTokens,
           @JsonProperty("completion_tokens") Integer completionTokens,
-          @JsonProperty("total_tokens") Integer totalTokens) {}
+          @JsonProperty("total_tokens") Integer totalTokens,
+          @JsonProperty("cache_read_input_tokens") @Nullable Long cacheReadInputTokens,
+          @JsonProperty("cache_write_input_tokens") @Nullable Long cacheWriteInputTokens) {
+        public Usage(Integer promptTokens, Integer completionTokens, Integer totalTokens) {
+          this(promptTokens, completionTokens, totalTokens, null, null);
+        }
+      }
     }
   }
 

@@ -17,6 +17,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import traceback
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -32,6 +33,7 @@ CLI_DIGESTS = {
     "windows_arm64": "4665694b5eda0ebf786a12d256500d147e1a158d621e38e05d5d91ca3f190841",
 }
 TEST_ADDRESS = "TEMPORAL_TEST_ADDRESS"
+WINSOCK_FAILURE_MARKER = "TEMPORAL_TEST_WINSOCK_FAILURE"
 STARTUP_TIMEOUT = 30
 POLL_INTERVAL = 0.2
 _termination_signal = 0
@@ -52,7 +54,8 @@ def download_cli() -> Path:
     """Install just the verified executable into a per-user cache."""
     machine = platform.machine().lower()
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
-    target = f"{platform.system().lower()}_{arch}"
+    system = platform.system().lower()
+    target = f"{system}_{arch}"
     digest = CLI_DIGESTS.get(target)
     if digest is None:
         raise ValueError(
@@ -67,14 +70,19 @@ def download_cli() -> Path:
         return destination
 
     filename = f"temporal_cli_{CLI_VERSION}_{target}.tar.gz"
-    url = f"https://github.com/temporalio/cli/releases/download/v{CLI_VERSION}/{filename}"
+    url = (
+        f"https://temporal.download/cli/archive/v{CLI_VERSION}"
+        f"?platform={system}&arch={arch}&format=tar.gz"
+    )
+    # The CDN rejects the default Python-urllib user agent.
+    request = urllib.request.Request(url, headers={"User-Agent": "ai-integrations-test-launcher"})
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as directory:
         archive = Path(directory) / filename
         for attempt in range(1, 4):
             check_cancellation()
             try:
-                with urllib.request.urlopen(url, timeout=30) as response, archive.open("wb") as output:
+                with urllib.request.urlopen(request, timeout=30) as response, archive.open("wb") as output:
                     while chunk := response.read(64 * 1024):
                         check_cancellation()
                         output.write(chunk)
@@ -162,9 +170,39 @@ def stop_tests(process: subprocess.Popen) -> None:
     process.wait()
 
 
-def run_tests(cli: Path, server: subprocess.Popen, address: str, command: list[str]) -> tuple[int, str | None]:
-    """Return the test status and any independently confirmed outage."""
+def pytest_exception_interact(call, report) -> None:
+    """Let a Windows pytest worker report Winsock exhaustion during socket-pair setup."""
+    marker = os.environ.get(WINSOCK_FAILURE_MARKER)
+    if not marker or report.when != "setup" or call.excinfo is None:
+        return
+    error = call.excinfo.value
+    if not isinstance(error, OSError) or getattr(error, "winerror", None) != 10055:
+        return
+    if any(
+        frame.f_globals.get("__name__") == "socket"
+        and frame.f_code.co_name in ("socketpair", "_fallback_socketpair")
+        for frame, _ in traceback.walk_tb(error.__traceback__)
+    ):
+        Path(marker).touch()
+
+
+def run_tests(
+    cli: Path, server: subprocess.Popen, address: str, command: list[str], retry_marker: Path,
+) -> tuple[int, str | None]:
+    """Return the test status and the reason to retry, if any."""
     env = {**os.environ, TEST_ADDRESS: address}
+    pytest_args_start = None
+    if sys.platform == "win32":
+        if Path(command[0]).stem.lower() == "pytest":
+            pytest_args_start = 1
+        elif command[1:3] == ["-m", "pytest"]:
+            pytest_args_start = 3
+    if pytest_args_start is not None:
+        # Load this file as a pytest plugin in the controller and every xdist worker.
+        module_path = Path(__file__).resolve()
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(module_path.parent), env.get("PYTHONPATH"))))
+        env[WINSOCK_FAILURE_MARKER] = str(retry_marker)
+        command = [*command[:pytest_args_start], "-p", module_path.stem, *command[pytest_args_start:]]
     with subprocess.Popen(command, env=env, start_new_session=os.name != "nt") as tests:
         try:
             while (status := tests.poll()) is None:
@@ -173,6 +211,8 @@ def run_tests(cli: Path, server: subprocess.Popen, address: str, command: list[s
                     return 1, f"Temporal dev server exited with status {server_status} during tests"
                 time.sleep(POLL_INTERVAL)
             check_cancellation()
+            if status == 1 and pytest_args_start is not None and retry_marker.exists():
+                return status, "Windows pytest socket-pair setup failed with WinError 10055"
             if status > 0 and status not in (130, 0xC000013A) and not server_healthy(cli, address):
                 time.sleep(1)
                 if not server_healthy(cli, address):
@@ -199,7 +239,7 @@ def test_attempt(cli: Path, host: str, flags: list[str], command: list[str], log
                 check_cancellation()
                 if server_ready:
                     print(f"Temporal dev server ready at {address} (PID {server.pid})", flush=True)
-                    return run_tests(cli, server, address, command)
+                    return run_tests(cli, server, address, command, log.with_suffix(".winsock"))
                 timed_out = server.poll() is None
                 reason = "readiness timed out" if timed_out else f"startup exited with status {server.returncode}"
             finally:
@@ -236,14 +276,14 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="temporal-test-") as directory:
         for attempt in (1, 2):
             log = Path(directory) / f"server-{attempt}.log"
-            status, outage = test_attempt(cli, host, flags, command, log)
+            status, retry_reason = test_attempt(cli, host, flags, command, log)
             check_cancellation()
             if status == 0:
                 return 0
-            if outage:
-                print(outage, file=sys.stderr, flush=True)
+            if retry_reason:
+                print(retry_reason, file=sys.stderr, flush=True)
             print(log.read_text(encoding="utf-8", errors="replace"), file=sys.stderr, end="", flush=True)
-            if not outage or attempt == 2:
+            if not retry_reason or attempt == 2:
                 return status if status >= 0 else 128 - status
             print("Retrying tests once with a fresh Temporal dev server.", file=sys.stderr, flush=True)
     raise AssertionError("unreachable")

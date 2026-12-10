@@ -1,15 +1,15 @@
 # Microsoft Agent Framework
 
-> Release stage: [Pre-release](https://docs.temporal.io/develop/dotnet/integrations/microsoft-agent-framework).
+> Release stage: [Public Preview](https://docs.temporal.io/develop/dotnet/integrations/microsoft-agent-framework).
 
 This Temporal [Plugin](https://docs.temporal.io/develop/plugins-guide) runs [Microsoft Agent Framework](https://github.com/microsoft/agent-framework) agents inside Temporal Workflows. You write the Workflow, build the agent in it with Agent Framework and Microsoft.Extensions.AI types, and call `RunAsync`. Every model call, every MCP call and every tool you opt in runs as a Temporal Activity, so a worker crash, a provider outage or a week-long approval wait does not lose the run. The provider client and its credentials live on the worker; Workflow code passes a model name.
 
-The package targets `net8.0`, so it runs on .NET 8, 9 and 10 (the test suite runs on .NET 8 and .NET 10), and needs `Temporalio` 1.20.0 or later and `Microsoft.Agents.AI` from 1.26.0 up to, and not including, 2.0.0. The plugin calls the provider context constructors that package marks experimental (`MAAI001`), so it checks for them when it is constructed and fails with `MicrosoftAgentFrameworkConfigurationError` naming the tested version, 1.26.0, if a release has changed them; this repository's nightly build runs the suite against the newest release. `net8.0` is the oldest runtime the suite runs on; .NET 8 and 9 left support on 2026-11-10, and the target moves up when the suite stops running on them.
+The package targets `net10.0` and is tested on .NET 10 and .NET 11. It requires `Temporalio` 1.20.0 or later and `Microsoft.Agents.AI` in the range `[1.26.0, 2.0.0)`. Agent Framework 1.29.0 dropped its .NET 8 and .NET 9 targets. [Upstream change](https://github.com/microsoft/agent-framework/pull/10399)
 
 ## Installation
 
 ```sh
-dotnet add package Temporalio.Extensions.MicrosoftAgentFramework --prerelease
+dotnet add package Temporalio.Extensions.MicrosoftAgentFramework
 dotnet add package Microsoft.Extensions.AI.OpenAI
 ```
 
@@ -592,4 +592,4 @@ make test
 make build
 ```
 
-`make test` builds in Release and runs the suite under Microsoft.Testing.Platform on both .NET 8 and .NET 10, so the .NET 8 runtime must be installed next to the .NET 10 SDK (`make test TEST_FRAMEWORK=net10.0` runs one), with a shared local Temporal dev server. The test launcher downloads and caches the pinned server executable on first run. No provider credentials are needed: the suite uses the fakes from the Testing section. The replay test reads the histories under `tests/Temporalio.Extensions.MicrosoftAgentFramework.Tests/Histories`; set `MICROSOFT_AGENT_FRAMEWORK_RECORD_HISTORIES=1` while running the suite to write fresh copies under `TestResults/recorded-histories`.
+`make test` uses the .NET 11 SDK to build in Release and runs the suite under Microsoft.Testing.Platform on .NET 10 and .NET 11 with a shared local Temporal dev server. Install the .NET 10 runtime alongside the SDK to run both targets. Use `make test TEST_FRAMEWORK=net11.0` to run only .NET 11. The test launcher downloads and caches the pinned server executable on first run. The suite uses the fakes from the Testing section and runs without provider credentials. The replay test reads the histories under `tests/Temporalio.Extensions.MicrosoftAgentFramework.Tests/Histories`. Set `MICROSOFT_AGENT_FRAMEWORK_RECORD_HISTORIES=1` while running the suite to write fresh copies under `TestResults/recorded-histories`.

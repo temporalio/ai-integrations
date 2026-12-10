@@ -3,199 +3,199 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import json
-from collections.abc import Callable
-from dataclasses import dataclass, field
+import logging
 from typing import Any
 
-from claude_agent_sdk import ClaudeSDKError, CLIConnectionError
+from claude_agent_sdk import Transport
 
 from temporalio import activity
-from temporalio.service import PayloadLimitsConfig
-
-from ._constants import CLOSE, CONNECT, CONNECTION_LOST, END_INPUT, READ, WRITE
-from ._errors import activity_error
-from ._heartbeat_decorator import auto_heartbeater
-from ._types import (
-    ClaudeCodeProcess,
-    CloseActivityInput,
+from temporalio.claude_agent_sdk._constants import (
+    CLOSE,
+    CONNECT,
+    END_INPUT,
+    READ,
+    RESERVE_PRIVATE_TASK_QUEUE,
+    WRITE,
+)
+from temporalio.claude_agent_sdk._heartbeat_decorator import (
+    auto_heartbeater,
+)
+from temporalio.claude_agent_sdk._types import (
     ConnectActivityInput,
-    Connection,
+    ConnectionHooks,
     Connector,
-    EndInputActivityInput,
-    Output,
     ReadActivityInput,
-    ReadResult,
     WriteActivityInput,
 )
+from temporalio.exceptions import ApplicationError
+
+logger = logging.getLogger(__name__)
 
 
-@dataclass
-class _Connection:
-    """A Claude Code ``connect`` started, with the output the Workflow hasn't confirmed it received."""
+class TemporalTransportActivities:
+    """Route transport Activities to the private Worker Entity's connections."""
 
-    process: ClaudeCodeProcess
-    unreceived: list[Output] = field(default_factory=list[Output])
-    """Output a read returned, kept until the next read confirms the Workflow got it."""
-    received: int = 0
-    """How many outputs the Workflow received before ``unreceived``."""
-    reading: asyncio.Future[list[Output]] | None = None
-    """The process read that's still running."""
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-    async def read_process(self) -> list[Output]:
-        """Wait for the process's next output.
-
-        A cancelled attempt leaves the read running, and the next attempt waits
-        for it, so no output is lost.
-        """
-        if self.reading is None:
-            self.reading = asyncio.ensure_future(self.process.read())
-        reading = self.reading
-        try:
-            return await asyncio.shield(reading)
-        finally:
-            # Once it's done, even with an error, the next attempt reads again.
-            # A retryable error, such as a dropped network call, can then succeed.
-            if reading.done():
-                self.reading = None
-
-
-class ConnectionActivities:
-    """One Worker's Activities, with the connector they use, the Claude Codes they started, and their connector queue."""
-
-    def __init__(self, connector: Connector, connector_queue: str) -> None:
-        """Create the Activities, with no Claude Code running.
-
-        Args:
-            connector: Starts Claude Code and reaches it.
-            connector_queue: The task queue only this process polls, where the
-                Activities after ``connect`` must run.
-        """
+    def __init__(
+        self,
+        connector: Connector,
+        private_task_queue: str,
+        max_connections: int,
+        connection_hooks: type[ConnectionHooks],
+    ) -> None:
+        """Route Activities to connections started with ``connector``."""
+        self.private_task_queue = private_task_queue
+        self.max_connections = max_connections
         self._connector = connector
-        self.connector_queue = connector_queue
-        self._connections: dict[str, _Connection] = {}
+        self._reserve_lock = asyncio.Lock()
+        self._connections: dict[str, _ClaudeCodeConnection] = {}
+        self._connection_hooks = connection_hooks
 
-    def connected_activities(self) -> list[Callable[..., Any]]:
-        """The Activities that reach a Claude Code ``connect`` started, so must run in this process."""
-        return [self.write, self.end_input, self.read, self.close]
+    @activity.defn(name=RESERVE_PRIVATE_TASK_QUEUE)
+    @auto_heartbeater
+    async def reserve_private_task_queue(self, connection_id: str) -> str:
+        """Reserve a connection slot and return its private task queue."""
+        async with self._reserve_lock:
+            if connection_id in self._connections:
+                return self.private_task_queue
+
+            if len(self._connections) >= self.max_connections:
+                raise ApplicationError(
+                    f"This private Worker Entity already runs its limit of {self.max_connections} Claude Code connections.",
+                    non_retryable=True,
+                )
+
+            self._connections[connection_id] = _ClaudeCodeConnection(
+                self._connector, self._connection_hooks()
+            )
+            return self.private_task_queue
 
     @activity.defn(name=CONNECT)
     @auto_heartbeater
-    async def connect(self, request: ConnectActivityInput) -> Connection:
-        """Start Claude Code, unless this launch started it already."""
-        info = activity.info()
-        handle = f"{info.workflow_run_id}/{info.activity_id}"
-
-        if handle not in self._connections:
-            # Shielded, so a cancelled launch still gets the process to close it.
-            connecting = asyncio.ensure_future(self._connector.connect(request))
-            try:
-                process = await asyncio.shield(connecting)
-                self._connections[handle] = _Connection(process)
-            except asyncio.CancelledError:
-                # The Workflow never gets the handle, so nothing else can close it.
-                with contextlib.suppress(Exception):
-                    await (await connecting).close()
-                raise
-            except ClaudeSDKError as error:
-                raise activity_error(error) from error
-
-        return Connection(handle, self.connector_queue)
+    async def connect(self, connection_id: str, request: ConnectActivityInput) -> None:
+        """Start Claude Code for the reserved connection."""
+        await self._get_connection(connection_id).connect(request)
 
     @activity.defn(name=WRITE)
     @auto_heartbeater
-    async def write(self, request: WriteActivityInput) -> None:
+    async def write(self, connection_id: str, request: WriteActivityInput) -> None:
         """Write to Claude Code's stdin."""
-        try:
-            await self._connection(request.handle).process.write(request.text)
-        except ClaudeSDKError as error:
-            raise activity_error(error) from error
+        await self._get_connection(connection_id).write(request)
 
     @activity.defn(name=END_INPUT)
     @auto_heartbeater
-    async def end_input(self, request: EndInputActivityInput) -> None:
+    async def end_input(self, connection_id: str) -> None:
         """Close Claude Code's stdin."""
-        try:
-            await self._connection(request.handle).process.end_input()
-        except ClaudeSDKError as error:
-            raise activity_error(error) from error
+        await self._get_connection(connection_id).end_input()
 
     @activity.defn(name=READ)
     @auto_heartbeater
-    async def read(self, request: ReadActivityInput) -> ReadResult:
-        """Wait for Claude Code's output, and return as much as fits Temporal's payload limit.
-
-        The output stays here until a later read confirms the Workflow got it.
-        The server drops the result of an attempt it timed out, so the retry
-        returns the same output again.
-        """
-        try:
-            connection = self._connection(request.handle)
-
-            async with connection.lock:
-                if request.received > connection.received:
-                    del connection.unreceived[: request.received - connection.received]
-                    connection.received = request.received
-
-                if not connection.unreceived:
-                    try:
-                        connection.unreceived = await connection.read_process()
-                    finally:
-                        cancel = activity.cancellation_details()
-                        if cancel is not None and cancel.worker_shutdown:
-                            raise CLIConnectionError(CONNECTION_LOST)
-
-                return ReadResult(_fit_payload(connection.unreceived))
-        except ClaudeSDKError as error:
-            raise activity_error(error) from error
+    async def read(self, connection_id: str, request: ReadActivityInput) -> None:
+        """Signal each message from Claude Code to the Workflow."""
+        await self._get_connection(connection_id).read(request)
 
     @activity.defn(name=CLOSE)
     @auto_heartbeater
-    async def close(self, request: CloseActivityInput) -> None:
-        """Close Claude Code and everything it started."""
-        connection = self._connections.get(request.handle)
-        if connection is None:  # A retry of a close that succeeded.
+    async def close(self, connection_id: str) -> None:
+        """Close Claude Code and release its slot."""
+        connection = self._connections.get(connection_id)
+        if connection is None:
             return
 
-        try:
-            await connection.process.close()
-            del self._connections[request.handle]
-        except ClaudeSDKError as error:
-            raise activity_error(error) from error
+        await connection.close()
+        self._connections.pop(connection_id, None)
 
-    async def shut_down(self) -> None:
-        """Close every Claude Code this Worker started."""
-        connections, self._connections = self._connections, {}
-
+    async def close_all(self) -> None:
+        """Close every connection, logging each failure."""
         results = await asyncio.gather(
-            *(connection.process.close() for connection in connections.values()),
+            *(self.close(connection_id) for connection_id in self._connections),
             return_exceptions=True,
         )
-
         for result in results:
             if isinstance(result, BaseException):
-                raise result
+                # Log rather than raise, so the Worker's own error isn't hidden.
+                logger.error(
+                    "Failed to close a Claude Code connection.", exc_info=result
+                )
 
-    def _connection(self, handle: str) -> _Connection:
-        """The Claude Code ``connect`` started, if this Worker still holds it."""
-        connection = self._connections.get(handle)
+    def _get_connection(self, connection_id: str) -> _ClaudeCodeConnection:
+        connection = self._connections.get(connection_id)
         if connection is None:
-            # Closed, or started by an earlier run, such as one a reset replaced.
-            raise CLIConnectionError(
-                "Claude Code is not running. To continue the conversation, start "
-                "a new client with options.resume set to the session ID."
-            )
+            raise ApplicationError("Claude Code connection is not reserved.")
         return connection
 
 
-def _fit_payload(outputs: list[Output]) -> list[Output]:
-    """The most of ``outputs``, from the start, that fits Temporal's payload limit, and at least one."""
-    limit = PayloadLimitsConfig().payloads_warn_size
-    size = 2  # The surrounding JSON list.
-    for count, output in enumerate(outputs):
-        size += len(json.dumps(output).encode()) + (2 if count else 0)  # ", "
-        if count and size > limit:
-            return outputs[:count]
-    return list(outputs)
+class _ClaudeCodeConnection:
+    """The process for one reserved connection."""
+
+    def __init__(self, connector: Connector, connection_hooks: ConnectionHooks) -> None:
+        self._connector = connector
+        self._connection_hooks = connection_hooks
+        self._close_lock = asyncio.Lock()
+        self._transport: Transport | None = None
+        self._query_context: Any = None
+        self._input_ended = False
+        self._closing = False
+
+    async def connect(self, request: ConnectActivityInput) -> None:
+        """Start Claude Code for the reservation."""
+        if self._transport is None:
+            self._transport = await self._connector.connect(request)
+
+    async def write(self, request: WriteActivityInput) -> None:
+        """Write to Claude Code's stdin."""
+        transport = self._running_transport()
+        self._query_context = request.query_context
+        await transport.write(request.text)
+
+    async def end_input(self) -> None:
+        """Close Claude Code's stdin."""
+        transport = self._running_transport()
+        self._input_ended = True
+        await transport.end_input()
+
+    async def read(self, request: ReadActivityInput) -> None:
+        """Signal each message from Claude Code to the Workflow, and fail if Claude Code exits while its input is still open."""
+        info = activity.info()
+        if info.workflow_id is None:
+            raise ApplicationError(
+                "The read Activity must be started by a Workflow.", non_retryable=True
+            )
+
+        handle = activity.client().get_workflow_handle(
+            info.workflow_id, run_id=info.workflow_run_id
+        )
+
+        transport = self._running_transport()
+
+        try:
+            async for message in transport.read_messages():
+                # TODO: Remove the shield once https://github.com/temporalio/sdk-python/pull/2214 is released.
+                await asyncio.shield(
+                    self._connection_hooks.on_message(message, self._query_context)
+                )
+                await handle.signal(request.signal_name, [message])
+        except Exception:
+            if self._closing:
+                return
+
+            raise
+
+        if self._input_ended or self._closing:
+            return
+
+        raise ApplicationError("Claude Code's output ended.")
+
+    async def close(self) -> None:
+        """Close the process if it has started."""
+        async with self._close_lock:
+            if self._transport is not None:
+                self._closing = True
+                await self._transport.close()
+                self._transport = None
+
+    def _running_transport(self) -> Transport:
+        if self._transport is None:
+            raise ApplicationError(
+                "No Claude Code connection established.", non_retryable=True
+            )
+        return self._transport

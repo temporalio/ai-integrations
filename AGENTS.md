@@ -114,7 +114,8 @@ These rules apply to every plugin that runs model or tool calls in Activities.
 - Java packages and publication metadata use the root MIT license.
 - CI uses metadata to test Ubuntu on Java 17/25 and macOS/Windows on Java 25.
   All compatibility variants run on PRs. The primary Ubuntu/max variant alone
-  produces the tested Maven distributions and runs a clean consumer smoke test.
+  adds `stageDist` to the offline Gradle lint and test invocation, then checks
+  the staged Maven distributions and runs a clean consumer smoke test.
 - `./gradlew spotlessCheck test stageDist` checks without rewriting source. Updating
   dependency locks is intentional: `./gradlew resolveAndLockAll --write-locks`.
 - Nightly and `latest-deps=true` runs use `-PdependencyMode=latest`, selecting stable
@@ -198,12 +199,10 @@ These rules apply to every plugin that runs model or tool calls in Activities.
   references that break locked restores across SDK patches.
 - Dependency cooldown: `nuget.config` sets `minPublishAgeHours="336"` on the nuget.org source and
   exempts `Temporalio` and `Temporalio.*` in `<minPublishAgeExceptions>` (not a `Temporalio*` prefix,
-  which would also cover `TemporalioCommunity.*`), the syntax NuGet's accepted cooldown spec
-  (NuGet/Home#14983) defines. NuGet does not enforce it yet; `make check-deps`
-  (`scripts/ci/check_dotnet_deps.py`) fails when any version in a committed lock was published less
-  than 336 hours ago or is unlisted. `make sync-latest` (nightly) updates every direct dependency to
-  its newest version with `dotnet package update` and re-locks in the CI checkout only; until NuGet
-  reads the cooldown that lane tests versions younger than the window. Known-vulnerability advisories
+  which would also cover `TemporalioCommunity.*`). The .NET 11 SDK's `dotnet package update` respects
+  the cooldown. `make check-deps` (`scripts/ci/check_dotnet_deps.py`) also checks the age and listing
+  status of every committed lock entry. `make sync-latest` (nightly) updates direct dependencies to
+  their newest allowed versions and re-locks in the CI checkout only. Known-vulnerability advisories
   (`NuGetAuditMode=all`) are warnings, not errors; fix them with `dotnet package update --vulnerable`.
 - The package declares the MIT license as `PackageLicenseExpression` (no packed LICENSE; the plugin
   directory keeps a committed copy of the root file for the repository) and ships `README.md`
@@ -233,15 +232,16 @@ These rules apply to every plugin that runs model or tool calls in Activities.
   last entry is the SDK channel `global.json` pins (`latestFeature`), the dist cell and the
   framework the clean consumer targets. The library targets one framework: `netstandard2.0`, like
   the SDK's own `Temporalio.Extensions.*` packages, when its dependencies' netstandard2.0 assemblies
-  behave like their net8.0 ones, otherwise the oldest listed runtime. Microsoft Agent Framework's
-  netstandard2.0 assemblies polyfill `IsExternalInit` as their own internal type, so their `init`
-  accessors (for example `AgentResponse<T>.IsWrappedInObject`) have a different signature from the
-  net8.0 assemblies, and code compiled against the netstandard2.0 assembly fails at run time on .NET
-  8 and later (every runtime that loads the net8.0 assembly) with `MissingMethodException`; the
-  plugin therefore targets `net8.0`. A second framework would ship an asset the suite never runs.
-  The test project targets `net<major>.<minor>` for every listed runtime. The matrix runs the oldest
-  runtime on Ubuntu and the newest on Ubuntu (the dist cell), macOS and Windows; every cell installs
-  the `global.json` SDK plus its runtime, fails if `dotnet --version` leaves the SDK channel, and
+  behave like their modern .NET assemblies, otherwise the oldest listed runtime. Microsoft Agent
+  Framework's netstandard2.0 assemblies polyfill `IsExternalInit` as their own internal type, so their
+  `init` accessors (for example `AgentResponse<T>.IsWrappedInObject`) have a different signature from the
+  modern .NET assemblies. Code compiled against the netstandard2.0 assembly can fail with
+  `MissingMethodException` when the runtime loads a modern assembly. The plugin targets `net10.0`,
+  the oldest modern target Agent Framework 1.29.0 ships. A second framework would ship an asset
+  the suite never runs.
+  The test project targets `net<major>.<minor>` for every listed runtime. The matrix runs the newest
+  runtime on Ubuntu (the dist cell), macOS and Windows, and the oldest on Ubuntu when it differs.
+  Every cell installs the `global.json` SDK plus its runtime, fails if `dotnet --version` leaves the SDK channel, and
   runs `make test TEST_FRAMEWORK=net<runtime>`. A plain `make test` runs every listed runtime, so a
   machine needs their runtimes installed next to the SDK.
 
@@ -271,13 +271,15 @@ One entry workflow, one reusable workflow per language, plugin as a parameter, n
 locally and in CI. The launcher needs Python 3.11 or newer. The non-Python Make targets select the
 system interpreter, with `TEMPORAL_TEST_PYTHON` available as an override. The launcher provisions a
 single headless Temporal dev server and passes `TEMPORAL_TEST_ADDRESS` to the suite. The four languages
-use the same CLI version pinned in the launcher. It verifies the archive against its release digest
-and caches the executable locally. Pass native test-runner flags and selectors through `TEST_ARGS`.
+use the same CLI version pinned in the launcher. It downloads the archive from the Temporal CDN
+at `temporal.download`, verifies it against its release digest, and caches the executable locally.
+Pass native test-runner flags and selectors through `TEST_ARGS`.
 Direct test-runner calls can attach to a server they manage by setting `TEMPORAL_TEST_ADDRESS`.
-The launcher retries the suite once with a fresh server if its local server exits during the run or
-two independent health checks fail after a test failure. It prints the failed server's log and
-preserves the test command's output. Java uses the SDK's in-process test service. Launcher changes
-select all plugins that use it in CI.
+The launcher retries the suite once with a fresh server if its local server exits during the run,
+two independent health checks fail after a test failure, or Windows pytest fails to set up a
+socket pair with `WinError 10055`. It prints the failed server's log and preserves the test command's
+output. Java uses the SDK's in-process test service. Launcher changes select all plugins that use it
+in CI.
 
 - `.github/workflows/ci.yml` (`pull_request`, `merge_group`, push to `main`, nightly, dispatch). Job `changes` runs `scripts/ci/detect_changes.py`: plugins are discovered from `<language>/*/<manifest>` (ignoring `_*`); a changed file under a plugin selects that plugin; a non-plugin file under a language root selects every plugin of that language; `.github/**` and `scripts/ci/**` select everything; `scripts/release/**` select only the script tests; push to `main`, nightly and dispatch select everything. Job `conventions` checks repository invariants and runs the script tests. Jobs `python`, `typescript`, `java`, `go` and `dotnet` call their per-language reusable workflows once per selected plugin. Job `ci-status` fans in and is the only required check (skipped upstream jobs count as success).
 - `.github/workflows/_typescript-plugin.yml`: uses the shared runtime/platform matrix and independent pnpm lockfile for each plugin. Locked runs first use `make check-deps` on ubuntu/max to verify fresh resolution under the dependency cooldown without changing the committed lock. Every cell runs sync, lint and tests; ubuntu/max also packs, verifies contents and smoke-installs the tarball in a clean consumer. Nightly selects compatible latest dependencies. TypeScript nightly issues use `typescript/<plugin>` keys to avoid collisions with Python.

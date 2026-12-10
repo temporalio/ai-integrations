@@ -317,7 +317,11 @@ internal sealed class McpConnectionCache : IAsyncDisposable
             {
                 if (ActivityExecutionContext.HasCurrent)
                 {
-                    ActivityExecutionContext.Current.Logger.LogError(exception, "The transport factory for MCP server '{Server}' threw; the Activity attempt fails and is retried.", server);
+                    var logger = ActivityExecutionContext.Current.Logger;
+                    if (logger.IsEnabled(LogLevel.Error))
+                    {
+                        logger.LogError(exception, "The transport factory for MCP server '{Server}' threw; the Activity attempt fails and is retried.", server);
+                    }
                 }
 
                 throw new ApplicationFailureException(
