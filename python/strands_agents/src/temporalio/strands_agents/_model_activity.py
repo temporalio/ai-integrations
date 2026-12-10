@@ -1,6 +1,6 @@
 import time
 from collections.abc import AsyncIterable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import timedelta
 from typing import Any
 
@@ -20,6 +20,9 @@ from temporalio.strands_agents._bytes_values import (
     encode_messages,
 )
 from temporalio.strands_agents._heartbeat_decorator import auto_heartbeater
+
+# Keep the modes in the Activity contract stable across Strands versions.
+_PROMPT_CACHING_MODES = ("unsupported", "auto", "cache_points")
 
 
 # Fields are typed as Any because strands TypedDicts (Message, ToolSpec) use
@@ -67,9 +70,9 @@ class _StreamingInvokeModelInput(_InvokeModelInput):
 @dataclass
 class _ModelConfigInput:
     model_name: str | None
-    # Old Workflows send only the name. Their histories must keep using the
-    # capabilities inferred by the Workflow adapter, even on upgraded Workers.
-    include_capabilities: bool = False
+    # Older Workflows send only the name. They keep using the capabilities
+    # inferred by the Workflow adapter.
+    capability_names: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -83,7 +86,7 @@ class _ModelConfig:
     model_id: str | None = None
     context_window_limit: int | None = None
     stateful: bool = False
-    capabilities: ModelCapabilities | None = None
+    capabilities: dict[str, bool | str | None] | None = None
 
 
 class ModelActivity:
@@ -136,13 +139,16 @@ class ModelActivity:
             else getattr(config, "model_id", None)
         )
         limit = model.context_window_limit
+        capabilities = (
+            _read_capabilities(model.model_info.capabilities, input.capability_names)
+            if input.capability_names
+            else None
+        )
         return _ModelConfig(
             model_id=model_id if isinstance(model_id, str) else None,
             context_window_limit=limit if isinstance(limit, int) else None,
             stateful=bool(model.stateful),
-            capabilities=model.model_info.capabilities
-            if input.include_capabilities
-            else None,
+            capabilities=capabilities,
         )
 
     @activity.defn
@@ -278,6 +284,25 @@ def _topic_payload(event: StreamEvent, converter: PayloadConverter) -> Payload:
         if blanked == event:
             raise
         return converter.to_payload(blanked)
+
+
+def _read_capabilities(
+    capabilities: ModelCapabilities, names: list[str]
+) -> dict[str, bool | str | None]:
+    # Record only capabilities the Workflow understood when it scheduled
+    # this Activity. A later Strands upgrade must not enable new features
+    # from a result recorded by a newer Activity Worker.
+    result: dict[str, bool | str | None] = {}
+    for capability in fields(capabilities):
+        name = capability.name
+        if name not in names:
+            continue
+        value = getattr(capabilities, name)
+        if name == "prompt_caching" and value not in _PROMPT_CACHING_MODES:
+            value = None
+        if value is None or isinstance(value, (bool, str)):
+            result[name] = value
+    return result
 
 
 def _supports_temporary_messages(capabilities: ModelCapabilities | None) -> bool:

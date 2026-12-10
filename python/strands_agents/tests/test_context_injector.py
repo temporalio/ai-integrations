@@ -16,11 +16,16 @@ from strands.vended_plugins.context_injector import ContextInjector
 from temporalio import workflow
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.common import RetryPolicy
+from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
 from temporalio.converter import DataConverter
 from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.strands_agents import StrandsPlugin, TemporalAgent
-from temporalio.strands_agents._model_activity import ModelActivity, _ModelConfigInput
+from temporalio.strands_agents._model_activity import (
+    ModelActivity,
+    _ModelConfig,
+    _ModelConfigInput,
+)
 from temporalio.worker import Replayer, Worker
 from tests.common import get_activities, load_history
 from tests.mock_model import MockModel
@@ -191,18 +196,48 @@ async def test_replay_pre_capability_context_injector() -> None:
 
 
 @_REQUIRES_TEMPORARY_MESSAGES
-async def test_legacy_workflow_request_does_not_record_capabilities() -> None:
-    converter = DataConverter.default
-    payloads = await converter.encode([{"model_name": "recording"}])
-    (request,) = await converter.decode(payloads, [_ModelConfigInput])
-    config = ModelActivity({"recording": lambda: RecordingModel(True)})
+@pytest.mark.parametrize(
+    "converter",
+    [DataConverter.default, pydantic_data_converter],
+    ids=["json", "pydantic"],
+)
+async def test_model_config_records_only_requested_capabilities(
+    converter: DataConverter,
+) -> None:
+    class NewerModel(RecordingModel):
+        @property
+        def model_info(self) -> ModelInfo:
+            info = super().model_info
+            # Simulate a caching mode added by a newer Activity Worker's Strands.
+            capabilities: dict[str, Any] = {"prompt_caching": "future_caching_mode"}
+            return replace(
+                info, capabilities=replace(info.capabilities, **capabilities)
+            )
 
-    assert (await config.get_model_config(request)).capabilities is None
-    assert (
-        await config.get_model_config(
-            _ModelConfigInput(model_name="recording", include_capabilities=True)
-        )
-    ).capabilities == RecordingModel(True).model_info.capabilities
+    config = ModelActivity({"recording": lambda: NewerModel(True)})
+    payloads = await converter.encode([{"model_name": "recording"}])
+    (legacy_request,) = await converter.decode(payloads, [_ModelConfigInput])
+    assert (await config.get_model_config(legacy_request)).capabilities is None
+
+    # A 1.63 Workflow neither requests nor records the temporary-message flag.
+    request = _ModelConfigInput(
+        model_name="recording",
+        capability_names=["prompt_caching", "forced_tool_choice"],
+    )
+    payloads = await converter.encode([request])
+    (decoded_request,) = await converter.decode(payloads, [_ModelConfigInput])
+    result = await config.get_model_config(decoded_request)
+    payloads = await converter.encode([result])
+    (decoded_result,) = await converter.decode(payloads, [_ModelConfig])
+    assert decoded_result.capabilities == {
+        "prompt_caching": None,
+        "forced_tool_choice": None,
+    }
+
+    request.capability_names.append("temporary_messages")
+    capabilities = (await config.get_model_config(request)).capabilities
+    assert capabilities is not None
+    assert capabilities["temporary_messages"] is True
 
 
 @_REQUIRES_TEMPORARY_MESSAGES

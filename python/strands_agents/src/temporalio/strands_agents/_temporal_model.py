@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterable
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import timedelta
 from typing import Any
 
@@ -167,7 +167,10 @@ class TemporalModel(Model):
             result: _ModelConfig = await workflow.execute_activity_method(
                 ModelActivity.get_model_config,
                 _ModelConfigInput(
-                    model_name=self._model_name, include_capabilities=True
+                    model_name=self._model_name,
+                    capability_names=[
+                        field.name for field in fields(ModelCapabilities)
+                    ],
                 ),
                 **options,
             )
@@ -179,7 +182,15 @@ class TemporalModel(Model):
         if result.context_window_limit is not None:
             self._config["context_window_limit"] = result.context_window_limit
         self._stateful = result.stateful
-        self._capabilities = result.capabilities
+        if result.capabilities is not None:
+            # Unknown fields in a recorded result may belong to a different
+            # Strands version. Missing fields retain their unknown defaults.
+            known_capabilities: dict[str, Any] = {
+                field.name: result.capabilities[field.name]
+                for field in fields(ModelCapabilities)
+                if field.name in result.capabilities
+            }
+            self._capabilities = ModelCapabilities(**known_capabilities)
         self._client_side_summaries = workflow.patched(_CLIENT_SIDE_SUMMARIES_PATCH)
         self._config_loaded = True
 
