@@ -4,6 +4,7 @@
     <PackageId>Temporalio.Extensions.MicrosoftAgentFramework</PackageId>
     <RootNamespace>Temporalio.Extensions.MicrosoftAgentFramework</RootNamespace>
     <Version>0.0.0</Version>
+    <PackageValidationBaselineVersion>0.1.0</PackageValidationBaselineVersion>
     <IsPackable>true</IsPackable>
     <Description>Temporal integration for Microsoft Agent Framework (Public Preview)</Description>
     <PackageTags>temporal;workflow;durable-execution;ai;agents;microsoft-agent-framework</PackageTags>
