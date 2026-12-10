@@ -130,7 +130,7 @@ Calls carrying injected blocks use the `strands_invoke_model_with_injected_conte
 
 If a model loses temporary-message support, restore a compatible Activity Worker for the same model name and Task Queue so pending retries can succeed. Existing runs keep their recorded capability. To retire it, cancel the affected run and start a fresh Workflow using the replacement model. Set a `schedule_to_close_timeout` or a finite `retry_policy.maximum_attempts` to bound retries for new model calls.
 
-Upgrading to [Strands 1.65.0](https://strandsagents.com/changelog/sdk/python-v1.65.0/) from an earlier Strands version can break replay for in-flight Workflows.
+Keep the Strands version that recorded the history when deploying this adapter to in-flight Workflows. A separate dependency upgrade from an earlier version to [Strands 1.65.0](https://strandsagents.com/changelog/sdk/python-v1.65.0/) can break replay.
 
 - `ContextInjector` now stores injected text on the user message and can skip the render callback when a model call is retried. Replay can fail if the callback scheduled an Activity on a retry or if the Workflow schedules commands based on the changed message contents.
 - Context summarization can replace more of the conversation. When an earlier history has no recorded capabilities or summarization patch marker, the adapter can infer `server_side_summary` from the new Strands model table. If Strands selects server-side summarization, it can replace messages earlier in the conversation that were outside the summarization threshold. A Workflow that schedules Activities or timers based on the compacted `agent.messages` can fail replay.
