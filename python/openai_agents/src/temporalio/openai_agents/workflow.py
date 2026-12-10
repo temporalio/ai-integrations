@@ -180,18 +180,22 @@ def _declares_tool_output(annotation: Any) -> bool:
 def _as_tool_output(value: Any, annotation: Any) -> BaseModel | None:
     """Return ``value`` as the one declared text, image or file output it fits, or None.
 
-    An activity result was decoded without its declared type, so a model arrives as the
-    dict of the fields that were set. A Nexus result was decoded with its declared type;
-    if that is a single model, the decoded model is sent as it is. A file and an image
-    that only have a ``file_id`` fit both models; such a value is not taken as either.
-    A value that a model can't be rebuilt from, for example because a validator needs
-    a validation context, is not taken as that model.
+    A Nexus result was decoded with its declared type; if that is a single model, the
+    decoded model is sent as it is. An activity result was decoded without its declared
+    type, so a model arrives as the dict of the fields that were set. Only the Agents
+    SDK's own models are rebuilt from those fields, because they are plain data. A
+    subclass's validators, default factories or aliases would run again in the workflow
+    and need not give back what the activity returned, so its value is not taken as a
+    model. A file and an image that only have a ``file_id`` fit both models; such a
+    value is not taken as either.
     """
     models = _tool_output_models(annotation)
     if not models:
         return None
     if len(models) == 1 and isinstance(value, models[0]):
         return value
+    if not all(model in _TOOL_OUTPUT_MODELS for model in models):
+        return None
     fields = (
         value.model_dump(exclude_unset=True) if isinstance(value, BaseModel) else value
     )
@@ -201,7 +205,7 @@ def _as_tool_output(value: Any, annotation: Any) -> BaseModel | None:
     for model in models:
         try:
             fits.append(model.model_validate(fields))
-        except Exception:  # A model that can't be rebuilt keeps the string, as on main.
+        except ValidationError:  # Fields that don't make the model keep the string.
             pass
     return fits[0] if len(fits) == 1 else None
 
@@ -230,8 +234,9 @@ def _tool_output(result: Any, annotation: Any) -> Any:
     If the activity's or operation's declared return type is a text, image or file
     output (``ToolOutputText``, ``ToolOutputImage``, ``ToolOutputFileContent``), or a
     list or tuple of them, the result goes to the Agents SDK as such, so the model
-    receives it as it would from a ``function_tool``. Any other result, and every
-    result of a run that started before this behavior, is sent as its string form.
+    receives it as it would from a ``function_tool``. Any other result, including one
+    that would have to be rebuilt as a subclass of these models, and every result of a
+    run that started before this behavior, is sent as its string form.
 
     Raises:
         ToolSerializationError: If the result is sent as a string and ``str()`` fails.

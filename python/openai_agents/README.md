@@ -368,6 +368,7 @@ If the activity's declared return type is `ToolOutputText`, `ToolOutputImage` or
 `nexus_operation_as_tool()` does the same for an operation's declared output type.
 Any other result is sent as its string form.
 Unlike a `function_tool`, a returned dict is not read as a tool output, and a file declared in a union with an image that only sets `file_id` is sent as a string, because the result's payload doesn't record which of the two it was.
+An activity result declared as a subclass of these models, or a Nexus result declared as a union that includes one, is also sent as a string: the workflow would have to rebuild it, and running the subclass's validators and default factories again need not give back what was returned.
 Runs that started on an earlier release keep getting strings: the change is gated by the patch `openai-agents-structured-tool-output`.
 
 If the activity fails, the agent run fails with a retryable `AgentsWorkflowError`.

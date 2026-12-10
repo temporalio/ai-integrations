@@ -4,11 +4,13 @@ The Agents SDK turns a tool's ``ToolOutputText``, ``ToolOutputImage`` or ``ToolO
 (or a list of them) into input items for the model. ``activity_as_tool`` and
 ``nexus_operation_as_tool`` do the same when the activity's or operation's declared return
 type is one of these models, or a list or tuple of them, and send any other result as its
-string form, as before.
+string form, as before. A result that would have to be rebuilt as a subclass of these
+models is sent as a string too.
 """
 
 from __future__ import annotations
 
+import html
 import uuid
 from datetime import timedelta
 from types import SimpleNamespace
@@ -27,7 +29,7 @@ from agents import (
     ToolOutputText,
 )
 from agents.items import ToolCallOutputItem
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 import temporalio.openai_agents as openai_agents
 from temporalio import activity, workflow
@@ -79,6 +81,41 @@ class AliasedChart(ToolOutputImage):
     image_url: str = Field(alias="url")  # type: ignore[assignment]
 
 
+class EscapedText(ToolOutputText):
+    """A text output whose validator changes the text it is given."""
+
+    @field_validator("text")
+    @classmethod
+    def _escape(cls, text: str) -> str:
+        return html.escape(text)
+
+
+def _made_where() -> str:
+    return "made in workflow" if workflow.in_workflow() else "made in activity"
+
+
+class StampedText(ToolOutputText):
+    """A text output whose text, when not set, comes from a default factory."""
+
+    text: str = Field(default_factory=_made_where)
+
+
+class PrefixedText(ToolOutputText):
+    """A text output whose before-validator edits its input and needs a validation context."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _prefix(cls, data: Any, info: ValidationInfo) -> Any:
+        text = data.pop("text")
+        data["text"] = info.context["prefix"] + text  # type: ignore[index]
+        return data
+
+
+class CaptionedImage(ToolOutputImage):
+    image_url: str = Field(alias="url")  # type: ignore[assignment]
+    text: str = Field(alias="caption")
+
+
 class CaptionedChart(NamedTuple):
     caption: ToolOutputText
     chart: ToolOutputImage
@@ -109,6 +146,21 @@ async def default_chart() -> DefaultChart:
 @activity.defn
 async def signed_text() -> SignedText:
     return SignedText.model_validate({"text": "Sales"}, context={"suffix": "!"})
+
+
+@activity.defn
+async def escaped_text() -> EscapedText:
+    return EscapedText(text="A & B")
+
+
+@activity.defn
+async def stamped_text() -> StampedText:
+    return StampedText()
+
+
+@activity.defn
+async def prefixed_text() -> PrefixedText:
+    return PrefixedText.model_validate({"text": "hello"}, context={"prefix": "note: "})
 
 
 @activity.defn
@@ -155,6 +207,9 @@ ACTIVITIES = {
     "default_chart": default_chart,
     "file_or_image": file_or_image,
     "signed_text": signed_text,
+    "escaped_text": escaped_text,
+    "stamped_text": stamped_text,
+    "prefixed_text": prefixed_text,
     "chart_dict": chart_dict,
     "captioned_mixed": captioned_mixed,
     "captioned_chart_named": captioned_chart_named,
@@ -169,6 +224,7 @@ class ChartService:
     report: nexusrpc.Operation[str, ToolOutputImage | ToolOutputFileContent]
     raw: nexusrpc.Operation[str, RawValue]
     aliased: nexusrpc.Operation[str, AliasedChart]
+    captioned: nexusrpc.Operation[str, CaptionedImage | ToolOutputText]
 
 
 @nexusrpc.handler.service_handler(service=ChartService)
@@ -204,6 +260,14 @@ class ChartServiceHandler:
         input: str,  # type: ignore[reportUnusedParameter]
     ) -> AliasedChart:
         return AliasedChart(url=IMAGE_URL)
+
+    @nexusrpc.handler.sync_operation
+    async def captioned(
+        self,
+        ctx: nexusrpc.handler.StartOperationContext,  # type: ignore[reportUnusedParameter]
+        input: str,  # type: ignore[reportUnusedParameter]
+    ) -> CaptionedImage | ToolOutputText:
+        return CaptionedImage(url=IMAGE_URL, caption="Sales")
 
 
 @workflow.defn
@@ -289,12 +353,16 @@ def _model(tool_name: str, arguments: str = "{}") -> TestModel:
                 {"type": "input_image", "file_id": "file-img"},
             ],
         ),
-        # The default image_url isn't in the payload; the declared model supplies it.
-        ("default_chart", [IMAGE_ITEM]),
         # A file and an image with only a file_id fit both models, so it stays a string.
         ("file_or_image", "{'file_id': 'file-abc'}"),
-        # A model that can't be rebuilt without a validation context stays a string.
+        # A subclass is sent as its string, as before: rebuilding it in the workflow
+        # would run its defaults and validators again instead of using what the
+        # activity returned.
+        ("default_chart", "{}"),
         ("signed_text", "{'text': 'Sales!'}"),
+        ("escaped_text", "{'text': 'A &amp; B'}"),
+        ("stamped_text", "{}"),
+        ("prefixed_text", "{'text': 'note: hello'}"),
         # Declared types that aren't only tool outputs are sent as strings, as before.
         (
             "chart_dict",
@@ -363,6 +431,9 @@ async def test_activity_tool_with_default_payload_converter(client: Client):
         ("raw", None),
         # Decoded as its one declared model, the result is sent as decoded.
         ("aliased", [IMAGE_ITEM]),
+        # A union with a subclass would have to be checked by rebuilding, so it is
+        # sent as the string main sent.
+        ("captioned", str(CaptionedImage(url=IMAGE_URL, caption="Sales"))),
     ],
 )
 async def test_nexus_tool_output(
