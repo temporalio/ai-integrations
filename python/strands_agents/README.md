@@ -118,6 +118,8 @@ Before its first invocation in a workflow, each `TemporalAgent` reads the worker
 
 If you scaled `compression_threshold` by the model's window divided by 200,000 to work around the missing limit, remove that scaling: the threshold now applies to the model's own window.
 
+The adapter supports plain-text summarization through the model activity. New Workflows report `server_side_summary=False` for models that advertise provider-native summarization. Existing histories replay with their previous capability settings.
+
 `ContextInjector` with Strands 1.65.0 or later uses temporary messages when the worker model supports them. Injected context stays available to the model through a tool call in the same user turn. The config activity only reports capabilities when the Workflow requests them. Runs that recorded config without capabilities keep using Strands' plain-text fallback, including when an upgraded Activity Worker handles a request from older Workflow code. When Strands sends a cache hint for changing content at the end of a message, the model activity passes it to the provider so it can place the cache point before that content.
 
 Calls carrying injected blocks use the `strands_invoke_model_with_injected_context` Activity. During a rolling upgrade, Workers running an earlier plugin version return `NotFoundError` for that Activity. A Worker that registers the Activity but whose model lacks temporary-message support returns `StrandsTemporaryMessagesUnsupported` before calling the provider. The Activity retry policy can retry either failure on a compatible Worker. Keep the capability consistent across Workers that serve the same model name, and keep runs that have used temporary messages on upgraded Workflow Workers.

@@ -28,6 +28,8 @@ from ._model_activity import (
     _supports_temporary_messages,
 )
 
+_CLIENT_SIDE_SUMMARIES_PATCH = "temporalio.strands_agents.client-side-summaries"
+
 
 def _filter_serializable(state: dict[str, Any]) -> dict[str, Any]:
     """Keep invocation_state entries that JSON-serialize; drop the rest with a debug log."""
@@ -106,6 +108,7 @@ class TemporalModel(Model):
         self._config_load: asyncio.Task[None] | None = None
         self._stateful = False
         self._capabilities: ModelCapabilities | None = None
+        self._client_side_summaries = False
 
     def update_config(self, **_model_config: Any) -> None:
         """No-op; the real model is configured worker-side via the plugin's factories."""
@@ -131,11 +134,16 @@ class TemporalModel(Model):
 
     @property
     def model_info(self) -> ModelInfo:
-        """Use the Worker model's recorded capabilities to format model requests."""
+        """Report the capabilities available through this adapter."""
         info = super().model_info
-        if self._capabilities is not None:
-            return replace(info, capabilities=self._capabilities)
-        return info
+        capabilities = self._capabilities or info.capabilities
+        if self._client_side_summaries and getattr(
+            capabilities, "server_side_summary", False
+        ):
+            # Model.summarize() uses a text prompt through our stream() method.
+            override: dict[str, Any] = {"server_side_summary": False}
+            capabilities = replace(capabilities, **override)
+        return replace(info, capabilities=capabilities)
 
     async def _load_config(self) -> None:
         """Read the worker-side model's config once, as an activity.
@@ -172,6 +180,7 @@ class TemporalModel(Model):
             self._config["context_window_limit"] = result.context_window_limit
         self._stateful = result.stateful
         self._capabilities = result.capabilities
+        self._client_side_summaries = workflow.patched(_CLIENT_SIDE_SUMMARIES_PATCH)
         self._config_loaded = True
 
     def structured_output(self, *_args: Any, **_kwargs: Any) -> Any:
