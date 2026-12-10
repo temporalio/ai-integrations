@@ -139,6 +139,22 @@ If a model loses temporary-message support, restore a compatible Activity Worker
 
 Let affected runs finish on their original Workers before upgrading, or pin them to the deployment running the original Strands version with [Worker Versioning](https://docs.temporal.io/worker-versioning#pinned-workflows). Start new runs on the upgraded deployment.
 
+For a Workflow recorded on Strands 1.63.0 that sends a single prompt and schedules a fallback timer when it overflows, a [Workflow patch](https://docs.temporal.io/develop/python/workflows/versioning#adding-a-patch) can preserve that timer on replay. Select the conversation manager before constructing the agent:
+
+```python
+from strands.agent.conversation_manager import SummarizingConversationManager
+
+from temporalio import workflow
+
+use_new_overflow_recovery = workflow.patched("overflow-truncation")
+conversation_manager = SummarizingConversationManager(
+    preserve_recent_messages=1,
+    pin_first=None if use_new_overflow_recovery else 1,
+)
+```
+
+Pass this manager to `TemporalAgent(conversation_manager=conversation_manager, ...)`. The legacy branch pins the single prompt so it reaches the same overflow handler and fallback timer. New runs use the default 1.65.0 truncation behavior. Pinning also affects later summarization, so apply this pattern only to Workflow types with unpatched 1.63.0 histories that use the single-prompt fallback. Replay those histories before deploying.
+
 A worker model that keeps the conversation server-side, such as `OpenAIResponsesModel(stateful=True)`, works as it does natively: each model call gets the agent's model state, such as the last response id, and the agent clears its messages after each turn. As in Strands, such an agent cannot use a `conversation_manager` or `context_manager`; because `TemporalAgent` learns that the model is stateful when it reads the config, it raises `ValueError` at the agent's first invocation instead of at construction. Remove the manager from those agents.
 
 Stateful model calls run as their own activities, `strands_invoke_stateful_model` and `strands_invoke_stateful_model_streaming`. While you roll out this version, a worker running an earlier version does not register them, so it fails such a call (`NotFoundError`) and Temporal retries it until an upgraded worker takes it. Upgrade every worker on the task queue before a `retry_policy` with a low `maximum_attempts` runs out, or route upgraded workflows to upgraded workers with Worker Versioning.
