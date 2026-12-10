@@ -5,12 +5,14 @@ from datetime import timedelta
 from typing import Any
 
 from strands.models import Model
+from strands.types.content import Messages
 from strands.types.streaming import StreamEvent
 
 from temporalio import activity
 from temporalio.api.common.v1 import Payload
 from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.converter import PayloadConverter
+from temporalio.exceptions import ApplicationError
 from temporalio.strands_agents._bytes_values import (
     blank_event,
     decode_messages,
@@ -135,9 +137,7 @@ class ModelActivity:
             model_id=model_id if isinstance(model_id, str) else None,
             context_window_limit=limit if isinstance(limit, int) else None,
             stateful=bool(model.stateful),
-            temporary_messages=bool(
-                getattr(model.model_info.capabilities, "temporary_messages", False)
-            ),
+            temporary_messages=_supports_temporary_messages(model),
         )
 
     @activity.defn
@@ -259,16 +259,31 @@ def _topic_payload(event: StreamEvent, converter: PayloadConverter) -> Payload:
         return converter.to_payload(blanked)
 
 
+def _supports_temporary_messages(model: Model) -> bool:
+    # Strands versions before 1.65 do not have this capability.
+    return bool(getattr(model.model_info.capabilities, "temporary_messages", False))
+
+
 def _stream(
     model: Model, input: _InvokeModelInput, model_state: dict[str, Any] | None = None
 ) -> AsyncIterable[StreamEvent]:
+    messages: Messages = decode_messages(input.messages)
+    if any(
+        "injected" in block for message in messages for block in message["content"]
+    ) and not _supports_temporary_messages(model):
+        raise ApplicationError(
+            f"Worker model {input.model_name or 'default'!r} does not support temporary "
+            "messages, but the Workflow sent injected context. Run this Activity on "
+            "a Worker whose model supports temporary messages.",
+            type="StrandsTemporaryMessagesUnsupported",
+        )
     kwargs: dict[str, Any] = {}
     if model_state is not None:
         kwargs["model_state"] = model_state
     if input.dynamic_trailing_blocks is not None:
         kwargs["dynamic_trailing_blocks"] = input.dynamic_trailing_blocks
     return model.stream(
-        decode_messages(input.messages),
+        messages,
         input.tool_specs,
         input.system_prompt,
         tool_choice=input.tool_choice,
