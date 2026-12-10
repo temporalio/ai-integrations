@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 
 from temporalio import workflow
+from temporalio.deepagents import TopicPublisher
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 from tests.helpers.deepagents import count_scheduled_activities
@@ -149,7 +150,9 @@ async def test_call_config_matches_native(env: WorkflowEnvironment, which: str) 
     task_queue = f"ga-config-{uuid.uuid4()}"
     plugin = DeepAgentsPlugin(
         model_provider=lambda _: ConfigInspectModel(responses=["ignored"]),
-        streaming_topic="configured-model" if which == "stream-topic" else None,
+        callbacks=[TopicPublisher("configured-model")]
+        if which == "stream-topic"
+        else (),
     )
     async with Worker(
         env.client,

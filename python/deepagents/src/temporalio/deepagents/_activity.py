@@ -27,7 +27,7 @@ import asyncio
 import dataclasses
 import importlib
 import inspect
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Callable
@@ -38,6 +38,8 @@ from temporalio.exceptions import ApplicationError
 
 if TYPE_CHECKING:
     from langchain_core.runnables import Runnable, RunnableConfig
+
+    from temporalio.deepagents._callbacks import CallbackFactory
 
 # Activity type names. The workflow dispatches by these strings, so the
 # in-workflow model / tool stubs never import the activity class itself.
@@ -351,7 +353,7 @@ class DeepAgentActivities:
         *,
         model_provider: Callable[[str], Any] | None = None,
         backends: Mapping[str, Callable[..., Any]] | None = None,
-        stream_events_topic: str | None = None,
+        callbacks: Sequence[CallbackFactory] = (),
         streaming_batch_interval: timedelta = timedelta(milliseconds=100),
     ) -> None:
         """Store worker-side model and backend factories and streaming settings."""
@@ -361,7 +363,7 @@ class DeepAgentActivities:
             for name, factory in (backends or {}).items()
         }
         self._streaming_batch_interval = streaming_batch_interval
-        self._stream_events_topic = stream_events_topic
+        self._callbacks = tuple(callbacks)
 
     def _build_bound_model(self, input: ModelActivityInput) -> Any:
         model = self._model_provider(input.model_name)
@@ -378,67 +380,21 @@ class DeepAgentActivities:
     async def _invoke_with_events(
         self, runnable: Runnable[Any, Any], value: Any, config: RunnableConfig
     ) -> Any:
-        if self._stream_events_topic is None:
+        if not self._callbacks:
             return await runnable.ainvoke(value, config=config)
 
-        from langchain_core.messages import AIMessageChunk
-        from langchain_core.runnables import Runnable
+        from langchain_core.runnables.config import merge_configs
 
         from temporalio.contrib.workflow_streams import WorkflowStreamClient
-
-        result: Any = None
-        cancellations: list[asyncio.CancelledError] = []
-        event_config = config.copy()
-        invocation_run_id = event_config.pop("run_id", None)
-
-        class Invocation(Runnable[Any, Any]):
-            # The default astream calls this adapter's ainvoke. Pass its event
-            # callbacks to the real runnable without creating a wrapper span or
-            # switching the model to astream, which bypasses the invoke cache.
-            def invoke(
-                self, input: Any, config: RunnableConfig | None = None, **kwargs: Any
-            ) -> Any:
-                return runnable.invoke(input, config=config, **kwargs)
-
-            async def ainvoke(
-                self, input: Any, config: RunnableConfig | None = None, **kwargs: Any
-            ) -> Any:
-                nonlocal result
-                invocation_config = (config or {}).copy()
-                # The stream driver reserves its own ID for tapping iterator
-                # output. The actual invocation emits chunks through callbacks.
-                invocation_config.pop("run_id", None)
-                if invocation_run_id is not None:
-                    invocation_config["run_id"] = invocation_run_id
-                try:
-                    result = await runnable.ainvoke(
-                        input, config=invocation_config, **kwargs
-                    )
-                except asyncio.CancelledError as exc:
-                    cancellations.append(exc)
-                    raise
-                return result
+        from temporalio.deepagents._callbacks import activity_callbacks
 
         async with WorkflowStreamClient.from_within_activity(
             batch_interval=self._streaming_batch_interval,
-        ) as client:
-            topic = client.topic(self._stream_events_topic)
-            async for event in Invocation().astream_events(
-                value,
-                config=event_config,
-                version="v2",
-                include_types=["chat_model", "tool"],
-            ):
-                item = {"event": event["event"], "name": event["name"]}
-                chunk = event["data"].get("chunk")
-                if isinstance(chunk, AIMessageChunk) and chunk.text:
-                    item["text"] = chunk.text
-                topic.publish(item)
-
-        # LangChain suppresses cancellation when joining its event producer.
-        if cancellations:
-            raise cancellations[0]
-        return result
+        ) as stream:
+            with activity_callbacks(stream, self._callbacks) as handlers:
+                return await runnable.ainvoke(
+                    value, config=merge_configs(config, {"callbacks": handlers})
+                )
 
     @activity.defn(name=GET_MODEL_PROFILE)
     async def get_model_profile(self, model_name: str) -> dict[str, Any] | None:
@@ -473,13 +429,7 @@ class DeepAgentActivities:
     async def invoke_model_streaming(
         self, input: ModelActivityInput
     ) -> ModelActivityOutput:
-        """Stream one LLM call, publishing chunk batches to ``streaming_topic``.
-
-        Token-level deltas are coalesced at ``streaming_batch_interval`` and
-        pushed to external subscribers via the shared workflow-streams topic; the
-        aggregated final ``AIMessage`` is returned to the workflow so the
-        durable result is identical to the non-streaming path.
-        """
+        """Keep the released streaming Activity and payloads for old executions."""
         from temporalio.contrib.workflow_streams import WorkflowStreamClient
 
         messages = _serde.load_messages(input.messages)

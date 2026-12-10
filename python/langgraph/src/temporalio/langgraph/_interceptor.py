@@ -35,13 +35,13 @@ class LangGraphInterceptor(Interceptor):
         graphs: dict[str, StateGraph[Any, Any, Any, Any]],
         entrypoints: dict[str, Pregel[Any, Any, Any, Any]],
         streaming_topic: str | None = None,
-        stream_events_topic: str | None = None,
+        streaming_callbacks: bool = False,
     ) -> None:
         """Initialize with the graphs and entrypoints to scope to each workflow run."""
         self._graphs = graphs
         self._entrypoints = entrypoints
         self._streaming_topic = streaming_topic
-        self._stream_events_topic = stream_events_topic
+        self._streaming_callbacks = streaming_callbacks
 
     def workflow_interceptor_class(
         self, input: WorkflowInterceptorClassInput
@@ -50,7 +50,7 @@ class LangGraphInterceptor(Interceptor):
         graphs = self._graphs
         entrypoints = self._entrypoints
         streaming_topic = self._streaming_topic
-        stream_events_topic = self._stream_events_topic
+        streaming_callbacks = self._streaming_callbacks
 
         class Inbound(WorkflowInboundInterceptor):
             def init(self, outbound: WorkflowOutboundInterceptor) -> None:
@@ -62,12 +62,12 @@ class LangGraphInterceptor(Interceptor):
             async def execute_workflow(self, input: ExecuteWorkflowInput) -> Any:
                 _run_langchain_sync_calls_inline(asyncio.get_running_loop())
                 if (
-                    streaming_topic is not None or stream_events_topic is not None
+                    streaming_topic is not None or streaming_callbacks
                 ) and workflow.get_signal_handler(_PUBLISH_SIGNAL) is None:
                     raise RuntimeError(
                         f"LangGraphPlugin was configured with "
-                        f"streaming_topic={streaming_topic!r}, stream_events_topic="
-                        f"{stream_events_topic!r}, but workflow "
+                        f"streaming_topic={streaming_topic!r}, callbacks={streaming_callbacks}, "
+                        f"but workflow "
                         f"{workflow.info().workflow_type!r} did not register a "
                         f"WorkflowStream. Construct WorkflowStream() in the "
                         f"workflow's @workflow.init (i.e. __init__) method so "

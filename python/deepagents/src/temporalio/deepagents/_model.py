@@ -249,7 +249,8 @@ class TemporalModel(BaseChatModel):
     def _build_input(
         self,
         messages: Sequence[BaseMessage],
-        streaming_topic: str | None,
+        *,
+        streaming_topic: str | None = None,
         **kwargs: Any,
     ) -> _activity.ModelActivityInput:
         tools = kwargs.get("tools") or []
@@ -295,7 +296,7 @@ class TemporalModel(BaseChatModel):
         run_manager: AsyncCallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
-        activity_input = self._build_input(messages, None, stop=stop, **kwargs)
+        activity_input = self._build_input(messages, stop=stop, **kwargs)
         opts = _resolve_activity_options(self.model, self.activity_options)
         output = await _call_model(
             _activity.INVOKE_MODEL,
@@ -313,26 +314,19 @@ class TemporalModel(BaseChatModel):
         run_manager: AsyncCallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[ChatGenerationChunk]:
-        topic = _serde.get_settings().streaming_topic
-        opts = _resolve_activity_options(self.model, self.activity_options)
-        if topic:
-            activity_input = self._build_input(messages, topic, stop=stop, **kwargs)
+        # Keep the released Activity dispatch for Workers and Replayers that
+        # use the legacy topic. New configurations publish from invoke_model.
+        if topic := _serde.get_settings().streaming_topic:
             output = await _call_model(
                 _activity.INVOKE_MODEL_STREAMING,
-                activity_input,
+                self._build_input(messages, streaming_topic=topic, stop=stop, **kwargs),
                 summary=f"invoke_model_streaming[{self.model}]",
-                **opts,
+                **_resolve_activity_options(self.model, self.activity_options),
             )
+            message = _serde.load_object(output.message)
         else:
-            # No topic configured: fall back to a single response-level chunk.
-            activity_input = self._build_input(messages, None, stop=stop, **kwargs)
-            output = await _call_model(
-                _activity.INVOKE_MODEL,
-                activity_input,
-                summary=self._summary(),
-                **opts,
-            )
-        message = _serde.load_object(output.message)
+            result = await self._agenerate(messages, stop, run_manager, **kwargs)
+            message = result.generations[0].message
         yield ChatGenerationChunk(message=_as_message_chunk(message))
 
     def _stream(
