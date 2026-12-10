@@ -1,16 +1,18 @@
 import time
 from collections.abc import AsyncIterable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import timedelta
 from typing import Any
 
-from strands.models import Model
+from strands.models import Model, ModelCapabilities
+from strands.types.content import Messages
 from strands.types.streaming import StreamEvent
 
 from temporalio import activity
 from temporalio.api.common.v1 import Payload
 from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.converter import PayloadConverter
+from temporalio.exceptions import ApplicationError
 from temporalio.strands_agents._bytes_values import (
     blank_event,
     decode_messages,
@@ -18,6 +20,9 @@ from temporalio.strands_agents._bytes_values import (
     encode_messages,
 )
 from temporalio.strands_agents._heartbeat_decorator import auto_heartbeater
+
+# Keep the modes in the Activity contract stable across Strands versions.
+_PROMPT_CACHING_MODES = ("unsupported", "auto", "cache_points")
 
 
 # Fields are typed as Any because strands TypedDicts (Message, ToolSpec) use
@@ -42,6 +47,7 @@ class _InvokeModelInput:
     # Sent only to the stateful model activities: the agent's model state, such
     # as the last response id.
     model_state: dict[str, Any] | None = None
+    dynamic_trailing_blocks: int | None = None
 
     def __post_init__(self) -> None:
         self.messages = encode_messages(self.messages)
@@ -49,21 +55,24 @@ class _InvokeModelInput:
 
 @dataclass
 class _InvokeModelResult:
-    """A stateful model's events and its updated model state."""
+    """Model events and the updated model state when the call is stateful."""
 
     events: list[dict[str, Any]]
-    model_state: dict[str, Any]
+    model_state: dict[str, Any] | None = None
 
 
 @dataclass
 class _StreamingInvokeModelInput(_InvokeModelInput):
-    streaming_topic: str = ""
+    streaming_topic: str | None = None
     streaming_batch_interval_seconds: float = 0.1
 
 
 @dataclass
 class _ModelConfigInput:
     model_name: str | None
+    # Older Workflows send only the name. They keep using the capabilities
+    # inferred by the Workflow adapter.
+    capability_names: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -77,6 +86,7 @@ class _ModelConfig:
     model_id: str | None = None
     context_window_limit: int | None = None
     stateful: bool = False
+    capabilities: dict[str, bool | str | None] | None = None
 
 
 class ModelActivity:
@@ -120,7 +130,7 @@ class ModelActivity:
 
     @activity.defn(name="strands_get_model_config")
     async def get_model_config(self, input: _ModelConfigInput) -> _ModelConfig:
-        """Return the named model's id and context window limit."""
+        """Return the model settings used by the Workflow."""
         model = self._get_model(input.model_name)
         config = model.get_config()
         model_id = (
@@ -129,10 +139,16 @@ class ModelActivity:
             else getattr(config, "model_id", None)
         )
         limit = model.context_window_limit
+        capabilities = (
+            _read_capabilities(model.model_info.capabilities, input.capability_names)
+            if input.capability_names
+            else None
+        )
         return _ModelConfig(
             model_id=model_id if isinstance(model_id, str) else None,
             context_window_limit=limit if isinstance(limit, int) else None,
             stateful=bool(model.stateful),
+            capabilities=capabilities,
         )
 
     @activity.defn
@@ -191,6 +207,21 @@ class ModelActivity:
         events = await _publish(_stream(model, input, state), input)
         return _InvokeModelResult(events=events, model_state=state)
 
+    @activity.defn(name="strands_invoke_model_with_injected_context")
+    @auto_heartbeater
+    async def invoke_model_with_injected_context(
+        self, input: _StreamingInvokeModelInput
+    ) -> _InvokeModelResult:
+        """Run a model call containing temporary messages on a Worker that checks support."""
+        model = self._get_model(input.model_name)
+        state = dict(input.model_state) if input.model_state is not None else None
+        stream = _stream(model, input, state)
+        if input.streaming_topic is None:
+            events = [encode_event(event) async for event in stream]
+        else:
+            events = await _publish(stream, input)
+        return _InvokeModelResult(events=events, model_state=state)
+
 
 def _warn_if_slower_than_heartbeat(name: str, seconds: float) -> None:
     """Say why a heartbeat timeout may follow a slow model factory.
@@ -215,6 +246,7 @@ def _warn_if_slower_than_heartbeat(name: str, seconds: float) -> None:
 async def _publish(
     stream: AsyncIterable[StreamEvent], input: _StreamingInvokeModelInput
 ) -> list[dict[str, Any]]:
+    assert input.streaming_topic is not None
     events: list[dict[str, Any]] = []
     client = WorkflowStreamClient.from_within_activity(
         batch_interval=timedelta(seconds=input.streaming_batch_interval_seconds),
@@ -254,14 +286,56 @@ def _topic_payload(event: StreamEvent, converter: PayloadConverter) -> Payload:
         return converter.to_payload(blanked)
 
 
+def _read_capabilities(
+    capabilities: ModelCapabilities, names: list[str]
+) -> dict[str, bool | str | None]:
+    # Record only capabilities the Workflow understood when it scheduled
+    # this Activity. A later Strands upgrade must not enable new features
+    # from a result recorded by a newer Activity Worker.
+    result: dict[str, bool | str | None] = {}
+    for capability in fields(capabilities):
+        name = capability.name
+        if name not in names:
+            continue
+        value = getattr(capabilities, name)
+        if name == "prompt_caching" and value not in _PROMPT_CACHING_MODES:
+            value = None
+        if value is None or isinstance(value, (bool, str)):
+            result[name] = value
+    return result
+
+
+def _supports_temporary_messages(capabilities: ModelCapabilities | None) -> bool:
+    # Strands versions before 1.65 do not have this capability.
+    return getattr(capabilities, "temporary_messages", False) is True
+
+
+def _has_injected_context(messages: Messages) -> bool:
+    return any(
+        "injected" in block for message in messages for block in message["content"]
+    )
+
+
 def _stream(
     model: Model, input: _InvokeModelInput, model_state: dict[str, Any] | None = None
 ) -> AsyncIterable[StreamEvent]:
+    messages: Messages = decode_messages(input.messages)
+    if _has_injected_context(messages) and not _supports_temporary_messages(
+        model.model_info.capabilities
+    ):
+        raise ApplicationError(
+            f"Worker model {input.model_name or 'default'!r} does not support temporary "
+            "messages, but the Workflow sent injected context. Run this Activity on "
+            "a Worker whose model supports temporary messages.",
+            type="StrandsTemporaryMessagesUnsupported",
+        )
     kwargs: dict[str, Any] = {}
     if model_state is not None:
         kwargs["model_state"] = model_state
+    if input.dynamic_trailing_blocks is not None:
+        kwargs["dynamic_trailing_blocks"] = input.dynamic_trailing_blocks
     return model.stream(
-        decode_messages(input.messages),
+        messages,
         input.tool_specs,
         input.system_prompt,
         tool_choice=input.tool_choice,

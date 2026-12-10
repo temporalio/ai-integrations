@@ -5,7 +5,7 @@ import inspect
 import logging
 import time
 from collections.abc import AsyncIterable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import timedelta
 from typing import Any
 from uuid import uuid4
@@ -14,12 +14,13 @@ import pytest
 import strands._async
 from strands import Agent, tool
 from strands.agent.conversation_manager import SlidingWindowConversationManager
+from strands.models import ModelCapabilities, ModelInfo
 from strands.multiagent import Swarm
 from strands.multiagent.graph import Graph
 from strands.types.content import Messages
 from strands.types.streaming import StreamEvent
 
-from temporalio import workflow
+from temporalio import activity, workflow
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.common import RetryPolicy
 from temporalio.contrib.workflow_streams import WorkflowStream
@@ -247,6 +248,17 @@ class ConfiguredMockModel(MockModel):
     def get_config(self) -> dict[str, Any]:
         return {"model_id": "mock-1", "context_window_limit": 1000, "api_key": "k"}
 
+    @property
+    def model_info(self) -> ModelInfo:
+        info = super().model_info
+        capabilities: dict[str, Any] = {
+            "prompt_caching": "auto",
+            "forced_tool_choice": False,
+        }
+        if hasattr(info.capabilities, "server_side_summary"):
+            capabilities["server_side_summary"] = True
+        return replace(info, capabilities=replace(info.capabilities, **capabilities))
+
 
 @workflow.defn
 class ModelConfigWorkflow:
@@ -295,12 +307,17 @@ class ModelConfigWorkflow:
             ],
             "context_window_limit": agent.model.context_window_limit,
             "config": agent.model.get_config(),
+            "capabilities": asdict(agent.model.model_info.capabilities),
         }
 
 
 async def test_model_config_reaches_workflow(client: Client):
-    """Workflow code sees the worker model's id and context window limit."""
+    """Workflow code sees the Worker model's public metadata."""
     task_queue = f"test_model_config_reaches_workflow-{uuid4()}"
+    capabilities = asdict(ConfiguredMockModel([]).model_info.capabilities)
+    if "server_side_summary" in capabilities:
+        # The Worker supports it, and the adapter uses client-side summaries.
+        capabilities["server_side_summary"] = False
     # One spare response, so a duplicate that wrongly runs fails the asserts.
     plugin = StrandsPlugin(
         models={
@@ -330,6 +347,7 @@ async def test_model_config_reaches_workflow(client: Client):
             "prompts": ["Hello"],
             "context_window_limit": 1000,
             "config": {"model_id": "mock-1", "context_window_limit": 1000},
+            "capabilities": capabilities,
         }
 
     history = await handle.fetch_history()
@@ -345,6 +363,44 @@ async def test_model_config_reaches_workflow(client: Client):
         workflows=[ModelConfigWorkflow],
         plugins=[plugin],
     ).replay_workflow(history)
+
+
+@activity.defn(name="strands_get_model_config")
+async def _legacy_summary_model_config(_input: dict[str, Any]) -> dict[str, Any]:
+    return {"model_id": "claude-sonnet-5-5"}
+
+
+@workflow.defn
+class LegacySummaryConfigWorkflow:
+    @workflow.run
+    async def run(self) -> bool | None:
+        agent = TemporalAgent(
+            model="mock", start_to_close_timeout=timedelta(seconds=15)
+        )
+        await agent.invoke_async("Hello")
+        return getattr(agent.model.model_info.capabilities, "server_side_summary", None)
+
+
+@pytest.mark.skipif(
+    not hasattr(ModelCapabilities, "server_side_summary"),
+    reason="server-side summaries require Strands 1.65.0 or later",
+)
+async def test_legacy_model_config_uses_client_side_summaries(client: Client) -> None:
+    model = ModelActivity({"mock": lambda: MockModel(["Done!"])})
+    task_queue = f"test_legacy_model_config_uses_client_side_summaries-{uuid4()}"
+    async with Worker(
+        client,
+        task_queue=task_queue,
+        workflows=[LegacySummaryConfigWorkflow],
+        activities=[_legacy_summary_model_config, model.invoke_model],
+        plugins=[StrandsPlugin(models={})],
+    ):
+        assert (
+            await client.execute_workflow(
+                LegacySummaryConfigWorkflow.run, id=task_queue, task_queue=task_queue
+            )
+            is False
+        )
 
 
 class StatefulMockModel(MockModel):
