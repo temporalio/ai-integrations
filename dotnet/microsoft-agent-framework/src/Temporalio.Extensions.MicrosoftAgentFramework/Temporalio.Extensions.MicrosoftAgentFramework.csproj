@@ -4,6 +4,10 @@
     <PackageId>Temporalio.Extensions.MicrosoftAgentFramework</PackageId>
     <RootNamespace>Temporalio.Extensions.MicrosoftAgentFramework</RootNamespace>
     <Version>0.0.0</Version>
+    <PackageValidationBaselineVersion>0.1.0</PackageValidationBaselineVersion>
+    <!-- Development builds keep the 0.0.0 placeholder, below the baseline's assembly version. This file
+         suppresses only that version check (CP0003); release builds pass the tag version and load none. -->
+    <CompatibilitySuppressionFilePath Condition="'$(Version)' == '0.0.0'">DevelopmentVersion.CompatibilitySuppressions.xml</CompatibilitySuppressionFilePath>
     <IsPackable>true</IsPackable>
     <Description>Temporal integration for Microsoft Agent Framework (Public Preview)</Description>
     <PackageTags>temporal;workflow;durable-execution;ai;agents;microsoft-agent-framework</PackageTags>
