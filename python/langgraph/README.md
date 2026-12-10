@@ -477,17 +477,22 @@ Bridge `"updates"`, `"values"` or `"debug"`. In workflow code `astream()` yields
 
 ### Model and tool events from Activities
 
-Set `stream_events_topic="agent-events"` on `LangGraphPlugin` and construct
-`WorkflowStream()` in the Workflow. Call the graph normally with `ainvoke()`
-and subscribe to `agent-events` with `WorkflowStreamClient`. Events from Activity
-nodes and tasks contain `event` and `name` fields, plus `text` on textual model
-chunks. Model and tool inputs and tool results are omitted. Text chunks are
-recorded in Workflow History through stream Signals. Enable this only where
-those chunks are safe to record.
+Configure `LangGraphPlugin(callbacks=[TopicPublisher("agent-events")], ...)`
+using `TopicPublisher` from `temporalio.langgraph`. Construct a
+`WorkflowStream()` in the Workflow, call the graph normally with `ainvoke()`,
+and subscribe to `agent-events` using `WorkflowStreamClient`.
 
-Use `streaming_topic` for raw `get_stream_writer()` values. To receive both kinds
-of payloads on one topic, give `streaming_topic` and `stream_events_topic` the
-same name.
+Activity nodes and tasks publish dictionaries with an `event` and a `name`.
+Events are `model_start`, `token`, `model_end`, `model_error`, `tool_start`,
+`tool_end`, and `tool_error`. Token events include `text` when the model
+streams. Model inputs, tool inputs and outputs, and exception details are
+omitted. Token text is recorded in Workflow History through stream Signals,
+so enable publishing only when that text is safe to record.
+
+To customize event handling, pass factories that take the Activity's
+`WorkflowStreamClient` and return LangChain callback handlers. Keep using
+`streaming_topic` for raw `get_stream_writer()` values. Pass the same topic to
+`streaming_topic` and `TopicPublisher` to receive both kinds of payloads.
 
 ### Retry semantics
 

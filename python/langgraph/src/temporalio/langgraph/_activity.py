@@ -18,7 +18,8 @@ from typing import (
     get_type_hints,
 )
 
-from langchain_core.messages import AIMessageChunk, BaseMessage
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.messages import BaseMessage
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command, Interrupt, Send, TimeoutPolicy
 from pydantic import BaseModel
@@ -28,6 +29,7 @@ from temporalio import activity, workflow
 from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.converter import PayloadConverter
 from temporalio.exceptions import ApplicationError
+from temporalio.langgraph._callbacks import CallbackFactory, activity_callbacks
 from temporalio.langgraph._langgraph_config import (
     context_schema_id,
     get_langgraph_config,
@@ -358,19 +360,17 @@ def wrap_activity(
     context_schemas: dict[str, type[Any]] | None = None,
     value_types: ValueTypes | None = None,
     streaming_topic: str | None = None,
-    stream_events_topic: str | None = None,
+    callbacks: Sequence[CallbackFactory] = (),
     streaming_batch_interval: timedelta = timedelta(milliseconds=100),
 ) -> Callable[[ActivityInput], Awaitable[ActivityOutput]]:
     """Wrap a function as a Temporal activity that handles LangGraph config and interrupts."""
-    from langchain_core.runnables import RunnableLambda
-
     accepts_runtime = "runtime" in signature(func).parameters
     known = value_types if value_types is not None else ValueTypes()
 
     async def wrapper(input: ActivityInput) -> ActivityOutput:
         async def run(
             stream_writer: Callable[[Any], None] | None,
-            event_writer: Callable[[Any], None] | None = None,
+            handlers: list[BaseCallbackHandler] | None = None,
         ) -> ActivityOutput:
             # Sync funcs run on a thread (so the loop keeps flushing the
             # stream client mid-execution); marshal writer calls back to
@@ -396,6 +396,7 @@ def wrap_activity(
                 input.langgraph_config,
                 context_schema=schema,
                 stream_writer=effective_writer,
+                callbacks=handlers,
             )
             values = {"args": list(input.args), "kwargs": input.kwargs}
             if input.value_types:
@@ -406,6 +407,8 @@ def wrap_activity(
             kwargs = dict(values["kwargs"])
             if accepts_runtime:
                 kwargs["runtime"] = runtime
+            if handlers and "config" in kwargs:
+                kwargs["config"] = {**kwargs["config"], "callbacks": handlers}
 
             async def invoke() -> Any:
                 if iscoroutinefunction(func):
@@ -413,36 +416,7 @@ def wrap_activity(
                 return await asyncio.to_thread(func, *args, **kwargs)
 
             try:
-                if event_writer is None:
-                    result = await invoke()
-                else:
-                    result = None
-                    cancellations: list[asyncio.CancelledError] = []
-
-                    async def invoke_with_events(_: None) -> Any:
-                        nonlocal result
-                        try:
-                            result = await invoke()
-                        except asyncio.CancelledError as exc:
-                            cancellations.append(exc)
-                            raise
-                        return result
-
-                    async for event in RunnableLambda(
-                        invoke_with_events
-                    ).astream_events(
-                        None,
-                        version="v2",
-                        include_types=["chat_model", "tool"],
-                    ):
-                        item = {"event": event["event"], "name": event["name"]}
-                        chunk = event["data"].get("chunk")
-                        if isinstance(chunk, AIMessageChunk) and chunk.text:
-                            item["text"] = chunk.text
-                        event_writer(item)
-                    # LangChain suppresses cancellation when joining its event producer.
-                    if cancellations:
-                        raise cancellations[0]
+                result = await invoke()
                 # A top-level Command keeps its own field for older Workflows.
                 output = (
                     {"langgraph_command": _command_to_payload(result)}
@@ -455,23 +429,20 @@ def wrap_activity(
             except GraphInterrupt as e:
                 return ActivityOutput(langgraph_interrupts=e.args[0])
 
-        if streaming_topic is None and stream_events_topic is None:
+        if streaming_topic is None and not callbacks:
             return await run(stream_writer=None)
         async with WorkflowStreamClient.from_within_activity(
             batch_interval=streaming_batch_interval,
         ) as client:
-            return await run(
-                stream_writer=(
-                    client.topic(streaming_topic).publish
-                    if streaming_topic is not None
-                    else None
-                ),
-                event_writer=(
-                    client.topic(stream_events_topic).publish
-                    if stream_events_topic is not None
-                    else None
-                ),
-            )
+            with activity_callbacks(client, callbacks) as handlers:
+                return await run(
+                    stream_writer=(
+                        client.topic(streaming_topic).publish
+                        if streaming_topic is not None
+                        else None
+                    ),
+                    handlers=handlers,
+                )
 
     return wrapper
 

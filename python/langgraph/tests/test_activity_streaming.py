@@ -1,15 +1,17 @@
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from threading import Event
 from typing import Any
 from uuid import uuid4
 
 import pytest
-from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
+from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import BaseMessage
 from langchain_core.outputs import ChatGenerationChunk
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from langgraph.config import get_stream_writer
 from langgraph.graph import START, StateGraph  # pyright: ignore[reportMissingTypeStubs]
@@ -18,7 +20,7 @@ from typing_extensions import TypedDict
 from temporalio import workflow
 from temporalio.client import Client
 from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
-from temporalio.langgraph import LangGraphPlugin, graph
+from temporalio.langgraph import LangGraphPlugin, TopicPublisher, graph
 from temporalio.langgraph._activity import ActivityInput, wrap_activity
 from temporalio.worker import Replayer, Worker
 
@@ -90,7 +92,7 @@ def build_plugin(
         graphs={"activity-streaming-probe": builder},
         default_activity_options={"start_to_close_timeout": timedelta(seconds=15)},
         streaming_topic=writer_topic,
-        stream_events_topic=events_topic,
+        callbacks=[TopicPublisher(events_topic)] if events_topic is not None else (),
         streaming_batch_interval=timedelta(milliseconds=10),
     )
 
@@ -145,7 +147,7 @@ async def test_activity_streams_callbacks_while_running(
                     if writer_topic == "agent":
                         if item.data.get("custom") == "after tool":
                             break
-                    elif item.data.get("event") == "on_tool_end":
+                    elif item.data.get("event") == "tool_end":
                         break
             assert not release.is_set()
             writes = [item for item in captured if "custom" in item]
@@ -161,12 +163,12 @@ async def test_activity_streams_callbacks_while_running(
             assert writes == [{"custom": "before model"}, {"custom": "after tool"}]
             events = [item["event"] for item in captured if "event" in item]
             assert events == [
-                "on_chat_model_start",
-                "on_chat_model_stream",
-                "on_chat_model_stream",
-                "on_chat_model_end",
-                "on_tool_start",
-                "on_tool_end",
+                "model_start",
+                "token",
+                "token",
+                "model_end",
+                "tool_start",
+                "tool_end",
             ]
             assert [item["text"] for item in captured if "text" in item] == ["a", "b"]
             release.set()
@@ -203,10 +205,95 @@ async def test_event_streaming_preserves_cancelled_and_none_results(
         if cancelled:
             raise asyncio.CancelledError("node cancelled")
 
-    wrapped = wrap_activity(node, stream_events_topic="events")
+    wrapped = wrap_activity(node, callbacks=[TopicPublisher("events")])
     input = ActivityInput(args=(), kwargs={}, langgraph_config={})
     if cancelled:
         with pytest.raises(asyncio.CancelledError, match="node cancelled"):
             await wrapped(input)
     else:
         assert (await wrapped(input)).result is None
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_callback_factory_attaches_to_sync_node_config(
+    monkeypatch: pytest.MonkeyPatch,
+    cancelled: bool,
+) -> None:
+    loop = asyncio.get_running_loop()
+    events: list[dict[str, Any]] = []
+    started, finished = asyncio.Event(), asyncio.Event()
+    release_model = Event()
+    closed = False
+    late: list[str] = []
+
+    class BlockingModel(FakeListChatModel):
+        def _stream(self, *args: Any, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
+            loop.call_soon_threadsafe(started.set)
+            assert release_model.wait(5)
+            yield from super()._stream(*args, **kwargs)
+
+    class Topic:
+        def publish(self, event: dict[str, Any]) -> None:
+            assert asyncio.get_running_loop() is loop
+            events.append(event)
+            if closed:
+                late.append(event["event"])
+
+    class Stream:
+        def topic(self, name: str) -> Topic:
+            assert name == "events"
+            return Topic()
+
+    @asynccontextmanager
+    async def open_stream(**_: Any) -> AsyncGenerator[Stream, None]:
+        nonlocal closed
+        try:
+            yield Stream()
+        finally:
+            closed = True
+
+    monkeypatch.setattr(WorkflowStreamClient, "from_within_activity", open_stream)
+
+    factories_called = []
+
+    def factory(stream: WorkflowStreamClient) -> BaseCallbackHandler:
+        factories_called.append(stream)
+        return TopicPublisher("events")(stream)
+
+    def node(config: RunnableConfig) -> str:
+        model = BlockingModel(responses=["ab"])
+        # Forwarding the explicit node config must keep worker callbacks.
+        assert config.get("callbacks")
+        try:
+            return model.invoke("test", config=config).text
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    wrapped = wrap_activity(node, callbacks=[factory])
+    input = ActivityInput(args=(), kwargs={"config": {}}, langgraph_config={})
+    if cancelled:
+        task = asyncio.ensure_future(wrapped(input))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert closed
+        finally:
+            release_model.set()
+        await asyncio.wait_for(finished.wait(), 5)
+        assert late == []
+        assert [item["event"] for item in events] == ["model_start"]
+        return
+
+    release_model.set()
+    result = await wrapped(input)
+    assert result.result == "ab"
+    assert len(factories_called) == 1
+    assert [item["event"] for item in events] == [
+        "model_start",
+        "token",
+        "token",
+        "model_end",
+    ]
+    assert [item["text"] for item in events if "text" in item] == ["a", "b"]

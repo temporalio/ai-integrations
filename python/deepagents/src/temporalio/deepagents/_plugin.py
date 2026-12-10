@@ -22,8 +22,8 @@ inside a ``@workflow.defn`` with no other changes:
 The plugin auto-propagates from a ``Client`` to any ``Worker`` built from it, so
 add it on exactly one side. One instance on the Client and one on the Worker
 are accepted only when they are the same object or were built from the same
-``model_provider``, ``backends`` factories and ``streaming_batch_interval``; any
-other second instance raises ``ValueError``. In the accepted case, the Worker
+``model_provider``, ``backends`` factories, callbacks and streaming settings;
+any other second instance raises ``ValueError``. In the accepted case, the Worker
 instance does not add an activity whose name (or, for a dynamic activity, the
 dynamic slot) is already registered, and still registered after its own step,
 by the same callable, a wrapper of it (``__wrapped__``), or, for a second
@@ -44,7 +44,7 @@ from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import timedelta
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from temporalio import activity as activity_mod
 from temporalio.converter import DataConverter
@@ -54,6 +54,9 @@ from temporalio.deepagents.workflow import DeepAgentsWorkflowError
 from temporalio.plugin import SimplePlugin
 from temporalio.worker import WorkflowRunner
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
+
+if TYPE_CHECKING:
+    from temporalio.deepagents._callbacks import CallbackFactory
 
 # Runtime floor for the Deep Agents control loop. Kept in a constant so
 # static checkers do not narrow `sys.version_info` comparisons into
@@ -84,15 +87,13 @@ class DeepAgentsPlugin(SimplePlugin):
             workflow supplies no argument.
             Configure the same names on every worker polling backend activities;
             credentials and connections belong in these factories.
-        streaming_topic: When set, a model call that LangChain streams runs in
-            the streaming activity, which publishes chunk batches to this
-            workflow-streams topic.
-        streaming_batch_interval: How long the streaming activity coalesces
-            chunks before publishing a batch.
-        stream_events_topic: Publish events from ordinary model and tool Activities
-            on this topic. The Workflow must host a WorkflowStream. To publish
-            both kinds of events on one topic, pass the same topic to
-            streaming_topic and stream_events_topic.
+        streaming_topic: Legacy topic for ``astream()`` executions. Keep the
+            original setting when continuing or replaying those executions.
+            New configurations should use ``callbacks``.
+        callbacks: Worker-side factories called with a WorkflowStreamClient
+            for each model and tool Activity. Use TopicPublisher for live events.
+        streaming_batch_interval: How long the Activity stream client batches
+            events before sending them.
         passthrough_modules: Extra sandbox-passthrough modules, merged with the
             plugin's LangChain/deepagents defaults.
         data_converter: Explicit converter override. ``None`` adapts the client
@@ -110,7 +111,7 @@ class DeepAgentsPlugin(SimplePlugin):
         tool_activity_options: Any = None,
         backends: Mapping[str, Callable[..., Any]] | None = None,
         streaming_topic: str | None = None,
-        stream_events_topic: str | None = None,
+        callbacks: Sequence[CallbackFactory] = (),
         streaming_batch_interval: timedelta = timedelta(milliseconds=100),
         passthrough_modules: Sequence[str] | None = None,
         data_converter: DataConverter | None = None,
@@ -155,14 +156,15 @@ class DeepAgentsPlugin(SimplePlugin):
         self._model_provider = model_provider
         self._backends = dict(backends or {})
         self._streaming_batch_interval = streaming_batch_interval
-        self._stream_events_topic = stream_events_topic
+        self._callbacks = tuple(callbacks)
+        self._streaming_topic = streaming_topic
 
         # The activities that carry the nondeterministic work. model_provider and
         # the batch interval are captured here so API keys never enter an input.
         self._activities = DeepAgentActivities(
             model_provider=model_provider,
             backends=backends,
-            stream_events_topic=stream_events_topic,
+            callbacks=self._callbacks,
             streaming_batch_interval=streaming_batch_interval,
         )
         # Kept apart from the public ``activities`` setting, which callers may change.
@@ -338,7 +340,7 @@ class DeepAgentsPlugin(SimplePlugin):
         """The inputs of ``other``'s activities that differ from this instance's.
 
         ``model_provider`` and each backend factory must be the same object;
-        ``stream_events_topic`` and ``streaming_batch_interval`` must be equal.
+        ``callbacks``, ``streaming_topic`` and ``streaming_batch_interval`` must be equal.
         """
         same_backends = self._backends.keys() == other._backends.keys() and all(
             _same_callable(factory, other._backends[name])
@@ -349,9 +351,8 @@ class DeepAgentsPlugin(SimplePlugin):
                 self._model_provider, other._model_provider
             ),
             "backends": same_backends,
-            "stream_events_topic": (
-                self._stream_events_topic == other._stream_events_topic
-            ),
+            "callbacks": self._callbacks == other._callbacks,
+            "streaming_topic": self._streaming_topic == other._streaming_topic,
             "streaming_batch_interval": (
                 self._streaming_batch_interval == other._streaming_batch_interval
             ),

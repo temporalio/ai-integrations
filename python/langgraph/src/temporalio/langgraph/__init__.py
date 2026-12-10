@@ -6,6 +6,7 @@ execution, automatic retries, and timeouts. It supports both the LangGraph Graph
 API (``StateGraph``) and Functional API (``@entrypoint`` / ``@task``).
 """
 
+from temporalio.langgraph._callbacks import TopicPublisher
 from temporalio.langgraph._plugin import (
     LangGraphPlugin,
     cache,
@@ -15,6 +16,7 @@ from temporalio.langgraph._plugin import (
 
 __all__ = [
     "LangGraphPlugin",
+    "TopicPublisher",
     "cache",
     "entrypoint",
     "graph",
