@@ -36,10 +36,16 @@ def trip_date() -> str:
 
 
 class RecordingModel(MockModel):
-    def __init__(self, temporary_messages: bool) -> None:
+    def __init__(self, temporary_messages: bool, *, stateful: bool = False) -> None:
         super().__init__([{"name": "trip_date", "input": {}}, "December 12", "3 days"])
         self.temporary_messages = temporary_messages
+        self._stateful = stateful
         self.calls: list[tuple[Messages, int | None]] = []
+        self.previous_call_counts: list[int] = []
+
+    @property
+    def stateful(self) -> bool:
+        return self._stateful
 
     @property
     def model_info(self) -> ModelInfo:
@@ -55,6 +61,11 @@ class RecordingModel(MockModel):
         self, messages: Messages, *args: Any, **kwargs: Any
     ) -> AsyncIterable[StreamEvent]:
         self.calls.append((deepcopy(messages), kwargs.get("dynamic_trailing_blocks")))
+        model_state: dict[str, int] | None = kwargs.get("model_state")
+        if self.stateful and model_state is not None:
+            previous_calls = model_state.get("calls", 0)
+            self.previous_call_counts.append(previous_calls)
+            model_state["calls"] = previous_calls + 1
         async for event in super().stream(messages, *args, **kwargs):
             yield event
 
@@ -77,20 +88,27 @@ class ContextInjectorWorkflow:
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
 @pytest.mark.parametrize(
-    "temporary_messages",
+    ("temporary_messages", "stateful"),
     [
-        pytest.param(False, id="cache_hint"),
+        pytest.param(False, False, id="cache_hint"),
         pytest.param(
             True,
+            False,
             marks=_REQUIRES_TEMPORARY_MESSAGES,
             id="temporary_messages",
+        ),
+        pytest.param(
+            True,
+            True,
+            marks=_REQUIRES_TEMPORARY_MESSAGES,
+            id="stateful_temporary_messages",
         ),
     ],
 )
 async def test_context_injector_matches_plain_strands(
-    client: Client, streaming: bool, temporary_messages: bool
+    client: Client, streaming: bool, temporary_messages: bool, stateful: bool
 ) -> None:
-    native_model = RecordingModel(temporary_messages)
+    native_model = RecordingModel(temporary_messages, stateful=stateful)
     agent = Agent(
         model=native_model,
         tools=[trip_date],
@@ -99,7 +117,7 @@ async def test_context_injector_matches_plain_strands(
     for question in _QUESTIONS:
         await agent.invoke_async(question)
 
-    worker_model = RecordingModel(temporary_messages)
+    worker_model = RecordingModel(temporary_messages, stateful=stateful)
     plugin = StrandsPlugin(models={"recording": lambda: worker_model})
     task_queue = f"test_context_injector-{uuid4()}"
     async with Worker(
@@ -122,29 +140,54 @@ async def test_context_injector_matches_plain_strands(
             "injected": {"text": _CONTEXT, "source": "strands:context-injector"}
         } in first_messages[0]["content"]
         assert after_tool_messages[: len(first_messages)] == first_messages
-        assert second_turn_messages[: len(after_tool_messages)] == after_tool_messages
+        if stateful:
+            assert worker_model.previous_call_counts == [0, 1, 2]
+        else:
+            assert (
+                second_turn_messages[: len(after_tool_messages)] == after_tool_messages
+            )
     else:
         assert [first[1], after_tool[1], second_turn[1]] == [1, None, 1]
 
 
 @_REQUIRES_TEMPORARY_MESSAGES
 @pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize(
+    ("upgraded", "error_type", "error_message"),
+    [
+        pytest.param(
+            False,
+            "NotFoundError",
+            "is not registered on this worker",
+            id="legacy_worker",
+        ),
+        pytest.param(
+            True,
+            "StrandsTemporaryMessagesUnsupported",
+            "Worker model 'recording' does not support temporary messages",
+            id="incompatible_model",
+        ),
+    ],
+)
 async def test_injected_context_requires_compatible_model_activity(
-    client: Client, streaming: bool
+    client: Client, streaming: bool, upgraded: bool, error_type: str, error_message: str
 ) -> None:
     config = ModelActivity({"recording": lambda: RecordingModel(True)})
     worker_model = RecordingModel(False)
     invoke = ModelActivity({"recording": lambda: worker_model})
+    # The config result comes from the upgraded deployment. The model Activity
+    # sees only the Activity types registered by the model Worker's version.
+    activities = (
+        [invoke.invoke_model_with_injected_context]
+        if upgraded
+        else [invoke.invoke_model, invoke.invoke_model_streaming]
+    )
     task_queue = f"test_incompatible_context_model-{uuid4()}"
     async with Worker(
         client,
         task_queue=task_queue,
         workflows=[ContextInjectorWorkflow],
-        activities=[
-            config.get_model_config,
-            invoke.invoke_model,
-            invoke.invoke_model_streaming,
-        ],
+        activities=[config.get_model_config, *activities],
         plugins=[StrandsPlugin(models={})],
     ):
         with pytest.raises(WorkflowFailureError) as error:
@@ -157,11 +200,10 @@ async def test_injected_context_requires_compatible_model_activity(
 
     activity_error = error.value.cause
     assert isinstance(activity_error, ActivityError)
+    assert activity_error.activity_type == "strands_invoke_model_with_injected_context"
     cause = activity_error.cause
     assert isinstance(cause, ApplicationError)
-    assert cause.type == "StrandsTemporaryMessagesUnsupported"
-    assert (
-        "Worker model 'recording' does not support temporary messages" in cause.message
-    )
+    assert cause.type == error_type
+    assert error_message in cause.message
     assert not cause.non_retryable
     assert not worker_model.calls

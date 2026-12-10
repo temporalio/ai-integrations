@@ -52,15 +52,15 @@ class _InvokeModelInput:
 
 @dataclass
 class _InvokeModelResult:
-    """A stateful model's events and its updated model state."""
+    """Model events and the updated model state when the call is stateful."""
 
     events: list[dict[str, Any]]
-    model_state: dict[str, Any]
+    model_state: dict[str, Any] | None = None
 
 
 @dataclass
 class _StreamingInvokeModelInput(_InvokeModelInput):
-    streaming_topic: str = ""
+    streaming_topic: str | None = None
     streaming_batch_interval_seconds: float = 0.1
 
 
@@ -196,6 +196,21 @@ class ModelActivity:
         events = await _publish(_stream(model, input, state), input)
         return _InvokeModelResult(events=events, model_state=state)
 
+    @activity.defn(name="strands_invoke_model_with_injected_context")
+    @auto_heartbeater
+    async def invoke_model_with_injected_context(
+        self, input: _StreamingInvokeModelInput
+    ) -> _InvokeModelResult:
+        """Run a model call containing temporary messages on a Worker that checks support."""
+        model = self._get_model(input.model_name)
+        state = dict(input.model_state) if input.model_state is not None else None
+        stream = _stream(model, input, state)
+        if input.streaming_topic is None:
+            events = [encode_event(event) async for event in stream]
+        else:
+            events = await _publish(stream, input)
+        return _InvokeModelResult(events=events, model_state=state)
+
 
 def _warn_if_slower_than_heartbeat(name: str, seconds: float) -> None:
     """Say why a heartbeat timeout may follow a slow model factory.
@@ -220,6 +235,7 @@ def _warn_if_slower_than_heartbeat(name: str, seconds: float) -> None:
 async def _publish(
     stream: AsyncIterable[StreamEvent], input: _StreamingInvokeModelInput
 ) -> list[dict[str, Any]]:
+    assert input.streaming_topic is not None
     events: list[dict[str, Any]] = []
     client = WorkflowStreamClient.from_within_activity(
         batch_interval=timedelta(seconds=input.streaming_batch_interval_seconds),
@@ -264,13 +280,17 @@ def _supports_temporary_messages(model: Model) -> bool:
     return bool(getattr(model.model_info.capabilities, "temporary_messages", False))
 
 
+def _has_injected_context(messages: Messages) -> bool:
+    return any(
+        "injected" in block for message in messages for block in message["content"]
+    )
+
+
 def _stream(
     model: Model, input: _InvokeModelInput, model_state: dict[str, Any] | None = None
 ) -> AsyncIterable[StreamEvent]:
     messages: Messages = decode_messages(input.messages)
-    if any(
-        "injected" in block for message in messages for block in message["content"]
-    ) and not _supports_temporary_messages(model):
+    if _has_injected_context(messages) and not _supports_temporary_messages(model):
         raise ApplicationError(
             f"Worker model {input.model_name or 'default'!r} does not support temporary "
             "messages, but the Workflow sent injected context. Run this Activity on "

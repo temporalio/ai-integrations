@@ -19,6 +19,7 @@ from temporalio.workflow import ActivityCancellationType, VersioningIntent
 from ._bytes_values import decode_event
 from ._model_activity import (
     ModelActivity,
+    _has_injected_context,
     _InvokeModelInput,
     _InvokeModelResult,
     _ModelConfig,
@@ -203,8 +204,12 @@ class TemporalModel(Model):
         # support register.
         model_state: dict[str, Any] | None = kwargs.get("model_state")
         sent_state = dict(model_state or {}) if self._stateful else None
+        # Only Workers with the capability check register the injected-context Activity.
+        has_injected_context = self._temporary_messages and _has_injected_context(
+            messages
+        )
         try:
-            if self._streaming_topic is not None:
+            if self._streaming_topic is not None or has_injected_context:
                 streaming_input = _StreamingInvokeModelInput(
                     model_name=self._model_name,
                     messages=messages,
@@ -218,7 +223,14 @@ class TemporalModel(Model):
                     model_state=sent_state,
                     dynamic_trailing_blocks=dynamic_trailing_blocks,
                 )
-                if sent_state is None:
+                if has_injected_context:
+                    result = await workflow.execute_activity_method(
+                        ModelActivity.invoke_model_with_injected_context,
+                        streaming_input,
+                        **self._options,
+                    )
+                    events = _apply_state(result, model_state)
+                elif sent_state is None:
                     events = await workflow.execute_activity_method(
                         ModelActivity.invoke_model_streaming,
                         streaming_input,
@@ -276,7 +288,7 @@ def _apply_state(
     result: _InvokeModelResult, model_state: dict[str, Any] | None
 ) -> list[dict[str, Any]]:
     """Copy a stateful model's updated state into the agent's and return its events."""
-    if model_state is not None:
+    if model_state is not None and result.model_state is not None:
         model_state.clear()
         model_state.update(result.model_state)
     return result.events

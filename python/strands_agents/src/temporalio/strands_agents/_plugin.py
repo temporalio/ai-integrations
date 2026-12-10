@@ -136,6 +136,7 @@ class StrandsPlugin(SimplePlugin):
                     ma.invoke_model_streaming,
                     ma.invoke_stateful_model,
                     ma.invoke_stateful_model_streaming,
+                    ma.invoke_model_with_injected_context,
                     ma.get_model_config,
                 ]
             )
