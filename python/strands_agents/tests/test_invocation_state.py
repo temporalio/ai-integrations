@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import pytest
 from strands import ToolContext, tool
+from strands.middleware import InvokeModelStage
 from strands.models import Model
 from strands.types.streaming import StreamEvent
 
@@ -15,7 +16,11 @@ from temporalio.api.enums.v1 import EventType
 from temporalio.client import Client, WorkflowHistory
 from temporalio.contrib.workflow_streams import WorkflowStream
 from temporalio.strands_agents import StrandsPlugin, TemporalAgent
-from temporalio.strands_agents._temporal_model import _activity_invocation_state
+from temporalio.strands_agents._temporal_model import (
+    _TOOL_EXECUTOR_RAN,
+    TemporalModel,
+    _activity_invocation_state,
+)
 from temporalio.worker import Replayer, Worker
 from tests.common import load_history
 from tests.mock_model import MockModel
@@ -269,20 +274,94 @@ async def test_history_recorded_before_the_fix_replays():
     ).replay_workflow(history)
 
 
-def test_executor_copies_left_by_another_agent_are_omitted_without_changing_the_live_dict(
-    monkeypatch: pytest.MonkeyPatch,
+@workflow.defn
+class _SecondInvocationWorkflow:
+    @workflow.run
+    async def run(self, copy_in_middleware: bool) -> str:
+        agent = TemporalAgent(
+            model="scripted",
+            system_prompt="Answer briefly.",
+            tools=[probe],
+            start_to_close_timeout=timedelta(seconds=15),
+        )
+        if copy_in_middleware:
+            # Middleware may give the model call a shallow copy of the dict.
+            agent.add_middleware(
+                InvokeModelStage.Input,
+                lambda context: context.replace(
+                    invocation_state={
+                        **context.invocation_state,
+                        "middleware_key": "middleware_value",
+                    }
+                ),
+            )
+        # The second invocation reuses the dict the first one's tool call wrote
+        # its copies into.
+        state: dict[str, Any] = {"user_key": "user_value"}
+        await agent.invoke_async("Probe, then answer.", invocation_state=state)
+        result = await agent.invoke_async("Answer again.", invocation_state=state)
+        return str(result)
+
+
+@pytest.mark.parametrize("copy_in_middleware", [False, True])
+async def test_executor_copies_stay_out_of_a_reused_or_copied_dict(
+    client: Client, copy_in_middleware: bool
 ):
+    _ScriptedRecordingModel.received.clear()
+    task_queue = f"test_invocation_state_reused-{uuid4()}"
+    plugin = StrandsPlugin(
+        models={
+            "scripted": lambda: _ScriptedRecordingModel(
+                [{"name": "probe", "input": {}}, "Done.", "Again."]
+            )
+        }
+    )
+
+    async with Worker(
+        client,
+        task_queue=task_queue,
+        workflows=[_SecondInvocationWorkflow],
+        plugins=[plugin],
+        max_cached_workflows=0,
+    ):
+        handle = await client.start_workflow(
+            _SecondInvocationWorkflow.run,
+            copy_in_middleware,
+            id=f"test_invocation_state_reused_{uuid4()}",
+            task_queue=task_queue,
+        )
+        assert await handle.result() == "Again.\n"
+
+    extra = {"middleware_key": "middleware_value"} if copy_in_middleware else {}
+    before_tool, after_tool, next_invocation = _ScriptedRecordingModel.received
+    assert before_tool == {"user_key": "user_value", "request_state": {}, **extra}
+    after = {"user_key": "user_value", "tool_key": "tool_value", "request_state": {}}
+    assert after_tool == {**after, **extra}
+    assert next_invocation == {**after, **extra}
+
+    history = await handle.fetch_history()
+    await Replayer(
+        workflows=[_SecondInvocationWorkflow], plugins=[plugin]
+    ).replay_workflow(history)
+
+
+@pytest.fixture
+def plain_logger(monkeypatch: pytest.MonkeyPatch) -> None:
     # Outside a workflow, the debug log about dropped keys needs a plain logger.
     monkeypatch.setattr(workflow, "logger", logging.getLogger(__name__))
+
+
+@pytest.mark.usefixtures("plain_logger")
+def test_executor_copies_left_by_another_agent_are_omitted_without_changing_the_live_dict():
     # Agents in a Swarm or Graph share one invocation_state, so a model call can
     # follow another agent's tool call: its copies are left out too.
-    other_model = MockModel([])
     live: dict[str, Any] = {
         "agent": object(),
-        "model": other_model,
+        "model": MockModel([]),
         "messages": [{"role": "user", "content": [{"text": "hi"}]}],
         "system_prompt": "Answer briefly.",
         "tool_config": {"tools": [], "toolChoice": {"auto": {}}},
+        _TOOL_EXECUTOR_RAN: True,
         "request_state": {},
         "user_key": "user_value",
     }
@@ -293,7 +372,34 @@ def test_executor_copies_left_by_another_agent_are_omitted_without_changing_the_
         "user_key": "user_value",
     }
     assert live == before
-    # With no tool call yet, a caller's keys with those names are sent.
+
+
+@pytest.mark.usefixtures("plain_logger")
+def test_a_model_in_the_dict_before_any_tool_call_keeps_the_callers_keys():
+    # A caller or a hook can put a model in the dict before any tool runs; only
+    # the executor's own write is a sign that the names hold its copies.
     assert _activity_invocation_state(
-        {"messages": "the caller's", "system_prompt": "the caller's"}
+        {
+            "model": TemporalModel("other"),
+            "messages": "the caller's",
+            "system_prompt": "the caller's",
+        }
     ) == {"messages": "the caller's", "system_prompt": "the caller's"}
+
+
+class _Proxy:
+    """A value that, like some workflow-sandbox proxies, raises on ``__class__``."""
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "__class__":
+            raise ValueError("not available here")
+        return super().__getattribute__(name)
+
+
+@pytest.mark.usefixtures("plain_logger")
+@pytest.mark.parametrize("ran", [False, True])
+def test_a_value_that_raises_on_class_access_is_dropped_without_failing(ran: bool):
+    state: dict[str, Any] = {"model": _Proxy(), "user_key": "user_value"}
+    if ran:
+        state[_TOOL_EXECUTOR_RAN] = True
+    assert _activity_invocation_state(state) == {"user_key": "user_value"}

@@ -6,7 +6,7 @@ from typing import Any
 from strands import Agent
 from strands.agent._concurrency import _ConcurrencyController, _InflightInvocation
 from strands.agent.conversation_manager import NullConversationManager
-from strands.hooks import BeforeModelCallEvent
+from strands.hooks import BeforeModelCallEvent, BeforeToolCallEvent, HookOrder
 from strands.tools.registry import ToolRegistry
 from strands.types.agent import AgentInput
 from strands.types.content import Messages
@@ -20,7 +20,7 @@ from temporalio.workflow import ActivityCancellationType, VersioningIntent
 
 from ._temporal_mcp_client import MCPToolNameConflictError, TemporalMCPClient
 from ._temporal_mcp_tool import TemporalMCPTool
-from ._temporal_model import TemporalModel
+from ._temporal_model import _TOOL_EXECUTOR_RAN, TemporalModel
 from ._temporal_sandbox import TemporalSandbox
 from ._workflow_failure import agent_loop_errors_fail_workflow
 
@@ -41,6 +41,13 @@ def _activity_errors_end_turn() -> bool:
     # so a run that started an invocation before the patch keeps getting
     # EventLoopException. The SDK memoizes the answer for the rest of the run.
     return workflow.patched(_ACTIVITY_ERRORS_END_TURN_PATCH)
+
+
+def _mark_tool_executor_ran(event: BeforeToolCallEvent) -> None:
+    # Strands' tool executor has just written its copies of the conversation
+    # into this dict; TemporalModel leaves them out of model activity inputs
+    # from now on.
+    event.invocation_state[_TOOL_EXECUTOR_RAN] = True
 
 
 def _server_name(tool: AgentTool) -> str:
@@ -222,6 +229,14 @@ class TemporalAgent(Agent):
         # BeforeModelCallEvent hook, which runs on the workflow loop just before
         # the registry is read each turn. cache_tools=True lists once (guarded
         # by _fetched); cache_tools=False re-lists every turn.
+        # Ahead of every other callback, SDK_FIRST ones included, so none of
+        # them can make a model call with the executor's copies unmarked.
+        self.hooks.add_callback(
+            BeforeToolCallEvent,
+            _mark_tool_executor_ran,
+            order=HookOrder.SDK_FIRST - 1,
+        )
+
         self._mcp_providers = [
             provider
             for provider in self.tool_registry._tool_providers

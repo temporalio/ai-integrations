@@ -52,24 +52,32 @@ def _filter_serializable(state: dict[str, Any]) -> dict[str, Any]:
 # record the conversation twice in every later model activity input.
 _TOOL_EXECUTOR_KEYS = ("messages", "system_prompt", "tool_config")
 
+# TemporalAgent's BeforeToolCallEvent callback, which runs first, sets this key
+# in invocation_state. Strands fires that event right after the executor writes
+# its copies, so the key says the copies are in the dict. The README names it:
+# never change it.
+_TOOL_EXECUTOR_RAN = "temporalio.strands_agents:tool_executor_ran"
+
 
 def _activity_invocation_state(state: dict[str, Any] | None) -> dict[str, Any]:
     """Return the copy of ``state`` that a model activity input carries.
 
     The live dict is never changed: tools and hooks in the workflow keep seeing
-    every key. Only the tool executor writes a ``Model`` under ``"model"``, in
-    the same update as its copies of the conversation, so once it is there those
-    names hold the executor's values (it overwrote any caller value with the same
-    name) and are left out. Before any tool call, a caller's value under one of
-    those names is sent as before. The check does not compare with the current
-    agent, because agents in a Swarm or Graph share one invocation_state and
-    another agent's tool call leaves that agent's copies behind.
+    every key. Once ``_TOOL_EXECUTOR_RAN`` is in it, the executor's names hold
+    the executor's copies (it overwrote any caller value with the same name),
+    so they are left out, with the key itself. Before any tool call, a caller's
+    value under one of those names is sent as before. The key stays in the
+    dict, so a dict passed to another invocation, or shared by the agents of a
+    Swarm or Graph, keeps leaving out copies that an earlier tool call left
+    behind. Values are only looked up by key, never inspected.
     """
     if not state:
         return {}
-    if isinstance(state.get("model"), Model):
+    if _TOOL_EXECUTOR_RAN in state:
         state = {
-            key: value for key, value in state.items() if key not in _TOOL_EXECUTOR_KEYS
+            key: value
+            for key, value in state.items()
+            if key not in _TOOL_EXECUTOR_KEYS and key != _TOOL_EXECUTOR_RAN
         }
     return _filter_serializable(state)
 
