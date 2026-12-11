@@ -23,6 +23,11 @@ dependencies = [
   "pydantic>=2,<3",
 ]
 
+[project.optional-dependencies]
+# NexusService needs the connector, which requires temporalio>=1.38.0. It is an
+# extra so Activity-only users keep the lower SDK floor.
+nexus = ["temporalio-nexus-mcp>=0.1.0,<0.2"]
+
 [project.urls]
 Homepage = "https://github.com/temporalio/ai-integrations/tree/main/python/mcp"
 Repository = "https://github.com/temporalio/ai-integrations"
@@ -38,6 +43,7 @@ module-name = "temporalio.mcp"
 
 [dependency-groups]
 dev = [
+  "temporalio-nexus-mcp>=0.1.0,<0.2",
   "pyright>=1.1.414,<2",
   "basedpyright>=1.40.2,<2",
   "mypy>=1.20.2,<2",
@@ -56,7 +62,7 @@ dev = [
 default-groups = ["dev"]
 required-version = ">=0.13.0,<0.14"              # same value in scripts/pyproject.toml; CI reads it via setup-uv version-file
 exclude-newer = "2 weeks"                        # org supply-chain cooldown for third-party packages
-exclude-newer-package = { temporalio = false }   # the SDK is exempt: releases must be adoptable on day one
+exclude-newer-package = { temporalio = false, temporalio-nexus-mcp = false }   # first-party packages are exempt: SDK and temporalio-nexus-mcp releases must be adoptable on day one
 cache-keys = [{ file = "pyproject.toml" }, { file = "README.md" }, { file = "src/**/*" }]
 
 [tool.pytest.ini_options]
