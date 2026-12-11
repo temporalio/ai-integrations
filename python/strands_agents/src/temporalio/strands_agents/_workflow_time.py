@@ -8,6 +8,7 @@ in the same worker keep their normal clocks.
 """
 
 import importlib
+import importlib.util
 import threading
 import time
 from typing import Any
@@ -34,11 +35,16 @@ _install_lock = threading.Lock()
 def install_workflow_time() -> None:
     """Adapt Strands' timing dependencies for both Workers and Replayers."""
     with _install_lock:
-        names = (
+        names = [
             "strands.telemetry.metrics",
             "strands.event_loop.streaming",
             "strands.tools.executors._executor",
-        )
+        ]
+        # Strands 1.65 records the stream start in ModelProxy and the first
+        # content timestamp in the streaming module.
+        model_proxy = "strands.models._model_proxy"
+        if importlib.util.find_spec(model_proxy) is not None:
+            names.append(model_proxy)
         modules = [importlib.import_module(name) for name in names]
         for module in modules:
             clock = getattr(module, "time", None)

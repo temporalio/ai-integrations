@@ -6,7 +6,7 @@ This package provides the integration layer between the Google ADK and Temporal.
 
 ## Install
 
-Requires Python 3.11+ and Google ADK 2.12.0+.
+Requires Python 3.11+ and Google ADK 2.14.1+.
 
 LiteLLM models require Python 3.11 through 3.14: LiteLLM's
 [`fastuuid`](https://pypi.org/project/fastuuid/) dependency does not yet support

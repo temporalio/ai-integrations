@@ -112,6 +112,10 @@ Worker(..., plugins=[StrandsPlugin(models={
 
 Each `TemporalAgent` carries its own activity options (timeouts, retry policy, task queue, streaming topic) and dispatches to the shared model activity, which resolves the model name against the registered factories at runtime. A name not present in `models` raises `ValueError` inside the activity.
 
+Each model call is one activity: `invoke_model`, or `invoke_model_streaming` with a `streaming_topic`, and `strands_invoke_stateful_model` or `strands_invoke_stateful_model_streaming` for a stateful model (see below). Its input holds the messages, system prompt and tool specs the model gets, and its result holds every stream event of the model's response. Both are recorded in the workflow history and count against Temporal's payload size limit, so a long conversation, or large images and documents in it, can pass that limit. Use a `conversation_manager` to keep the conversation within it.
+
+The `invocation_state` you pass to `invoke_async` or `stream_async` reaches the worker model's `stream()` with the keys whose values serialize to JSON; the others, such as the `agent` that Strands adds, are dropped. Keys that hooks and tools add in the workflow are sent with later model calls, as is Strands' `request_state`. Hooks and tools always see the whole dict. Before each tool call, Strands' tool executor also writes the agent's `messages`, `system_prompt` and a `tool_config` into `invocation_state`, for backwards compatibility, and natively every later model call gets them. The plugin leaves them out of the model activity input: the model gets the same messages, system prompt and tool specs as `stream()` arguments, and recording them twice would nearly double the size of every later model call's input in the history. The plugin knows the executor has run by the agent's `TemporalModel` that the executor writes under `model`. A value you pass under one of those names is still sent before the first tool call that writes into the dict. After it, Strands has replaced the value with its own copy, so nothing is sent under those names, including a value that a hook or tool writes there later; use another name for state the model must get. The model stays in the dict, so this also holds for a dict you pass to another invocation and for one that the agents of a Swarm or Graph share. If you or a hook put the agent's own model (`agent.model`) under `model`, the plugin treats the dict the same way from then on.
+
 `heartbeat_timeout` defaults to 10 seconds. The model activities heartbeat on a timer, so a cancel reaches a running model call and a lost worker is noticed before the start-to-close timeout. Pass `heartbeat_timeout=None` to turn heartbeats off. The timer runs on the worker's event loop, so a model factory or model call that blocks that loop for longer than the timeout fails with a heartbeat timeout on a healthy worker. In Strands 1.56.0, `SageMakerAIModel` and `LlamaAPIModel` call their synchronous clients on the loop: pass `heartbeat_timeout=None` (or a longer timeout) for them. A factory slower than the timeout logs a warning on the worker.
 
 Before its first invocation in a workflow, each `TemporalAgent` reads the worker model's `model_id` and `context_window_limit` with the `strands_get_model_config` activity, using the agent's activity options. `agent.model.get_config()` returns them, so proactive compression, `context_manager="auto"` and Strands' tracing use the real model's window and id, as they do natively. No other part of the model's config is sent to the workflow. The read is a new activity, so a run whose agent ran before you deploy this version fails to replay on it: let those runs finish first, or use Worker Versioning.
@@ -127,6 +131,8 @@ A run that continues as new starts with no messages when its model is stateful, 
 A model call that fails with a context window overflow raises `ContextWindowOverflowException` in the workflow, so Strands reduces the conversation and calls the model again, as it does natively. Releases before 1.0 let the overflow reach the workflow as an `ActivityError`, and later builds of `main` gated the change with a patch marker, which this version no longer reads. So a run that hit an overflow before you deploy this version fails to replay on it with `[TMPRL1100]`, and a run that hits one on this version fails to replay on an earlier version. Let those runs finish on their original workers before you upgrade, or keep them there with Worker Versioning, and do not roll workers back to an earlier version while runs that hit an overflow on this version are open.
 
 When the model gives no valid structured output, or stops at its token limit, Strands raises `StructuredOutputException` or `MaxTokensReachedException` in the workflow, as it does natively, and workflow code can catch it. If one escapes the workflow's run method or a signal handler, the workflow fails with a retryable `ApplicationError` of that type, so a workflow retry policy can start another run. It doesn't fail the workflow task: the model's answers are in the history, so a retried workflow task would get the same answers and fail again. If one escapes an update handler, only the update fails: the caller gets a `WorkflowUpdateFailedError` whose cause is that `ApplicationError`, and the workflow keeps running, so its retry policy doesn't apply. This is gated by the patch `temporalio.strands_agents.agent-loop-errors-fail-workflow`, checked before an invocation's first activity; runs that started an invocation on an earlier version keep failing the workflow task, so a workflow code fix can still recover them.
+
+A model activity that fails for good, times out or is cancelled raises its `ActivityError` from `invoke_async()`, so if the workflow does not catch it, the run fails or is cancelled. That includes the model call after a tool call, which Strands makes inside the cycle that ran the tool and whose error it wraps in an `EventLoopException`; on its own, that exception would only fail the workflow task on every attempt, and a cancel would never end the run. `TemporalAgent` raises any `ActivityError` that Strands wrapped this way as itself, with the activity's failure as its cause, so workflow code catches it as `ActivityError` after a tool call too. This is gated by the patch `temporalio.strands_agents.activity-errors-end-turn`, checked before an invocation's first activity: runs that started an invocation on an earlier version keep getting the `EventLoopException`, so workflow code that caught it replays unchanged, and a run whose workflow task kept failing on it keeps doing so until you fix the workflow code, reset or terminate it. Workflow code that catches `EventLoopException` for a failed model call should catch `ActivityError` too.
 
 ## Retries
 
@@ -650,7 +656,7 @@ uv add "temporalio-strands-agents[mcp]"
 
 `StrandsPlugin(mcp_clients=...)` takes a mapping of `name → mcp.Client factory`. The worker calls a factory each time it opens a connection, so return a new `mcp.Client` and transport from every call, and do not cache it. The plugin registers the `temporalio-mcp` activities for each server, such as `temporalio.mcp.{name}.list-tools` and `temporalio.mcp.{name}.call-tool`. Workflow-side, `TemporalMCPClient(server="name")` is a pure handle: it references the server by name, discovers tools by running `list-tools`, and carries the per-call activity options.
 
-These are the activities that `temporalio.mcp.MCPPlugin` registers, so `temporalio.mcp.TemporalMCPClient` can also use these servers, for prompts and resources for example, as long as it passes no `factory_argument`. Don't register the same server name through `MCPPlugin` or `OpenAIAgentsPlugin` on the same worker: Temporal rejects the duplicate activity types.
+These are the activities that `temporalio.mcp.MCPPlugin` registers, so `temporalio.mcp.TemporalMCPClient` can also use these servers, for prompts and resources for example. It must pass a `factory_argument` exactly when the server's factory takes one (see [Passing an argument to the factory](#passing-an-argument-to-the-factory)). Don't register the same server name through `MCPPlugin` or `OpenAIAgentsPlugin` on the same worker: Temporal rejects the duplicate activity types.
 
 ```python
 from mcp import Client, StdioServerParameters, stdio_client
@@ -681,6 +687,50 @@ Worker(
 
 Connection options such as `elicitation_callback` or `read_timeout_seconds` go on the `mcp.Client`. A tool call that needs several rounds (`InputRequiredResult`) runs all of them inside one call-tool activity, through the `mcp.Client`'s callbacks.
 
+### Passing an argument to the factory
+
+A factory can take one argument from the workflow, so it can tell which workflow or caller it serves: for example, to look up one caller's credentials on the worker from an id the workflow sends, so the credentials never enter workflow history. Give the factory one required positional parameter, and pass the value as `factory_argument` to `TemporalMCPClient`:
+
+```python
+# worker
+def github_for(user_id: str) -> Client:
+    token = load_github_token(user_id)  # your lookup, run on the worker
+    return Client(
+        StdioServerParameters(
+            command="github-mcp-server",
+            args=["stdio"],
+            env={"GITHUB_PERSONAL_ACCESS_TOKEN": token},
+        )
+    )
+
+StrandsPlugin(mcp_clients={"github": github_for})
+
+# workflow
+@workflow.defn
+class MyWorkflow:
+    @workflow.run
+    async def run(self, user_id: str, prompt: str) -> str:
+        github = TemporalMCPClient(server="github", factory_argument=user_id)
+        agent = TemporalAgent(start_to_close_timeout=timedelta(seconds=60), tools=[github])
+        return str(await agent.invoke_async(prompt))
+```
+
+The argument is chosen by whoever starts the workflow, so it says which caller the run claims to serve, not who that caller is. In the example, anyone who can start `MyWorkflow` can name any `user_id` and use that user's token. Check that the caller may act for the id before starting the workflow, for example by taking it from the authenticated session instead of the request body, or have the factory check that binding itself.
+
+The factory's signature decides whether it takes the argument:
+
+- A factory that can be called with no arguments takes none. It is always called with no arguments, so a defaulted parameter keeps its default: `lambda params=params: Client(params)` in a loop over servers still gets its own `params`.
+- A factory with exactly one required positional parameter takes the argument, as `def github_for(user_id)` above. Other parameters must have defaults.
+- Any other signature, such as two required parameters or a required keyword-only parameter, makes `StrandsPlugin(...)` raise `TypeError`, so the worker doesn't start.
+
+A `TemporalMCPClient` must pass a `factory_argument` exactly when its server's factory takes one; `None`, the default, means no argument. If it passes one to a factory that takes none, or none to a factory that takes one, that handle's MCP activities fail without retries with type `MCPServerFactoryArgumentError`, and a message that names the server.
+
+With an argument, each MCP activity (every `list-tools` and every `call-tool`) calls the factory, opens its own connection, a new process for stdio, and closes it when the activity ends. These connections are never pooled or shared between workflows, and `mcp_connection_idle_timeout` does not apply to them. With `cache_tools=False`, the default, that is one connection for the listing on every agent turn plus one per tool call, so consider `cache_tools=True`.
+
+The argument is part of the input of every MCP activity, so it is recorded in workflow history and, without a payload codec, visible in the Temporal UI. Never pass a secret: pass an identifier and resolve the secret inside the factory. It must be JSON data: `str`, `int`, finite `float`, `bool`, `None`, and lists and dicts with `str` keys of those. NaN and infinities are refused, because JSON has no such numbers. The factory receives it unchanged. Anything else, such as a tuple, a dataclass or a Pydantic model, makes `TemporalMCPClient(...)` raise `TypeError`, because the worker would receive a list or a dict instead. That includes subclasses of those types, such as `StrEnum` and `IntEnum` members, which the worker would receive as a plain `str` or `int`: pass the member's `.value`. The handle keeps a copy of the argument made when it is built: changing the list or dict you passed afterwards does not change what the factory receives.
+
+Changing a server's factory from one that takes no argument to one that takes an argument, or the reverse, makes the next MCP activity of every open run that uses it fail. Register the new factory under a new server name, or let those runs finish first.
+
 `TemporalMCPClient` takes `prefix` and `tool_filters`, which work as on Strands' `MCPClient`: the agent sees `{prefix}_{name}`, and filters match the server's tool name. A callable filter receives the workflow-side `TemporalMCPTool`, a Strands `MCPAgentTool` whose `mcp_client` is the durable client, and runs in the workflow, so it must be deterministic:
 
 ```python
@@ -704,7 +754,7 @@ echo = TemporalMCPClient(
 )
 ```
 
-A call-tool activity that runs out of attempts returns a failed tool result to the agent, which can go on without the tool. A list-tools activity that runs out of attempts does not reach the agent. It runs before every model call, and the result depends on which Strands event-loop cycle makes that call, not on how many model calls came before it. In the first cycle of an `invoke_async()` that starts with a model call, the `ActivityError` propagates from the call and, if the workflow does not catch it, fails the workflow. That covers the first model call of every such invocation, including one on an agent whose earlier invocations completed, and a model call that an `AfterModelCallEvent` hook repeats in that cycle by setting `retry = True`. An invocation that resumes a tool interrupt runs the approved tools first, so its first model call is in a later cycle. Strands starts a new cycle after the agent runs tools, and when it asks the model again for a `structured_output_model` result that the model answered in plain text, so no tool needs to have run. In such a cycle, including a model call a hook repeats there, Strands wraps the `ActivityError` in an `EventLoopException`: the workflow task fails on every retry, and the workflow stays open until it is reset or terminated. With `cache_tools=True`, a `TemporalMCPClient` stops listing after its first successful listing, so only that first listing can fail.
+A call-tool activity that runs out of attempts returns a failed tool result to the agent, which can go on without the tool. A list-tools activity that runs out of attempts does not reach the agent. It runs before every model call, and the result depends on which Strands event-loop cycle makes that call, not on how many model calls came before it. In the first cycle of an `invoke_async()` that starts with a model call, the `ActivityError` propagates from the call and, if the workflow does not catch it, fails the workflow. That covers the first model call of every such invocation, including one on an agent whose earlier invocations completed, and a model call that an `AfterModelCallEvent` hook repeats in that cycle by setting `retry = True`. An invocation that resumes a tool interrupt runs the approved tools first, so its first model call is in a later cycle. Strands starts a new cycle after the agent runs tools, and when it asks the model again for a `structured_output_model` result that the model answered in plain text, so no tool needs to have run. In such a cycle, including a model call a hook repeats there, Strands wraps the `ActivityError` in an `EventLoopException`, and `TemporalAgent` raises the `ActivityError` in its place, so it fails the workflow there too (see [Models](#models)). A run that started its invocation on an earlier version gets the `EventLoopException` instead: its workflow task fails on every retry, and the workflow stays open until it is reset or terminated. With `cache_tools=True`, a `TemporalMCPClient` stops listing after its first successful listing, so only that first listing can fail.
 
 Tool names must be unique on one agent. Two tools may not have the same name, or names that differ only by `-` or `_`: for example two servers that both list `search`, a server that lists a name twice, or a server tool named like a tool in `tools=[...]`, a `TemporalSandbox` tool or a tool a Signal handler adds while the servers list. `TemporalAgent` learns its MCP tools only when it lists them, so the model call after that listing raises `MCPToolNameConflictError`, a `ValueError` and a non-retryable `ApplicationError`: the first one, or, with `cache_tools=False`, a later one if a server starts listing such a name. It is raised again at every later model call while the duplicate lasts; between `cache_tools=True` listings, that is the rest of the run. This holds for an agent built before or after its clients listed. Give one `TemporalMCPClient` a different `prefix`, or drop the tool with its `tool_filters`. While a server lists a name, the name is the server's: a tool you put under it is replaced at the next model call, and a tool you remove comes back, also with `cache_tools=True`. A `structured_output_model` named like an MCP tool the agent already has gets Strands' own `ValueError` when the call starts, as in Strands.
 
@@ -720,7 +770,7 @@ echo = TemporalMCPClient(server="echo", cache_tools=True, start_to_close_timeout
 
 Each listing records the server's full tool list in the workflow history, before `tool_filters` apply. For a server with many tools, use `cache_tools=True` so the list is recorded once. Call-tool results are also recorded as the server returns them, including content the agent does not receive, such as audio; a result over Temporal's payload size limit fails the activity.
 
-To amortize connection setup, the MCP activities share a worker-process connection that is opened lazily and reused across calls. Only servers that negotiate the modern MCP protocol share a connection; a server on an older protocol, such as one built with MCP Python SDK 1.x, gets a new connection for every activity (a new process for stdio). The connection is disconnected after it sits idle for `mcp_connection_idle_timeout` (default 5 minutes); the timer resets on every reuse. `None` keeps connections until the worker shuts down, and `timedelta(0)` closes them as soon as they are idle:
+To amortize connection setup, the MCP activities share a worker-process connection that is opened lazily and reused across calls. Only servers that negotiate the modern MCP protocol share a connection; a server on an older protocol, such as one built with MCP Python SDK 1.x, gets a new connection for every activity (a new process for stdio). The connection is disconnected after it sits idle for `mcp_connection_idle_timeout` (default 5 minutes); the timer resets on every reuse. `None` keeps connections until the worker shuts down, and `timedelta(0)` closes them as soon as they are idle. A factory that takes a `factory_argument` never shares a connection, so the timeout does not apply to it:
 
 ```python
 StrandsPlugin(
@@ -744,6 +794,12 @@ clock inside Workflows, so replay reconstructs the original elapsed time. These
 durations include Activity scheduling, retries, and waits; provider-reported
 latency and token usage still come from the recorded model response. Activities
 and ordinary Strands calls outside Workflows keep their native clocks.
+
+The inferred `timeToFirstByteMs` also uses the Workflow clock. With Strands 1.65,
+earlier plugin versions mixed wall time and Workflow time for this metric. Open
+Workflows that branched on the affected metric can fail replay after upgrading.
+Let those runs finish on their original Workers, or use Worker Versioning to
+route them there.
 
 Graph and Swarm orchestration-level `execution_time` and `execution_timeout`
 still use native wall clocks and are not replay-safe. Their agents' cycle and

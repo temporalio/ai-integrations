@@ -1,6 +1,7 @@
 import test from 'ava';
 import type { ModelProvider, StreamEvent } from '@openai/agents-core';
 import type { Client } from '@temporalio/client';
+import { CancelledFailure } from '@temporalio/common';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { createModelActivity } from '../worker/activities';
 import type {
@@ -71,4 +72,29 @@ test('invokeModelStreamActivity publishes each event and returns the collected l
 
   const totalPublished = published.reduce((sum, batch) => sum + batch.length, 0);
   t.is(totalPublished, events.length, 'publishes every event live to the stream topic');
+});
+
+test('invokeModelStreamActivity reports cancellation when the provider ends normally after a partial event', async (t) => {
+  const env = new MockActivityEnvironment(undefined, { client: recordingClient([]) });
+  const { invokeModelStreamActivity } = createModelActivity({
+    getModel: () => ({
+      async getResponse() {
+        throw new Error('unused');
+      },
+      async *getStreamedResponse() {
+        yield { type: 'output_text_delta', delta: 'partial' } satisfies StreamEvent;
+        env.cancel();
+      },
+    }),
+  });
+
+  await t.throwsAsync(
+    env.run(invokeModelStreamActivity, {
+      modelName: 'test-model',
+      request: minimalRequest(),
+      streamingTopic: 'events',
+      streamingBatchInterval: '10ms',
+    }),
+    { instanceOf: CancelledFailure }
+  );
 });
