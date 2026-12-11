@@ -535,6 +535,13 @@ agent = Agent(name="weather", mcp_servers=[server])
 ```
 
 For Nexus-backed tools, replace the factory with a `NexusService` registration.
+`NexusService` needs the `nexus` extra of `temporalio-mcp`, which requires
+`temporalio>=1.38.0`:
+
+```bash
+uv add "temporalio-mcp[nexus]"
+```
+
 The workflow keeps the same `temporal_mcp_server("weather")` call:
 
 ```python
