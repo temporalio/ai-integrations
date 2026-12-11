@@ -54,6 +54,8 @@ from openai.types.responses import (
     ResponseCreatedEvent,
     ResponseErrorEvent,
     ResponseFunctionToolCall,
+    ResponseIncompleteEvent,
+    ResponseOutputItemDoneEvent,
     ResponseOutputMessage,
     ResponseOutputText,
     ResponseTextConfig,
@@ -71,6 +73,7 @@ from temporalio import activity, workflow
 from temporalio.api.common.v1 import Payload
 from temporalio.api.enums.v1 import EventType
 from temporalio.client import Client, WorkflowFailureError, WorkflowHandle
+from temporalio.common import RetryPolicy
 from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
 from temporalio.converter import (
     ActivitySerializationContext,
@@ -79,6 +82,7 @@ from temporalio.converter import (
     SerializationContext,
     WithSerializationContext,
 )
+from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.openai_agents import (
     ModelActivityParameters,
     OpenAIAgentsPlugin,
@@ -699,8 +703,9 @@ async def test_streamed_run_level_model_settings_survive_the_alignment(
 class SyncToolStreamingModel(StreamingTestModel):
     """Streams a call to the sync ``add`` tool, then the base model's reply."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, tool_call_in_item_done: bool = False) -> None:
         self.calls = 0
+        self.tool_call_in_item_done = tool_call_in_item_done
 
     async def stream_response(
         self,
@@ -733,8 +738,24 @@ class SyncToolStreamingModel(StreamingTestModel):
                     id="item-add",
                     status="completed",
                 )
-                response = event.response.model_copy(update={"output": [tool_call]})
-                event = event.model_copy(update={"response": response})
+                if self.tool_call_in_item_done:
+                    yield ResponseOutputItemDoneEvent(
+                        item=tool_call,
+                        output_index=0,
+                        sequence_number=event.sequence_number,
+                        type="response.output_item.done",
+                    )
+                    event = event.model_copy(
+                        update={
+                            "response": event.response.model_copy(
+                                update={"output": []}
+                            ),
+                            "sequence_number": event.sequence_number + 1,
+                        }
+                    )
+                else:
+                    response = event.response.model_copy(update={"output": [tool_call]})
+                    event = event.model_copy(update={"response": response})
             yield event
 
 
@@ -762,12 +783,22 @@ class StreamingSyncToolWorkflow:
         ]
 
 
-async def test_streamed_run_runs_sync_function_tools(client: Client):
+@pytest.mark.parametrize(
+    "tool_call_in_item_done",
+    [False, True],
+    ids=["completed-output", "item-done"],
+)
+@pytest.mark.parametrize("terminal_only", [False, True], ids=["full", "compact"])
+async def test_streamed_run_runs_sync_function_tools(
+    client: Client, tool_call_in_item_done: bool, terminal_only: bool
+):
+    model = SyncToolStreamingModel(tool_call_in_item_done=tool_call_in_item_done)
     async with AgentEnvironment(
-        model=SyncToolStreamingModel(),
+        model=model,
         model_params=ModelActivityParameters(
             start_to_close_timeout=timedelta(seconds=30),
             streaming_topic="events",
+            streaming_return_terminal_events_only=terminal_only,
         ),
     ) as env:
         client = env.applied_on_client(client)
@@ -783,6 +814,7 @@ async def test_streamed_run_runs_sync_function_tools(client: Client):
             )
     # The sync tool ran in the streamed run, so the model got its result.
     assert outputs == [5]
+    assert model.calls == 2
 
 
 class HoldingStreamingModel(StreamingTestModel):
@@ -1275,3 +1307,451 @@ async def test_streaming_worker_shutdown_publishes_no_error_event(client: Client
         "response.output_text.delta",
         "response.completed",
     ]
+
+
+class LargeDeltaStreamingModel(StreamingTestModel):
+    """Streams many small deltas whose uncompacted event list exceeds Temporal's 2 MiB limit."""
+
+    def __init__(
+        self,
+        *,
+        delta_count: int = 13_000,
+        chunk: str = "tokens",
+        pause_every: int = 2_000,
+    ) -> None:
+        self.delta_count = delta_count
+        self.chunk = chunk
+        self.pause_every = pause_every
+        self.full_text = chunk * delta_count
+        self.calls = 0
+
+    async def stream_response(
+        self,
+        system_instructions: str | None,
+        input: str | list[TResponseInputItem],
+        model_settings: ModelSettings,
+        tools: list[Tool],
+        output_schema: AgentOutputSchemaBase | None,
+        handoffs: list[Handoff],
+        tracing: ModelTracing,
+        **kwargs: Any,
+    ) -> AsyncIterator[TResponseStreamEvent]:
+        self.calls += 1
+        for seq in range(self.delta_count):
+            # Include a 16-char obfuscation field matching real OpenAI Responses
+            # deltas (retained via extra="allow"), pushing the uncompacted
+            # 13,000-delta list to ~2.39 MB (above Temporal's 2 MiB limit).
+            yield ResponseTextDeltaEvent.model_validate(
+                {
+                    "content_index": 0,
+                    "delta": self.chunk,
+                    "item_id": "item1",
+                    "output_index": 0,
+                    "sequence_number": seq,
+                    "type": "response.output_text.delta",
+                    "logprobs": [],
+                    "obfuscation": "0123456789abcdef",
+                }
+            )
+            if self.pause_every and (seq + 1) % self.pause_every == 0:
+                await asyncio.sleep(0.06)
+
+        response = Response(
+            id="resp_large",
+            created_at=0,
+            error=None,
+            incomplete_details=None,
+            instructions=None,
+            metadata={},
+            model="test",
+            object="response",
+            output=[
+                ResponseOutputMessage(
+                    id="item1",
+                    content=[
+                        ResponseOutputText(
+                            text=self.full_text,
+                            annotations=[],
+                            type="output_text",
+                            logprobs=[],
+                        )
+                    ],
+                    role="assistant",
+                    status="completed",
+                    type="message",
+                )
+            ],
+            parallel_tool_calls=False,
+            temperature=1.0,
+            tool_choice="auto",
+            tools=[],
+            top_p=1.0,
+            status="completed",
+            text=ResponseTextConfig(format=ResponseFormatText(type="text")),
+            usage=ResponseUsage(
+                input_tokens=10,
+                input_tokens_details=InputTokensDetails(
+                    cached_tokens=0, cache_write_tokens=0
+                ),
+                output_tokens=self.delta_count,
+                output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
+                total_tokens=10 + self.delta_count,
+            ),
+        )
+        yield ResponseCompletedEvent(
+            response=response,
+            sequence_number=self.delta_count,
+            type="response.completed",
+        )
+
+
+class EmptyCompletedOutputStreamingModel(StreamingTestModel):
+    """Emits output via response.output_item.done and leaves response.completed.output empty."""
+
+    async def stream_response(
+        self,
+        system_instructions: str | None,
+        input: str | list[TResponseInputItem],
+        model_settings: ModelSettings,
+        tools: list[Tool],
+        output_schema: AgentOutputSchemaBase | None,
+        handoffs: list[Handoff],
+        tracing: ModelTracing,
+        **kwargs: Any,
+    ) -> AsyncIterator[TResponseStreamEvent]:
+        yield ResponseTextDeltaEvent(
+            content_index=0,
+            delta="Hello ",
+            item_id="item1",
+            output_index=0,
+            sequence_number=0,
+            type="response.output_text.delta",
+            logprobs=[],
+        )
+        yield ResponseTextDeltaEvent(
+            content_index=0,
+            delta="world!",
+            item_id="item1",
+            output_index=0,
+            sequence_number=1,
+            type="response.output_text.delta",
+            logprobs=[],
+        )
+        message = ResponseOutputMessage(
+            id="item1",
+            content=[
+                ResponseOutputText(
+                    text="Hello world!",
+                    annotations=[],
+                    type="output_text",
+                    logprobs=[],
+                )
+            ],
+            role="assistant",
+            status="completed",
+            type="message",
+        )
+        yield ResponseOutputItemDoneEvent(
+            item=message,
+            output_index=0,
+            sequence_number=2,
+            type="response.output_item.done",
+        )
+        response = Response(
+            id="resp_empty_output",
+            created_at=0,
+            error=None,
+            incomplete_details=None,
+            instructions=None,
+            metadata={},
+            model="test",
+            object="response",
+            output=[],
+            parallel_tool_calls=False,
+            temperature=1.0,
+            tool_choice="auto",
+            tools=[],
+            top_p=1.0,
+            status="completed",
+            text=ResponseTextConfig(format=ResponseFormatText(type="text")),
+        )
+        yield ResponseCompletedEvent(
+            response=response,
+            sequence_number=3,
+            type="response.completed",
+        )
+
+
+class IncompleteStreamingModel(StreamingTestModel):
+    """Emits text deltas followed by a response.incomplete terminal event."""
+
+    async def stream_response(
+        self,
+        system_instructions: str | None,
+        input: str | list[TResponseInputItem],
+        model_settings: ModelSettings,
+        tools: list[Tool],
+        output_schema: AgentOutputSchemaBase | None,
+        handoffs: list[Handoff],
+        tracing: ModelTracing,
+        **kwargs: Any,
+    ) -> AsyncIterator[TResponseStreamEvent]:
+        yield ResponseTextDeltaEvent(
+            content_index=0,
+            delta="Partial ",
+            item_id="item1",
+            output_index=0,
+            sequence_number=0,
+            type="response.output_text.delta",
+            logprobs=[],
+        )
+        response = Response(
+            id="resp_incomplete",
+            created_at=0,
+            error=None,
+            incomplete_details=None,
+            instructions=None,
+            metadata={},
+            model="test",
+            object="response",
+            output=[],
+            parallel_tool_calls=False,
+            temperature=1.0,
+            tool_choice="auto",
+            tools=[],
+            top_p=1.0,
+            status="incomplete",
+            text=ResponseTextConfig(format=ResponseFormatText(type="text")),
+        )
+        yield ResponseIncompleteEvent(
+            response=response,
+            sequence_number=1,
+            type="response.incomplete",
+        )
+
+
+@pytest.mark.asyncio
+async def test_streaming_return_terminal_events_only_large_answer(client: Client):
+    """A 13,000-delta (78 KB) stream with OpenAI's obfuscation field exceeds
+    Temporal's 2 MiB activity result limit in default mode (PayloadsTooLarge),
+    but completes in one attempt with streaming_return_terminal_events_only=True
+    while still publishing every raw delta live to the topic."""
+    default_model = LargeDeltaStreamingModel(delta_count=13_000, chunk="tokens")
+    async with AgentEnvironment(
+        model=default_model,
+        model_params=ModelActivityParameters(
+            start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=RetryPolicy(maximum_attempts=1),
+            streaming_topic="events",
+            streaming_batch_interval=timedelta(milliseconds=50),
+        ),
+    ) as env:
+        default_client = env.applied_on_client(client)
+        async with new_worker(
+            default_client, StreamingOpenAIWorkflow, max_cached_workflows=0
+        ) as worker:
+            with pytest.raises(WorkflowFailureError) as exc_info:
+                await default_client.execute_workflow(
+                    StreamingOpenAIWorkflow.run,
+                    "Write a long answer",
+                    id=f"openai-streaming-default-large-{uuid.uuid4()}",
+                    task_queue=worker.task_queue,
+                    execution_timeout=timedelta(seconds=30),
+                )
+    assert default_model.calls == 1
+    assert isinstance(exc_info.value.cause, ActivityError)
+    assert isinstance(exc_info.value.cause.cause, ApplicationError)
+    assert exc_info.value.cause.cause.type == "PayloadsTooLarge"
+
+    model = LargeDeltaStreamingModel(delta_count=13_000, chunk="tokens")
+    async with AgentEnvironment(
+        model=model,
+        model_params=ModelActivityParameters(
+            start_to_close_timeout=timedelta(seconds=30),
+            streaming_topic="events",
+            streaming_batch_interval=timedelta(milliseconds=50),
+            streaming_return_terminal_events_only=True,
+        ),
+    ) as env:
+        compact_client = env.applied_on_client(client)
+        workflow_id = f"openai-streaming-compact-large-{uuid.uuid4()}"
+
+        async with new_worker(
+            compact_client, StreamingOpenAIWorkflow, max_cached_workflows=0
+        ) as worker:
+            handle = await compact_client.start_workflow(
+                StreamingOpenAIWorkflow.run,
+                "Write a long answer",
+                id=workflow_id,
+                task_queue=worker.task_queue,
+                execution_timeout=timedelta(seconds=30),
+            )
+
+            stream = WorkflowStreamClient.create(compact_client, workflow_id)
+            published: list[TResponseStreamEvent] = []
+
+            async def collect_events() -> None:
+                async for item in stream.subscribe(
+                    ["events"],
+                    from_offset=0,
+                    result_type=TResponseStreamEvent,  # type: ignore[arg-type,call-overload]
+                    poll_cooldown=timedelta(milliseconds=50),
+                ):
+                    published.append(item.data)
+                    if item.data.type == "response.completed":
+                        break
+
+            collect_task = asyncio.create_task(collect_events())
+            result = await handle.result()
+            await asyncio.wait_for(collect_task, timeout=20.0)
+            workflow_event_types = await handle.query(
+                StreamingOpenAIWorkflow.get_workflow_event_types
+            )
+            history = await handle.fetch_history()
+
+    assert model.calls == 1
+    assert result == model.full_text
+    assert workflow_event_types == ["response.completed"]
+
+    [completed_payload] = [
+        ev.activity_task_completed_event_attributes.result.payloads[0].data
+        for ev in history.events
+        if ev.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED
+    ]
+    assert len(completed_payload) < 100 * 1024
+    assert [e["type"] for e in json.loads(completed_payload)] == ["response.completed"]
+
+    delta_events = [e for e in published if e.type == "response.output_text.delta"]
+    assert len(delta_events) == 13_000
+    assert "".join(e.delta for e in delta_events) == model.full_text
+
+
+@pytest.mark.asyncio
+async def test_streaming_return_terminal_events_only_empty_output_fallback(
+    client: Client,
+):
+    """When a completed response omits output, response.output_item.done events
+    are preserved in the compacted activity result while deltas are dropped."""
+    async with AgentEnvironment(
+        model=EmptyCompletedOutputStreamingModel(),
+        model_params=ModelActivityParameters(
+            start_to_close_timeout=timedelta(seconds=30),
+            streaming_topic="events",
+            streaming_return_terminal_events_only=True,
+        ),
+    ) as env:
+        client = env.applied_on_client(client)
+        workflow_id = f"openai-streaming-compact-fallback-{uuid.uuid4()}"
+
+        async with new_worker(
+            client, StreamingOpenAIWorkflow, max_cached_workflows=0
+        ) as worker:
+            handle = await client.start_workflow(
+                StreamingOpenAIWorkflow.run,
+                "Hello",
+                id=workflow_id,
+                task_queue=worker.task_queue,
+                execution_timeout=timedelta(seconds=30),
+            )
+            stream = WorkflowStreamClient.create(client, workflow_id)
+            published: list[TResponseStreamEvent] = []
+
+            async def collect_events() -> None:
+                async for item in stream.subscribe(
+                    ["events"],
+                    from_offset=0,
+                    result_type=TResponseStreamEvent,  # type: ignore[arg-type,call-overload]
+                    poll_cooldown=timedelta(milliseconds=50),
+                ):
+                    published.append(item.data)
+                    if item.data.type == "response.completed":
+                        break
+
+            collect_task = asyncio.create_task(collect_events())
+            result = await handle.result()
+            await asyncio.wait_for(collect_task, timeout=10.0)
+            workflow_event_types = await handle.query(
+                StreamingOpenAIWorkflow.get_workflow_event_types
+            )
+
+    assert result == "Hello world!"
+    assert workflow_event_types == ["response.output_item.done", "response.completed"]
+    assert [e.type for e in published] == [
+        "response.output_text.delta",
+        "response.output_text.delta",
+        "response.output_item.done",
+        "response.completed",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_streaming_return_terminal_events_only_preserves_incomplete_and_cancel_sequence(
+    client: Client,
+):
+    """Terminal non-completed events (response.incomplete) still propagate to the
+    Agents runner, and guardrail-cancelled streams keep the published event count
+    as the cancellation event's sequence_number."""
+    async with AgentEnvironment(
+        model=IncompleteStreamingModel(),
+        model_params=ModelActivityParameters(
+            start_to_close_timeout=timedelta(seconds=30),
+            streaming_topic="events",
+            streaming_return_terminal_events_only=True,
+        ),
+    ) as env:
+        env_client = env.applied_on_client(client)
+        async with new_worker(
+            env_client,
+            StreamingOpenAIWorkflow,
+            max_cached_workflows=0,
+            workflow_failure_exception_types=[ModelBehaviorError],
+        ) as worker:
+            with pytest.raises(WorkflowFailureError) as exc_info:
+                await env_client.execute_workflow(
+                    StreamingOpenAIWorkflow.run,
+                    "Hello",
+                    id=f"openai-streaming-compact-incomplete-{uuid.uuid4()}",
+                    task_queue=worker.task_queue,
+                    execution_timeout=timedelta(seconds=30),
+                )
+            assert "incomplete" in str(exc_info.value.cause).lower()
+
+    model = HoldingStreamingModel()
+    async with AgentEnvironment(
+        model=model,
+        model_params=ModelActivityParameters(
+            start_to_close_timeout=timedelta(seconds=30),
+            heartbeat_timeout=timedelta(seconds=3),
+            cancellation_type=ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+            streaming_topic="events",
+            streaming_return_terminal_events_only=True,
+        ),
+    ) as env:
+        env_client = env.applied_on_client(client)
+        workflow_id = f"openai-streaming-compact-cancel-{uuid.uuid4()}"
+        async with new_worker(
+            env_client, StreamingInputGuardrailWorkflow, max_cached_workflows=0
+        ) as worker:
+            result = await env_client.execute_workflow(
+                StreamingInputGuardrailWorkflow.run,
+                GuardrailRun(trip=True, hold_open=False),
+                id=workflow_id,
+                task_queue=worker.task_queue,
+                execution_timeout=timedelta(seconds=30),
+            )
+            stream = WorkflowStreamClient.create(env_client, workflow_id)
+            offset = await stream.get_offset()
+            last: TResponseStreamEvent | None = None
+            async for item in stream.subscribe(
+                ["events"],
+                from_offset=offset - 1,
+                result_type=TResponseStreamEvent,  # type: ignore[arg-type,call-overload]
+            ):
+                last = item.data
+                break
+
+    assert result == "refused"
+    assert isinstance(last, ResponseErrorEvent)
+    assert last.code == "cancelled"
+    # One delta was published before cancellation, so the cancel event takes sequence_number=1.
+    assert last.sequence_number == 1

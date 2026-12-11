@@ -1071,6 +1071,22 @@ Streaming is incompatible with `use_local_activity` because local
 activities support neither activity heartbeats nor the workflow stream
 signal channel.
 
+By default, `invoke_model_activity_streaming` returns every raw provider
+event in its activity result so workflow-local `RunResultStreaming.stream_events()`
+sees the full event sequence. Because each token delta carries a full JSON
+event envelope (~40 bytes per output character), long responses (~50 KB of
+text or more) can exceed Temporal's 2 MiB activity payload limit
+(`PayloadsTooLarge`, which Temporal retries unless listed in
+`ModelActivityParameters.retry_policy.non_retryable_error_types`). When your
+workflow only consumes live events through `streaming_topic` and does not
+inspect intermediate `RawResponsesStreamEvent` deltas in `stream_events()`,
+set `ModelActivityParameters(streaming_topic="events", streaming_return_terminal_events_only=True)`:
+all raw events still publish live to `streaming_topic`, while the activity
+returns only the terminal event(s) needed by the Agents runner (plus
+`response.output_item.done` items when a completed response omits `output`).
+If workflow-local `stream_events()` needs all raw deltas on very large
+responses, configure Temporal External Storage on `DataConverter`.
+
 Activity retries surface to workflow-stream subscribers but not to
 `RunResultStreaming.stream_events()`. Events are published to the
 stream as `Model.stream_response` produces them, so a partial attempt
