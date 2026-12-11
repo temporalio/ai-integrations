@@ -43,6 +43,7 @@ from temporalio.openai_agents._temporal_model_stub import (
 from temporalio.openai_agents._trace_interceptor import _refuse_tracing_key
 from temporalio.openai_agents._workflow_failure import (
     model_behavior_error_fails_workflow,
+    wait_for_nexus_on_agent_error,
 )
 from temporalio.openai_agents.sandbox._temporal_sandbox_client import (
     TemporalSandboxClient,
@@ -436,9 +437,16 @@ class TemporalOpenAIRunner(AgentRunner):
                 # only when the error fails the Workflow: an error that fails the Workflow
                 # Task must leave no new commands, so that a fixed Worker can replay it.
                 if (
-                    e.__cause__ is not None
-                    and workflow.is_failure_exception(e.__cause__)
-                ) or workflow.is_failure_exception(e):
+                    (
+                        e.__cause__ is not None
+                        and workflow.is_failure_exception(e.__cause__)
+                    )
+                    or workflow.is_failure_exception(e)
+                    or (
+                        run.pending(all_nested=True)
+                        and wait_for_nexus_on_agent_error(e)
+                    )
+                ):
                     if await _wait_for_tool_operations(run):
                         # The Workflow was cancelled during the wait.
                         raise asyncio.CancelledError() from e

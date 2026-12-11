@@ -1,4 +1,4 @@
-"""Fail the Workflow when a ``ModelBehaviorError`` escapes it.
+"""Classify agent errors that escape the Workflow.
 
 ``Runner.run`` raises the Agents SDK's own exceptions to its caller unchanged, so
 Workflow code can catch them as it would outside Temporal. Only an exception that
@@ -7,7 +7,7 @@ escapes the Workflow, or one of its signal or update handlers, is classified her
 
 from typing import Any, NoReturn
 
-from agents.exceptions import ModelBehaviorError
+from agents.exceptions import AgentsException, MaxTurnsExceeded, ModelBehaviorError
 
 import temporalio.worker
 from temporalio import workflow
@@ -21,6 +21,9 @@ MODEL_BEHAVIOR_ERROR_FAILS_WORKFLOW_PATCH = (
 Runs started before the patch keep failing the Workflow Task, as they did before.
 """
 
+AGENT_WORKFLOW_FAILURE_PATCH = "temporalio-openai-agents-terminal-workflow-errors"
+AGENT_WORKFLOW_ERRORS = (ModelBehaviorError, MaxTurnsExceeded)
+
 
 def model_behavior_error_fails_workflow() -> bool:
     """Return whether an escaped ``ModelBehaviorError`` fails this Workflow run.
@@ -32,8 +35,24 @@ def model_behavior_error_fails_workflow() -> bool:
     return workflow.patched(MODEL_BEHAVIOR_ERROR_FAILS_WORKFLOW_PATCH)
 
 
-def _raise_workflow_failure(e: ModelBehaviorError) -> NoReturn:
-    if not model_behavior_error_fails_workflow():
+def wait_for_nexus_on_agent_error(error: AgentsException) -> bool:
+    """Return whether a failed agent run should wait for Nexus tool cancellation."""
+    return (
+        isinstance(error, MaxTurnsExceeded)
+        or (
+            isinstance(error, ModelBehaviorError)
+            and model_behavior_error_fails_workflow()
+        )
+    ) and workflow.patched(AGENT_WORKFLOW_FAILURE_PATCH)
+
+
+def _raise_workflow_failure(e: ModelBehaviorError | MaxTurnsExceeded) -> NoReturn:
+    if isinstance(e, ModelBehaviorError):
+        if not model_behavior_error_fails_workflow():
+            raise e
+    elif workflow.is_failure_exception(e) or not workflow.patched(
+        AGENT_WORKFLOW_FAILURE_PATCH
+    ):
         raise e
     # The model's answer is in the History, so retrying the Workflow Task would get
     # the same answer and fail the same way. A retryable ApplicationError fails the
@@ -42,17 +61,17 @@ def _raise_workflow_failure(e: ModelBehaviorError) -> NoReturn:
     raise failure.with_traceback(e.__traceback__) from e.__cause__
 
 
-class ModelBehaviorErrorInterceptor(temporalio.worker.Interceptor):
-    """Worker interceptor that fails the Workflow on an escaped ``ModelBehaviorError``."""
+class AgentFailureInterceptor(temporalio.worker.Interceptor):
+    """Worker interceptor that turns escaped agent errors into Workflow failures."""
 
     def workflow_interceptor_class(
         self, input: temporalio.worker.WorkflowInterceptorClassInput
     ) -> type[temporalio.worker.WorkflowInboundInterceptor]:
         """Return the inbound interceptor that classifies escaped exceptions."""
-        return _ModelBehaviorErrorWorkflowInboundInterceptor
+        return _AgentFailureWorkflowInboundInterceptor
 
 
-class _ModelBehaviorErrorWorkflowInboundInterceptor(
+class _AgentFailureWorkflowInboundInterceptor(
     temporalio.worker.WorkflowInboundInterceptor
 ):
     async def execute_workflow(
@@ -60,13 +79,13 @@ class _ModelBehaviorErrorWorkflowInboundInterceptor(
     ) -> Any:
         try:
             return await self.next.execute_workflow(input)
-        except ModelBehaviorError as e:
+        except AGENT_WORKFLOW_ERRORS as e:
             _raise_workflow_failure(e)
 
     async def handle_signal(self, input: temporalio.worker.HandleSignalInput) -> None:
         try:
             return await self.next.handle_signal(input)
-        except ModelBehaviorError as e:
+        except AGENT_WORKFLOW_ERRORS as e:
             _raise_workflow_failure(e)
 
     async def handle_update_handler(
@@ -74,5 +93,5 @@ class _ModelBehaviorErrorWorkflowInboundInterceptor(
     ) -> Any:
         try:
             return await self.next.handle_update_handler(input)
-        except ModelBehaviorError as e:
+        except AGENT_WORKFLOW_ERRORS as e:
             _raise_workflow_failure(e)

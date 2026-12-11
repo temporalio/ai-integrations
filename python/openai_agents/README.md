@@ -405,6 +405,13 @@ If it escapes an Update handler, only the Update fails: the caller gets a `Workf
 This behavior is gated by the patch `temporalio.openai_agents.model-behavior-error-fails-workflow`, checked when `Runner.run` starts.
 Runs that started an agent run on an earlier release keep failing the Workflow Task, so a Workflow code fix can still recover them.
 
+An uncaught `MaxTurnsExceeded` also fails the Workflow or Update with a retryable
+`ApplicationError` of type `MaxTurnsExceeded`. Workflow code can catch the original
+exception around the run. When either agent error stops a run, `Runner.run` waits
+for pending Nexus tools according to their cancellation types before raising it.
+Turn-limit handling and the Nexus cancellation wait are gated by the patch
+`temporalio-openai-agents-terminal-workflow-errors`.
+
 ### Calling OpenAI Agents Tools inside Temporal Workflows
 
 For simple computations that don't involve external calls, you can call the tool directly from the workflow by using the standard OpenAI Agents SDK `@function_tool` decorator.

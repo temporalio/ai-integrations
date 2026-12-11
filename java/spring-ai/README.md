@@ -78,25 +78,18 @@ them as metadata. Provider-owned continuation data travels in the message parts.
 
 ## Structured output
 
-`entity(...)` and `responseEntity(...)` convert the model's answer in workflow code,
+`entity(...)` and `responseEntity(...)` convert the model's answer in Workflow code,
 after the model Activity has completed. When a provider refusal or safety filter
 leaves no usable answer, Spring AI throws `ContentFilteredException`. When
 `BeanOutputConverter` fails to convert an answer, it raises a Jackson
-`tools.jackson.core.JacksonException`. If the workflow doesn't handle it, the
-workflow task fails and is retried, but the model's answer is already in the
-history, so every retry fails the same way and the workflow stays running.
+`tools.jackson.core.JacksonException`. Catch either exception around the call
+to ask the model again or return a fallback.
 
-Catch the exception around the call, for example to ask the model again or return
-a fallback, or make it fail the workflow so a workflow retry policy can start
-another run:
-
-```java
-WorkflowImplementationOptions options =
-    WorkflowImplementationOptions.newBuilder()
-        .setFailWorkflowExceptionTypes(JacksonException.class)
-        .build();
-worker.registerWorkflowImplementationTypes(options, MyWorkflowImpl.class);
-```
+With `SpringAiPlugin` installed, an uncaught Jackson conversion error fails the
+Workflow or the Update where it occurred. The failure type is the fully qualified
+name of the Jackson exception. A Workflow retry policy can start another run,
+which calls the model again. Spring Boot auto-configuration installs the plugin.
+For a manual setup, register it with `WorkerFactoryOptions.Builder.setPlugins(...)`.
 
 ## Provider retries
 
