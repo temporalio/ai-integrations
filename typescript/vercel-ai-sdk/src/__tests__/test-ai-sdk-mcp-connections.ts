@@ -1,10 +1,16 @@
 import { jsonSchema } from 'ai';
-import type { MCPClient } from '@ai-sdk/mcp';
+import { createMCPClient, type MCPClient } from '@ai-sdk/mcp';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import {
+  CallToolRequestSchema,
+  InitializeRequestSchema,
+  ListToolsRequestSchema,
+  McpError,
+} from '@modelcontextprotocol/sdk/types.js';
 import test from 'ava';
-import { ApplicationFailure } from '@temporalio/common';
+import { ApplicationFailure, defaultFailureConverter, defaultPayloadConverter } from '@temporalio/common';
 import { assertEventually } from '@temporalio/test-helpers';
 import { createActivities, type McpClientFactory } from '..';
 import { helloWorkflowGenerator, TestProvider } from './stubs/ai-sdk';
@@ -420,4 +426,160 @@ test('mcpConnectionIdleTimeout: 0 opts out of connection reuse (create-then-clos
 
   t.is(factoryCalls, 2, 'a fresh client should be created for every call when reuse is disabled');
   t.deepEqual(closeCalls, ['client-1', 'client-2'], 'each client should be closed immediately after its call');
+});
+
+for (const idleMs of [0, 60_000]) {
+  for (const operation of ['listTools', 'callTool']) {
+    test(`${operation} fails non-retryably on unfixable JSON-RPC errors (idle timeout ${idleMs})`, async (t) => {
+      let rpcCode = 0;
+      const fail = async () => {
+        throw new McpError(rpcCode, `rpc error ${rpcCode}`);
+      };
+      const name = `protocol-${operation}-${idleMs}`;
+      const activities = createActivities(
+        new TestProvider(helloWorkflowGenerator()),
+        {
+          [name]: async () => {
+            // eslint-disable-next-line @typescript-eslint/no-deprecated
+            const server = new Server({ name: 'test-server', version: '1.0.0' }, { capabilities: { tools: {} } });
+            server.setRequestHandler(ListToolsRequestSchema, async () => {
+              if (operation === 'listTools') return fail();
+              return { tools: [{ name: 'testTool', inputSchema: { type: 'object' as const } }] };
+            });
+            server.setRequestHandler(CallToolRequestSchema, fail);
+            const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+            await server.connect(serverTransport);
+            return createMCPClient({ transport: clientTransport });
+          },
+        },
+        { mcpConnectionIdleTimeout: idleMs }
+      ) as Record<string, (args: unknown) => Promise<unknown>>;
+      const run = () => activities[`${name}-${operation}`]!({ name: 'testTool', input: {}, options: {} });
+
+      // Parse error, invalid request, method not found and invalid params.
+      for (const code of [-32700, -32600, -32601, -32602]) {
+        rpcCode = code;
+        const error = await t.throwsAsync(run(), { instanceOf: ApplicationFailure });
+        t.true(error!.nonRetryable, `code ${code} is non-retryable`);
+        t.is(error!.type, 'MCPProtocolError');
+        t.is(error!.message, `MCP error ${code}: rpc error ${code}`);
+      }
+
+      // An internal error may succeed on retry.
+      rpcCode = -32603;
+      const error = await t.throwsAsync(run());
+      t.false(error instanceof ApplicationFailure && error.nonRetryable);
+    });
+  }
+}
+
+/** A real AI SDK client connected to an in-memory MCP server. */
+async function inMemoryClient(
+  // eslint-disable-next-line @typescript-eslint/no-deprecated
+  setup: (server: Server) => void,
+  options: { maxRetries?: number; failFirstCall?: boolean } = {}
+): Promise<MCPClient> {
+  // eslint-disable-next-line @typescript-eslint/no-deprecated
+  const server = new Server({ name: 'test-server', version: '1.0.0' }, { capabilities: { tools: {} } });
+  setup(server);
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  if (options.failFirstCall) {
+    const send = clientTransport.send.bind(clientTransport);
+    let failed = false;
+    clientTransport.send = async (message, sendOptions) => {
+      if (!failed && 'method' in message && message.method === 'tools/call') {
+        failed = true;
+        throw Object.assign(new Error('service unavailable'), { statusCode: 503 });
+      }
+      await send(message, sendOptions);
+    };
+  }
+  return createMCPClient({ transport: clientTransport, maxRetries: options.maxRetries });
+}
+
+function mcpActivities(name: string, factory: McpClientFactory, idleMs: number) {
+  const activities = createActivities(
+    new TestProvider(helloWorkflowGenerator()),
+    { [name]: factory },
+    { mcpConnectionIdleTimeout: idleMs }
+  ) as Record<string, (args: unknown) => Promise<unknown>>;
+  return (operation: string) => activities[`${name}-${operation}`]!({ name: 'testTool', input: {}, options: {} });
+}
+
+// eslint-disable-next-line @typescript-eslint/no-deprecated
+const listTestTool = (server: Server) =>
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: [{ name: 'testTool', inputSchema: { type: 'object' as const } }],
+  }));
+
+test('MCP protocol failures do not record the error data of the server', async (t) => {
+  const run = mcpActivities(
+    'protocol-data',
+    () =>
+      inMemoryClient((server) => {
+        listTestTool(server);
+        server.setRequestHandler(CallToolRequestSchema, async () => {
+          throw new McpError(-32602, 'bad arguments', { token: 'secret-from-server' });
+        });
+      }),
+    0
+  );
+  const error = await t.throwsAsync(run('callTool'), { instanceOf: ApplicationFailure });
+  t.deepEqual(error!.details, [-32602]);
+  const failure = defaultFailureConverter.errorToFailure(error!, defaultPayloadConverter);
+  t.false(JSON.stringify(failure).includes('secret-from-server'));
+});
+
+for (const idleMs of [0, 60_000]) {
+  test(`a JSON-RPC error on initialize fails non-retryably (idle timeout ${idleMs})`, async (t) => {
+    const run = mcpActivities(
+      `protocol-initialize-${idleMs}`,
+      () =>
+        inMemoryClient((server) => {
+          server.setRequestHandler(InitializeRequestSchema, async () => {
+            throw new McpError(-32602, 'unsupported protocol version');
+          });
+        }),
+      idleMs
+    );
+    for (const operation of ['listTools', 'callTool']) {
+      const error = await t.throwsAsync(run(operation), { instanceOf: ApplicationFailure });
+      t.true(error!.nonRetryable);
+      t.is(error!.type, 'MCPProtocolError');
+    }
+  });
+
+  test(`a factory connection error is passed on unchanged (idle timeout ${idleMs})`, async (t) => {
+    const connectionError = new Error('connection refused');
+    const run = mcpActivities(
+      `factory-error-${idleMs}`,
+      async () => {
+        throw connectionError;
+      },
+      idleMs
+    );
+    t.is(await t.throwsAsync(run('listTools')), connectionError);
+  });
+}
+
+test('a JSON-RPC error after a client retry fails non-retryably', async (t) => {
+  const run = mcpActivities(
+    'protocol-retried',
+    () =>
+      inMemoryClient(
+        (server) => {
+          listTestTool(server);
+          server.setRequestHandler(CallToolRequestSchema, async () => {
+            throw new McpError(-32602, 'bad arguments');
+          });
+        },
+        { maxRetries: 1, failFirstCall: true }
+      ),
+    0
+  );
+  const error = await t.throwsAsync(run('callTool'), { instanceOf: ApplicationFailure });
+  t.true(error!.nonRetryable);
+  t.is(error!.type, 'MCPProtocolError');
+  t.is(error!.message, 'MCP error -32602: bad arguments');
 });
