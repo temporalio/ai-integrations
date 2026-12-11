@@ -1183,6 +1183,10 @@ dependencies = [
     { name = "mcp-types" },
     { name = "pydantic" },
     { name = "temporalio" },
+]
+
+[package.optional-dependencies]
+nexus = [
     { name = "temporalio-nexus-mcp" },
 ]
 
@@ -1199,6 +1203,7 @@ dev = [
     { name = "pytest-timeout" },
     { name = "pytest-xdist" },
     { name = "ruff" },
+    { name = "temporalio-nexus-mcp" },
     { name = "uvicorn" },
 ]
 
@@ -1208,8 +1213,9 @@ requires-dist = [
     { name = "mcp-types", specifier = ">=2,<3" },
     { name = "pydantic", specifier = ">=2,<3" },
     { name = "temporalio", specifier = ">=1.36.0,<2" },
-    { name = "temporalio-nexus-mcp", specifier = ">=0.1.0,<0.2" },
+    { name = "temporalio-nexus-mcp", marker = "extra == 'nexus'", specifier = ">=0.1.0,<0.2" },
 ]
+provides-extras = ["nexus"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1224,6 +1230,7 @@ dev = [
     { name = "pytest-timeout", specifier = "~=2.2" },
     { name = "pytest-xdist", specifier = ">=3.6,<4" },
     { name = "ruff", specifier = ">=0.15.12,<0.16" },
+    { name = "temporalio-nexus-mcp", specifier = ">=0.1.0,<0.2" },
     { name = "uvicorn", specifier = ">=0.31,<1" },
 ]
 

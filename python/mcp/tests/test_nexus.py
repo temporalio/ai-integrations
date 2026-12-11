@@ -1,18 +1,20 @@
 """Exercise the shared MCP facade against real Nexus handlers."""
 
 import asyncio
+import sys
 from datetime import timedelta
 from typing import Any, cast
 from uuid import uuid4
 
 import nexusrpc.handler
+import pydantic
 import pytest
 from mcp import Client as MCPClient
 from mcp.server.mcpserver import MCPServer
 from mcp.types import RequestParamsMeta, TextContent
 
 from temporalio import nexus, nexusmcp, workflow
-from temporalio.client import Client, WorkflowFailureError
+from temporalio.client import Client, WorkflowExecutionStatus, WorkflowFailureError
 from temporalio.exceptions import ApplicationError, is_cancelled_exception
 from temporalio.mcp import MCPPlugin, NexusService, TemporalMCPClient
 from temporalio.testing import WorkflowEnvironment
@@ -87,6 +89,13 @@ class MixedToolsWorkflow:
 
 
 @workflow.defn
+class ListToolsWorkflow:
+    @workflow.run
+    async def run(self) -> None:
+        await TemporalMCPClient("tools").list_tools()
+
+
+@workflow.defn
 class ConfigWorkflow:
     @workflow.run
     async def run(self) -> None:
@@ -105,23 +114,46 @@ class ConfigWorkflow:
         await client.call_tool(
             "echo",
             {"value": "x"},
-            nexus_operation_config={"schedule_to_start_timeout": timedelta(minutes=2)},
+            nexus_operation_config={
+                "schedule_to_start_timeout": timedelta(minutes=2),
+                "summary": "call",
+                # A valid event group passes the option check.
+                "event_groups": [workflow.create_event_group("tools")],
+            },
         )
+        # A start-to-close timeout does not bound list_tools, so list_tools
+        # keeps the default schedule-to-close timeout. Tool calls do not.
+        start_only = TemporalMCPClient("start_only")
+        await start_only.list_tools()
+        await start_only.call_tool("echo", {"value": "x"})
+        # Temporal treats a zero timeout as unset, so list_tools keeps the
+        # default schedule-to-close timeout.
+        await TemporalMCPClient(
+            "plain",
+            nexus_operation_config={"schedule_to_close_timeout": timedelta(0)},
+        ).list_tools()
 
 
 @workflow.defn
 class FactoryConfigWorkflow:
     @workflow.run
     async def run(self, mode: str) -> str:
-        client = TemporalMCPClient(
-            "upstream",
-            nexus_operation_config=({"summary": "x"} if mode == "client" else None),
-        )
+        client_config: Any = {
+            "client": {"summary": "x"},
+            "client_empty_list": [],
+            "client_false": False,
+        }.get(mode)
+        client = TemporalMCPClient("upstream", nexus_operation_config=client_config)
         try:
             if mode == "list_tools":
                 await client.list_tools(nexus_operation_config={"summary": "x"})
+            elif mode == "cached_list_tools":
+                await client.list_tools()
+                await client.list_tools(nexus_operation_config={"summary": "x"})
             elif mode == "call_tool":
                 await client.call_tool("echo", nexus_operation_config={"summary": "x"})
+            elif mode == "call_tool_empty_list":
+                await client.call_tool("echo", nexus_operation_config=EMPTY_LIST)
             else:
                 await client.list_tools()
         except ApplicationError as error:
@@ -131,12 +163,73 @@ class FactoryConfigWorkflow:
         raise AssertionError("nexus_operation_config was accepted")
 
 
+BAD_VALUES: dict[str, Any] = {
+    "timeout_type": {"start_to_close_timeout": 60},
+    "summary_type": {"summary": 1},
+    "cancellation_type": {"cancellation_type": "abandon"},
+}
+
+BAD_EVENT_GROUPS: Any = {"event_groups": ["metrics"]}
+MIXED_KEYS: Any = {1: None, "nope": None}
+NOT_A_DICT: Any = ["schedule_to_close_timeout"]
+EMPTY_LIST: Any = []
+
+
+@workflow.defn
+class InvalidNexusRequestWorkflow:
+    @workflow.run
+    async def run(self, mode: str) -> str:
+        bad_config: Any = {"retry_policy": None}
+        client = TemporalMCPClient(
+            "tools", nexus_operation_config=bad_config if mode == "client" else None
+        )
+        try:
+            if mode == "list_tools":
+                await client.list_tools(nexus_operation_config=bad_config)
+            elif mode == "call_tool":
+                await client.call_tool("echo", nexus_operation_config=bad_config)
+            elif mode == "empty_name":
+                await client.call_tool("")
+            elif mode == "reserved_name":
+                await client.call_tool("list_tools")
+            elif mode == "negative_timeout":
+                await client.list_tools(
+                    nexus_operation_config={
+                        "schedule_to_close_timeout": timedelta(seconds=-1)
+                    }
+                )
+            elif mode == "mixed_keys":
+                await client.list_tools(nexus_operation_config=MIXED_KEYS)
+            elif mode == "empty_list":
+                await client.list_tools(nexus_operation_config=EMPTY_LIST)
+            elif mode == "not_a_dict":
+                await client.call_tool("echo", nexus_operation_config=NOT_A_DICT)
+            elif mode == "list_tools_event_groups":
+                await client.list_tools(nexus_operation_config=BAD_EVENT_GROUPS)
+            elif mode == "call_tool_event_groups":
+                await client.call_tool("echo", nexus_operation_config=BAD_EVENT_GROUPS)
+            elif mode in BAD_VALUES:
+                await client.call_tool("echo", nexus_operation_config=BAD_VALUES[mode])
+            else:
+                await client.list_tools()
+        except ApplicationError as error:
+            assert error.non_retryable
+            return f"{error.type}: {error.message}"
+        raise AssertionError("invalid request was accepted")
+
+
 @workflow.defn
 class CancelToolWorkflow:
     @workflow.run
-    async def run(self, tool_id: str) -> None:
+    async def run(self, tool_id: str, abandon: bool) -> None:
         await TemporalMCPClient("tools").call_tool(
-            "slow", {"value": "held", "id": tool_id, "hold": "yes"}
+            "slow",
+            {"value": "held", "id": tool_id, "hold": "yes"},
+            nexus_operation_config=(
+                {"cancellation_type": workflow.NexusOperationCancellationType.ABANDON}
+                if abandon
+                else None
+            ),
         )
 
 
@@ -239,12 +332,18 @@ async def test_nexus_operation_config_layers(
     plugin = MCPPlugin(
         {
             "plain": NexusService(service="Tools", endpoint=endpoint),
+            "start_only": NexusService(
+                service="Tools",
+                endpoint=endpoint,
+                nexus_operation_config={"start_to_close_timeout": timedelta(minutes=2)},
+            ),
             "tools": NexusService(
                 service="Tools",
                 endpoint=endpoint,
                 nexus_operation_config={
                     "schedule_to_close_timeout": timedelta(minutes=5),
                     "schedule_to_start_timeout": timedelta(minutes=1),
+                    "summary": "registration",
                 },
             ),
         }
@@ -272,25 +371,68 @@ async def test_nexus_operation_config_layers(
         for event in history.events
         if event.HasField("nexus_operation_scheduled_event_attributes")
     ]
-    assert [
+    timeouts = [
         (
             attributes.operation,
             attributes.schedule_to_close_timeout.ToTimedelta(),
             attributes.schedule_to_start_timeout.ToTimedelta(),
+            attributes.start_to_close_timeout.ToTimedelta(),
         )
         for attributes in scheduled
-    ] == [
-        ("list_tools", timedelta(minutes=1), timedelta(0)),
-        ("list_tools", timedelta(minutes=5), timedelta(minutes=1)),
-        ("list_tools", timedelta(minutes=6), timedelta(minutes=1)),
-        ("echo", timedelta(minutes=6), timedelta(minutes=2)),
     ]
+    # The server limits start_to_close_timeout to schedule_to_close_timeout, and
+    # sets an unset schedule_to_close_timeout to the time left in the run.
+    assert timeouts[:5] == [
+        ("list_tools", timedelta(minutes=1), timedelta(0), timedelta(0)),
+        ("list_tools", timedelta(minutes=5), timedelta(minutes=1), timedelta(0)),
+        ("list_tools", timedelta(minutes=6), timedelta(minutes=1), timedelta(0)),
+        ("echo", timedelta(minutes=6), timedelta(minutes=2), timedelta(0)),
+        ("list_tools", timedelta(minutes=1), timedelta(0), timedelta(minutes=1)),
+    ]
+    summaries = [
+        client.data_converter.payload_converter.from_payload(
+            event.user_metadata.summary, str
+        )
+        if event.user_metadata.HasField("summary")
+        else None
+        for event in history.events
+        if event.HasField("nexus_operation_scheduled_event_attributes")
+    ]
+    assert summaries == [
+        None,
+        "registration",
+        "registration",
+        "call",
+        None,
+        None,
+        None,
+    ]
+    assert timeouts[6] == (
+        "list_tools",
+        timedelta(minutes=1),
+        timedelta(0),
+        timedelta(0),
+    )
+    operation, schedule_to_close, _, start_to_close = timeouts[5]
+    assert (operation, start_to_close) == ("echo", timedelta(minutes=2))
+    assert schedule_to_close > timedelta(minutes=1)
     await Replayer(workflows=[ConfigWorkflow], plugins=[plugin]).replay_workflow(
         history
     )
 
 
-@pytest.mark.parametrize("mode", ["client", "list_tools", "call_tool"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "client",
+        "client_empty_list",
+        "client_false",
+        "list_tools",
+        "cached_list_tools",
+        "call_tool",
+        "call_tool_empty_list",
+    ],
+)
 async def test_factory_registration_rejects_nexus_operation_config(
     client: Client, mode: str
 ) -> None:
@@ -305,14 +447,85 @@ async def test_factory_registration_rejects_nexus_operation_config(
             execution_timeout=timedelta(seconds=10),
         )
         assert "does not support nexus_operation_config" in await handle.result()
-        assert not any(
+        # Only the uncached list_tools of the cached mode runs an Activity.
+        assert sum(
             event.HasField("activity_task_scheduled_event_attributes")
+            for event in (await handle.fetch_history()).events
+        ) == (1 if mode == "cached_list_tools" else 0)
+
+
+@pytest.mark.parametrize(
+    "mode,expected",
+    [
+        ("client", "MCPUnsupportedOption: MCP client 'tools' got unknown Nexus"),
+        ("list_tools", "MCPUnsupportedOption: MCP client 'tools' got unknown Nexus"),
+        ("call_tool", "MCPUnsupportedOption: MCP client 'tools' got unknown Nexus"),
+        ("empty_name", "MCPError: Unknown tool ''"),
+        ("reserved_name", "MCPError: Unknown tool 'list_tools'"),
+        (
+            "negative_timeout",
+            "MCPUnsupportedOption: MCP client 'tools' got schedule_to_close_timeout "
+            "must be a timedelta that is not negative, or None",
+        ),
+        (
+            "timeout_type",
+            "MCPUnsupportedOption: MCP client 'tools' got start_to_close_timeout "
+            "must be a timedelta",
+        ),
+        ("summary_type", "MCPUnsupportedOption: MCP client 'tools' got summary must"),
+        (
+            "cancellation_type",
+            "MCPUnsupportedOption: MCP client 'tools' got cancellation_type must",
+        ),
+        (
+            "mixed_keys",
+            "MCPUnsupportedOption: MCP client 'tools' got unknown Nexus operation "
+            "config keys: 1, nope",
+        ),
+        (
+            "empty_list",
+            "MCPUnsupportedOption: MCP client 'tools' got nexus_operation_config "
+            "must be a dict",
+        ),
+        (
+            "not_a_dict",
+            "MCPUnsupportedOption: MCP client 'tools' got nexus_operation_config "
+            "must be a dict",
+        ),
+        (
+            "list_tools_event_groups",
+            "MCPUnsupportedOption: MCP client 'tools' got event_groups must",
+        ),
+        (
+            "call_tool_event_groups",
+            "MCPUnsupportedOption: MCP client 'tools' got event_groups must",
+        ),
+    ],
+)
+async def test_invalid_nexus_requests_fail_the_workflow(
+    client: Client, mode: str, expected: str
+) -> None:
+    plugin = MCPPlugin({"tools": NexusService(service="Tools", endpoint="unused")})
+    async with new_worker(
+        client, InvalidNexusRequestWorkflow, plugins=[plugin]
+    ) as worker:
+        handle = await client.start_workflow(
+            InvalidNexusRequestWorkflow.run,
+            mode,
+            id=f"invalid-nexus-{uuid4()}",
+            task_queue=worker.task_queue,
+            execution_timeout=timedelta(seconds=10),
+        )
+        assert (await handle.result()).startswith(expected)
+        assert not any(
+            event.HasField("nexus_operation_scheduled_event_attributes")
             for event in (await handle.fetch_history()).events
         )
 
 
-async def test_workflow_cancellation_cancels_nexus_tool(
-    client: Client, env: WorkflowEnvironment
+@pytest.mark.parametrize("abandon", [False, True])
+async def test_workflow_cancellation_and_nexus_cancellation_type(
+    client: Client, env: WorkflowEnvironment, abandon: bool
 ) -> None:
     endpoint = f"cancel-{uuid4()}"
     plugin = MCPPlugin({"tools": NexusService(service="Tools", endpoint=endpoint)})
@@ -327,7 +540,7 @@ async def test_workflow_cancellation_cancels_nexus_tool(
         tool_id = f"held-{uuid4()}"
         handle = await client.start_workflow(
             CancelToolWorkflow.run,
-            tool_id,
+            args=[tool_id, abandon],
             id=f"cancel-{uuid4()}",
             task_queue=worker.task_queue,
             execution_timeout=timedelta(seconds=30),
@@ -349,8 +562,14 @@ async def test_workflow_cancellation_cancels_nexus_tool(
             await handle.result()
         assert caller_error.value.cause is not None
         assert is_cancelled_exception(caller_error.value.cause)
+        tool = client.get_workflow_handle(tool_id)
+        if abandon:
+            # ABANDON sends no cancel request, so the tool keeps running.
+            assert (await tool.describe()).status == WorkflowExecutionStatus.RUNNING
+            await tool.terminate()
+            return
         with pytest.raises(WorkflowFailureError) as tool_error:
-            await asyncio.wait_for(client.get_workflow_handle(tool_id).result(), 10)
+            await asyncio.wait_for(tool.result(), 10)
         assert tool_error.value.cause is not None
         assert is_cancelled_exception(tool_error.value.cause)
 
@@ -405,6 +624,98 @@ def test_unknown_nexus_operation_config_fails_at_registration(key: str) -> None:
         NexusService(
             service="Tools", endpoint="endpoint", nexus_operation_config=config
         )
+
+
+def test_registration_without_connector_names_the_extra(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A None entry in sys.modules makes the import raise ImportError.
+    monkeypatch.setitem(sys.modules, "temporalio.nexusmcp.workflow", None)
+    with pytest.raises(ImportError, match=r"temporalio-mcp\[nexus\]"):
+        NexusService(service="Tools", endpoint="endpoint")
+
+
+def test_pydantic_validates_nexus_service_by_instance() -> None:
+    adapter = pydantic.TypeAdapter(dict[str, NexusService])
+    service = NexusService(service="Tools", endpoint="endpoint")
+    assert adapter.validate_python({"tools": service}) == {"tools": service}
+    with pytest.raises(pydantic.ValidationError):
+        adapter.validate_python({"tools": "Tools"})
+
+
+@pytest.mark.parametrize("config", [NOT_A_DICT, EMPTY_LIST])
+def test_non_dict_config_fails_at_registration(config: Any) -> None:
+    with pytest.raises(ValueError, match="nexus_operation_config must be a dict"):
+        NexusService(
+            service="Tools", endpoint="endpoint", nexus_operation_config=config
+        )
+
+
+@pytest.mark.parametrize(
+    "config,message",
+    [
+        ({"schedule_to_start_timeout": timedelta(seconds=-1)}, "not negative"),
+        *((value, "must be") for value in BAD_VALUES.values()),
+    ],
+)
+def test_bad_values_fail_at_registration(config: Any, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        NexusService(
+            service="Tools", endpoint="endpoint", nexus_operation_config=config
+        )
+
+
+@pytest.mark.parametrize("event_groups", [[object()], []])
+def test_event_groups_fail_at_registration(event_groups: list[object]) -> None:
+    config: Any = {"event_groups": event_groups}
+    with pytest.raises(ValueError, match="does not support event_groups"):
+        NexusService(
+            service="Tools", endpoint="endpoint", nexus_operation_config=config
+        )
+
+
+async def test_plugin_keeps_nexus_options_from_construction(
+    client: Client, env: WorkflowEnvironment
+) -> None:
+    endpoint = f"snapshot-{uuid4()}"
+    service = NexusService(
+        service="Tools",
+        endpoint=endpoint,
+        nexus_operation_config={"schedule_to_close_timeout": timedelta(minutes=5)},
+    )
+    plugin = MCPPlugin({"tools": service})
+    # Edits after the plugin is built do not reach workflows, including an
+    # unknown key that the registration check would reject.
+    options: Any = service.nexus_operation_config
+    options["schedule_to_close_timeout"] = timedelta(minutes=2)
+    options["headers"] = {}
+    async with new_worker(
+        client,
+        ListToolsWorkflow,
+        plugins=[plugin],
+        nexus_service_handlers=[ToolHandler()],
+    ) as worker:
+        await env.create_nexus_endpoint(endpoint, worker.task_queue)
+        handle = await client.start_workflow(
+            ListToolsWorkflow.run,
+            id=f"snapshot-{uuid4()}",
+            task_queue=worker.task_queue,
+            execution_timeout=timedelta(minutes=10),
+        )
+        await handle.result()
+        history = await handle.fetch_history()
+    assert [
+        event.nexus_operation_scheduled_event_attributes.schedule_to_close_timeout.ToTimedelta()
+        for event in history.events
+        if event.HasField("nexus_operation_scheduled_event_attributes")
+    ] == [timedelta(minutes=5)]
+
+
+def test_plugin_checks_nexus_options_again() -> None:
+    service = NexusService(service="Tools", endpoint="endpoint")
+    object.__setattr__(service, "nexus_operation_config", {"headers": {}})
+    with pytest.raises(ValueError, match="unknown Nexus operation config keys"):
+        MCPPlugin({"tools": service})
 
 
 def test_registration_copies_nexus_operation_config() -> None:

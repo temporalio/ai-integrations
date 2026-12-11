@@ -5,7 +5,7 @@ For activity-backed MCP (towards an upstream remote URL),
 _nexus_route(...) returns None.
 
 For MCP servers that are actually Nexus services, _nexus_route(...)
-reutrns the service and endpoint to the that Nexus service.
+returns the service and endpoint of that Nexus service.
 """
 
 from collections.abc import Mapping
@@ -26,9 +26,27 @@ def _nexus_route(config: NexusService | None) -> dict[str, Any] | None:
     }
 
 
+def _snapshot(config: NexusService | None) -> NexusService | None:
+    """Return a copy of config that later edits to config do not change.
+
+    The options dict of a NexusService can still be edited after the plugin is
+    built. Building a new NexusService checks the options again and copies them.
+    No other code holds the copy, so workflow routes cannot change.
+    """
+    if config is None:
+        return None
+    return NexusService(
+        service=config.service,
+        endpoint=config.endpoint,
+        nexus_operation_config=config.nexus_operation_config,
+    )
+
+
 class _MCPRegistrations(Interceptor):  # pyright: ignore[reportUnusedClass]
     def __init__(self, registrations: Mapping[str, NexusService | None]) -> None:
-        self._registrations = dict(registrations)
+        self._registrations = {
+            name: _snapshot(config) for name, config in registrations.items()
+        }
 
     def workflow_interceptor_class(self, input: WorkflowInterceptorClassInput) -> None:
         # The extern functions are pure configuration readers. In particular,
