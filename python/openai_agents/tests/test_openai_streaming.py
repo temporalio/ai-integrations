@@ -703,8 +703,9 @@ async def test_streamed_run_level_model_settings_survive_the_alignment(
 class SyncToolStreamingModel(StreamingTestModel):
     """Streams a call to the sync ``add`` tool, then the base model's reply."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, tool_call_in_item_done: bool = False) -> None:
         self.calls = 0
+        self.tool_call_in_item_done = tool_call_in_item_done
 
     async def stream_response(
         self,
@@ -737,8 +738,24 @@ class SyncToolStreamingModel(StreamingTestModel):
                     id="item-add",
                     status="completed",
                 )
-                response = event.response.model_copy(update={"output": [tool_call]})
-                event = event.model_copy(update={"response": response})
+                if self.tool_call_in_item_done:
+                    yield ResponseOutputItemDoneEvent(
+                        item=tool_call,
+                        output_index=0,
+                        sequence_number=event.sequence_number,
+                        type="response.output_item.done",
+                    )
+                    event = event.model_copy(
+                        update={
+                            "response": event.response.model_copy(
+                                update={"output": []}
+                            ),
+                            "sequence_number": event.sequence_number + 1,
+                        }
+                    )
+                else:
+                    response = event.response.model_copy(update={"output": [tool_call]})
+                    event = event.model_copy(update={"response": response})
             yield event
 
 
@@ -766,12 +783,22 @@ class StreamingSyncToolWorkflow:
         ]
 
 
-async def test_streamed_run_runs_sync_function_tools(client: Client):
+@pytest.mark.parametrize(
+    "tool_call_in_item_done",
+    [False, True],
+    ids=["completed-output", "item-done"],
+)
+@pytest.mark.parametrize("terminal_only", [False, True], ids=["full", "compact"])
+async def test_streamed_run_runs_sync_function_tools(
+    client: Client, tool_call_in_item_done: bool, terminal_only: bool
+):
+    model = SyncToolStreamingModel(tool_call_in_item_done=tool_call_in_item_done)
     async with AgentEnvironment(
-        model=SyncToolStreamingModel(),
+        model=model,
         model_params=ModelActivityParameters(
             start_to_close_timeout=timedelta(seconds=30),
             streaming_topic="events",
+            streaming_return_terminal_events_only=terminal_only,
         ),
     ) as env:
         client = env.applied_on_client(client)
@@ -787,6 +814,7 @@ async def test_streamed_run_runs_sync_function_tools(client: Client):
             )
     # The sync tool ran in the streamed run, so the model got its result.
     assert outputs == [5]
+    assert model.calls == 2
 
 
 class HoldingStreamingModel(StreamingTestModel):
