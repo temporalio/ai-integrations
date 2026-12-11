@@ -5,6 +5,7 @@
 import dataclasses
 from typing import Any, Callable
 
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.runnables.config import var_child_runnable_config
 from langgraph._internal._constants import (
     CONFIG_KEY_CHECKPOINT_ID,
@@ -138,6 +139,7 @@ def set_langgraph_config(
     *,
     context_schema: type[Any] | None = None,
     stream_writer: Callable[[Any], None] | None = None,
+    callbacks: list[BaseCallbackHandler] | None = None,
 ) -> Runtime:
     """Restore a LangGraph runnable config from a serialized dict.
 
@@ -229,5 +231,7 @@ def set_langgraph_config(
     if (recursion_limit := config.get("recursion_limit")) is not None:
         runnable_config["recursion_limit"] = recursion_limit
 
+    if callbacks:
+        runnable_config["callbacks"] = callbacks
     var_child_runnable_config.set(runnable_config)
     return runtime

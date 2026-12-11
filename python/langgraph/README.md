@@ -475,6 +475,25 @@ class AstreamBridge:
 
 Bridge `"updates"`, `"values"` or `"debug"`. In workflow code `astream()` yields nothing for `"messages"`.
 
+### Model and tool events from Activities
+
+Configure `LangGraphPlugin(callbacks=[TopicPublisher("agent-events")], ...)`
+using `TopicPublisher` from `temporalio.langgraph`. Construct a
+`WorkflowStream()` in the Workflow, call the graph normally with `ainvoke()`,
+and subscribe to `agent-events` using `WorkflowStreamClient`.
+
+Activity nodes and tasks publish dictionaries with an `event` and a `name`.
+Events are `model_start`, `token`, `model_end`, `model_error`, `tool_start`,
+`tool_end`, and `tool_error`. Token events include `text` when the model
+streams. Model inputs, tool inputs and outputs, and exception details are
+omitted. Token text is recorded in Workflow History through stream Signals,
+so enable publishing only when that text is safe to record.
+
+To customize event handling, pass factories that take the Activity's
+`WorkflowStreamClient` and return LangChain callback handlers. Keep using
+`streaming_topic` for raw `get_stream_writer()` values. Pass the same topic to
+`streaming_topic` and `TopicPublisher` to receive both kinds of payloads.
+
 ### Retry semantics
 
 Streaming has **at-least-once** delivery per activity attempt. When an activity-wrapped node retries (transient failure, worker crash, etc.), the user function re-runs from scratch and re-publishes its writes — earlier publishes from the failed attempt are not rolled back. Subscribers should be ready to see duplicates and recover idempotently (e.g. dedupe on a sequence id you include in each chunk, or treat the stream as advisory and rely on the workflow's final result for state).

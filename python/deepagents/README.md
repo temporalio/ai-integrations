@@ -501,25 +501,18 @@ number against what is pending and fails the Update with an
 
 ## Streaming
 
-Set `streaming_topic=` on the plugin and a model call that LangChain streams
-runs in a streaming Activity, which publishes chunk batches to a
-`temporalio.contrib.workflow_streams` topic for live subscribers. The
-aggregated final message still returns to the workflow, so the durable result
-is identical to the non-streaming path:
+Configure the Activity worker with a callback factory. The built-in
+`TopicPublisher` publishes model and tool events to a
+`temporalio.contrib.workflow_streams` topic for live subscribers.
 
 ```python
-from temporalio.deepagents import DeepAgentsPlugin
+from temporalio.deepagents import DeepAgentsPlugin, TopicPublisher
 
-plugin = DeepAgentsPlugin(streaming_topic="agent-stream")
+plugin = DeepAgentsPlugin(callbacks=[TopicPublisher("agent-events")])
 ```
 
-No chunk reaches a subscriber unless the Workflow does two things:
-
-- Host the stream: construct `WorkflowStream()` in `@workflow.init`.
-- Drive the agent with `agent.astream(...)` and a `stream_mode` that includes
-  `"messages"`: that makes LangChain call the model's streaming path.
-  `agent.ainvoke(...)` and `astream` with other stream modes run the
-  non-streaming Activity.
+Host the topic by constructing `WorkflowStream()` in the Workflow. Use the
+ordinary `ainvoke()` call to get the final agent result.
 
 ```python
 from temporalio import workflow
@@ -529,56 +522,52 @@ from temporalio.deepagents import create_temporal_deep_agent
 
 @workflow.defn
 class StreamingAgent:
-    @workflow.init
-    def __init__(self, question: str) -> None:
-        # Receives the chunks the model Activity publishes and serves them to
-        # subscribers.
+    def __init__(self) -> None:
         self.stream = WorkflowStream()
 
     @workflow.run
     async def run(self, question: str) -> str:
         agent = create_temporal_deep_agent(model="anthropic:claude-sonnet-5-5")
-        final = None
-        async for mode, chunk in agent.astream(
-            {"messages": [{"role": "user", "content": question}]},
-            stream_mode=["messages", "values"],
-        ):
-            if mode == "values":
-                final = chunk
-        return final["messages"][-1].content
+        result = await agent.ainvoke(
+            {"messages": [{"role": "user", "content": question}]}
+        )
+        return result["messages"][-1].content
 ```
 
-In the Workflow, read the final state from `"values"`. The `"messages"` items
-do not arrive there: LangGraph hands them over with
-`loop.call_soon_threadsafe`, which the Workflow event loop does not implement,
-so LangChain logs `NotImplementedError` warnings from `StreamMessagesHandler`
-and the tokens go to the topic only.
-
-Subscribers read the topic with `WorkflowStreamClient`; each item is an
-`AIMessageChunk` in `langchain_core.load.dumpd` form:
+Subscribers receive dictionaries with an `event` and a `name`. Events are
+`model_start`, `token`, `model_end`, `model_error`, `tool_start`, `tool_end`,
+and `tool_error`. A `token` event includes `text`. Cache hits and models that
+do not stream can complete without token events.
 
 ```python
-from langchain_core.load import load
 from temporalio.client import Client
 from temporalio.contrib.workflow_streams import WorkflowStreamClient
 
 
 async def print_tokens(client: Client, workflow_id: str) -> None:
     stream = WorkflowStreamClient.create(client, workflow_id)
-    async for item in stream.subscribe("agent-stream"):
-        chunk = load(item.data, allowed_objects="messages")
-        print(chunk.text, end="", flush=True)
+    async for item in stream.subscribe("agent-events"):
+        if item.data["event"] == "token":
+            print(item.data["text"], end="", flush=True)
 ```
 
-Streaming adds to History. Each published batch is a Signal with its own
-Workflow Task, and each subscriber poll is an Update. With the default
-`streaming_batch_interval` of 100 ms, a model call that streamed for 10 seconds
-added about 400 Events, and about 900 with one subscriber. With
-`streaming_batch_interval=timedelta(seconds=1)` it added about 60 and about
-110. The chunks are the model's output as the provider sent it. They are
-recorded in History with the Signals, as the full reply is with the Activity
-result, and middleware that edits the reply in the Workflow, such as
-`PIIMiddleware(apply_to_output=True)`, changes neither.
+Use `streaming_batch_interval` to control how frequently Activities send
+batches. Events go into Workflow History and can be duplicated when an
+Activity retries. The publisher omits model and tool inputs, tool outputs,
+and exception details. Enable token publishing only when the model output
+is safe to record in History.
+
+To customize event handling, supply a callable that takes the Activity's
+`WorkflowStreamClient` and returns a LangChain callback handler. The callable
+and handler live on the Worker.
+
+**Migration from `streaming_topic`:** keep the original `streaming_topic`
+configuration on Workers and Replayers for executions that have scheduled
+`deepagents.invoke_model_streaming`. It still publishes serialized
+`AIMessageChunk` objects and replays those histories. For new executions,
+configure `callbacks=[TopicPublisher(...)]` without `streaming_topic` and
+update subscribers to read event dictionaries. Run the new Worker in a separate
+process with its own task queue while older executions drain.
 
 ## Continue-as-new: what carries and what does not
 

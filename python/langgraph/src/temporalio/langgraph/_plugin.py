@@ -9,6 +9,7 @@ import importlib.metadata
 import inspect
 import sys
 import warnings
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import timedelta
 from typing import Any, Callable
@@ -24,6 +25,7 @@ from temporalio.langgraph._activity import (
     wrap_activity,
     wrap_execute_activity,
 )
+from temporalio.langgraph._callbacks import CallbackFactory, TopicPublisher
 from temporalio.langgraph._entrypoint import (
     validate_entrypoint_checkpointers,
     workflow_entrypoint,
@@ -241,6 +243,8 @@ class LangGraphPlugin(SimplePlugin):
             :class:`WorkflowStreamClient` (signal); nodes with
             ``execute_in='workflow'`` publish synchronously to the
             in-workflow stream (no signal).
+        callbacks: Worker-side factories called with a WorkflowStreamClient
+            for each Activity node or task. Use TopicPublisher for live events.
         streaming_batch_interval: How often the activity-side stream
             client flushes buffered publishes into a single
             ``__temporal_workflow_stream_publish`` signal. Has no effect
@@ -273,6 +277,8 @@ class LangGraphPlugin(SimplePlugin):
         default_activity_options: dict[str, Any] | None = None,
         streaming_topic: str | None = None,
         streaming_batch_interval: timedelta = timedelta(milliseconds=100),
+        *,
+        callbacks: Sequence[CallbackFactory] = (),
     ):
         """Initialize the LangGraph plugin with graphs, entrypoints, and tasks.
 
@@ -310,6 +316,7 @@ class LangGraphPlugin(SimplePlugin):
 
         self.activities: list = []
         self._streaming_topic = streaming_topic
+        self._callbacks = tuple(callbacks)
         self._streaming_batch_interval = streaming_batch_interval
         self._context_schemas: dict[str, type[Any]] = {}
         validate_entrypoint_checkpointers(entrypoints or {})
@@ -450,7 +457,12 @@ class LangGraphPlugin(SimplePlugin):
             return runner
 
         self._interceptor = LangGraphInterceptor(
-            graphs or {}, entrypoints or {}, streaming_topic=streaming_topic
+            graphs or {},
+            entrypoints or {},
+            streaming_topic=streaming_topic,
+            streaming_callbacks=any(
+                isinstance(factory, TopicPublisher) for factory in self._callbacks
+            ),
         )
         super().__init__(
             "langchain.LangGraphPlugin",
@@ -547,6 +559,7 @@ class LangGraphPlugin(SimplePlugin):
                 context_schemas=self._context_schemas,
                 value_types=self._value_types,
                 streaming_topic=self._streaming_topic,
+                callbacks=self._callbacks,
                 streaming_batch_interval=self._streaming_batch_interval,
             )
             a = activity.defn(name=activity_name)(wrapped)
