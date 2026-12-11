@@ -11,6 +11,7 @@ from typing import Any
 from agents import Agent, Model, ModelProvider, ModelSettings, RunConfig
 from agents.run_config import CallModelData, CallModelInputFilter, ModelInputData
 
+from temporalio.openai_agents._event_groups import start_model_call
 from temporalio.openai_agents._model_parameters import ModelActivityParameters
 from temporalio.openai_agents._temporal_model_stub import _TemporalModelStub
 
@@ -65,6 +66,7 @@ class _CaptureAgentFilter:
                 "Temporal workflows require a model name to be a string in the agent."
             )
         _current_agent.set(data.agent)
+        start_model_call()
         if self.wrapped is None:
             return data.model_data
         return self.wrapped(data)

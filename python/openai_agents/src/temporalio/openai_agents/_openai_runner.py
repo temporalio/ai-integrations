@@ -29,6 +29,7 @@ from temporalio.openai_agents._errors import (
     AgentsWorkflowError,
     NonRetryableAgentsWorkflowError,
 )
+from temporalio.openai_agents._event_groups import turn_scope
 from temporalio.openai_agents._model_parameters import ModelActivityParameters
 from temporalio.openai_agents._temporal_model_provider import (
     _TemporalModelProvider,
@@ -421,7 +422,11 @@ class TemporalOpenAIRunner(AgentRunner):
         if parent is not None:
             parent.nested.add(run)
         token = _current_agent_run.set(run)
-        with capture_scope(run_config.model_settings), _inline_sync_function_tools():
+        with (
+            turn_scope(resumed=isinstance(input, RunState)) as turn,
+            capture_scope(run_config.model_settings),
+            _inline_sync_function_tools(),
+        ):
             try:
                 return await self._runner.run(
                     starting_agent=starting_agent,
@@ -447,6 +452,8 @@ class TemporalOpenAIRunner(AgentRunner):
                 _reraise_workflow_failure(e)
                 raise e
             finally:
+                if turn is not None:
+                    turn.model_scope.close()
                 _current_agent_run.reset(token)
                 if parent is not None:
                     parent.nested.discard(run)
@@ -518,6 +525,7 @@ class TemporalOpenAIRunner(AgentRunner):
         token = _current_streamed_run.set(streamed_run)
         try:
             with (
+                turn_scope(resumed=isinstance(input, RunState)) as turn,
                 capture_scope(run_config.model_settings),
                 _inline_sync_function_tools(),
             ):
@@ -546,6 +554,10 @@ class TemporalOpenAIRunner(AgentRunner):
         # race-free without touching ``run_loop_task``.
         original_stream_events = streamed_result.stream_events
         run_loop_task = streamed_result.run_loop_task
+        if turn is not None and run_loop_task is not None:
+            # The task owns the model scope. Dispose of it even when the caller
+            # does not consume the stream or the SDK cancels the run.
+            run_loop_task.add_done_callback(lambda _: turn.model_scope.close())
 
         async def _stream_events_with_rewrap() -> AsyncIterator[Any]:
             try:

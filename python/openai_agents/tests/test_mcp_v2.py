@@ -206,6 +206,27 @@ async def test_openai_agents_uses_mcp_v2_and_caches_connection(
 
     assert result == "Hi Tom and Tim!"
     assert created == 1
+    calls = [
+        (
+            event.activity_task_scheduled_event_attributes.activity_type.name,
+            {marker.label.id for marker in event.event_group_markers},
+        )
+        for event in history.events
+        if event.HasField("activity_task_scheduled_event_attributes")
+        and event.activity_task_scheduled_event_attributes.activity_type.name
+        in {"invoke_model_activity", "temporalio.mcp.hello.call-tool"}
+    ]
+    assert [name for name, _ in calls] == [
+        "invoke_model_activity",
+        "temporalio.mcp.hello.call-tool",
+        "invoke_model_activity",
+        "temporalio.mcp.hello.call-tool",
+        "invoke_model_activity",
+    ]
+    assert calls[0][1] == calls[1][1]
+    assert calls[2][1] == calls[3][1]
+    assert all(len(groups) == 2 for _, groups in calls)
+    assert len(calls[0][1] & calls[2][1] & calls[4][1]) == 1
     assert (
         sum(
             event.activity_task_scheduled_event_attributes.activity_type.name

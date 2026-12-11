@@ -1882,9 +1882,21 @@ async def test_agents_as_tools_workflow(client: Client):
             assert result == 'The translation to Spanish is: "Estoy lleno."'
 
             events = []
+            model_groups = []
             async for e in workflow_handle.fetch_history_events():
                 if e.HasField("activity_task_completed_event_attributes"):
                     events.append(e)
+                if e.HasField("activity_task_scheduled_event_attributes"):
+                    model_groups.append(
+                        {marker.label.id for marker in e.event_group_markers}
+                    )
+
+            caller, nested, final, next_turn = model_groups
+            assert len(caller) == len(final) == len(next_turn) == 2
+            assert len(nested) == 4
+            assert caller < nested
+            assert len(caller & final) == 1
+            assert next_turn.isdisjoint(caller | nested | final)
 
             assert len(events) == 4
             assert (
@@ -2172,6 +2184,7 @@ async def test_customer_service_workflow(client: Client):
             assert isinstance(err.value.cause, CancelledError)
 
             events = []
+            model_groups = []
             async for e in WorkflowHandle(
                 client,
                 workflow_handle.id,
@@ -2179,8 +2192,19 @@ async def test_customer_service_workflow(client: Client):
             ).fetch_history_events():
                 if e.HasField("activity_task_completed_event_attributes"):
                     events.append(e)
+                if e.HasField("activity_task_scheduled_event_attributes"):
+                    model_groups.append(
+                        {
+                            marker.label.id
+                            for marker in e.event_group_markers
+                            if marker.HasField("label")
+                        }
+                    )
 
             assert len(events) == 8
+            # The triage and seat-booking models share the same conversational turn.
+            assert len(model_groups[1]) == len(model_groups[2]) == 2
+            assert len(model_groups[1] & model_groups[2]) == 1
             assert (
                 "Hi there! How can I assist you today?"
                 in events[0]

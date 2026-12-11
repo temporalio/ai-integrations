@@ -293,6 +293,23 @@ We also configure the client with the `OpenAIAgentsPlugin` to ensure serializati
 
 To run this example, see the detailed instructions in the [Temporal Python Samples Repository](https://github.com/temporalio/samples-python/tree/main/openai_agents).
 
+## Workflow history Event Groups
+
+The integration automatically groups commands for each `Runner.run()` or
+`Runner.run_streamed()` call into a conversational turn. Within that turn, a
+model call and the tools dispatched from its response share a second group.
+This includes parallel tools and the final model call of the turn.
+
+Handoffs stay in the same turn. An agent invoked as a tool starts a nested turn,
+and its commands also belong to the caller's model-and-tools group. Workflow-side
+MCP tool calls are grouped with the model that requested them. Hosted tools run
+inside the model activity, so their execution appears in that activity's group.
+
+Resuming a `RunState` opens a new group for that part of the turn. Approved tools
+that run before the next model request belong to the resumed turn group. The
+original model request remains in the earlier group's history. Existing histories
+replay with their recorded grouping through Temporal workflow patching.
+
 ## Tool Calling
 
 Model invocations are automatically routed through Temporal activities.
