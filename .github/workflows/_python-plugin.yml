@@ -89,18 +89,18 @@ jobs:
         # Resolve once without changing the lock used by the test/build matrix.
         if: matrix.dist && inputs.deps == 'locked'
         run: cd "$PLUGIN_DIR" && make check-deps
-      - name: Sync environment
+      - name: Prepare test dependencies
         run: |
           cd "$PLUGIN_DIR"
           case "$DEPS" in
-            locked) make sync ;;
-            latest) make sync-latest ;;
+            locked) make prepare-test ;;
+            latest) make sync-latest && make prepare-test ;;
             *) echo "::error::unknown deps mode '$DEPS'"; exit 1 ;;
           esac
       - name: Lint and type-check
         run: cd "$PLUGIN_DIR" && make lint
       - name: Test
-        run: cd "$PLUGIN_DIR" && make test TEST_ARGS="-s --junit-xml=junit/test.xml"
+        run: cd "$PLUGIN_DIR" && make test-prepared TEST_ARGS="-s --junit-xml=junit/test.xml"
       - name: Build, verify, and smoke-test distributions
         # Only on the designated dist cell: the release pipeline publishes the ubuntu-built artifacts.
         if: matrix.dist

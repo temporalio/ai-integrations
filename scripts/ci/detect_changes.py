@@ -30,6 +30,7 @@ from _common import LANGUAGES, compact_json, discover_plugins, repo_root, write_
 
 ALL_EVENTS = {"push", "schedule", "workflow_dispatch"}
 TEST_LAUNCHER_LANGUAGES = {
+    ".temporal-version": ("python", "typescript", "go", "dotnet"),
     "scripts/dev/run_temporal_tests.py": ("python", "typescript", "go", "dotnet"),
     "scripts/dev/temporal-test.mk": ("typescript", "go", "dotnet"),
 }
@@ -62,13 +63,13 @@ def select(
             # Workflow/tooling changes affect every plugin; so does the root
             # LICENSE, whose contents every plugin packages.
             return selected, True, False
-        if top == "scripts":
+        if top == "scripts" or f in TEST_LAUNCHER_LANGUAGES:
             if len(parts) > 1 and parts[1] == "ci":
                 return selected, True, False
             if languages := TEST_LAUNCHER_LANGUAGES.get(f):
                 for language in languages:
                     selected[language].update(plugins[language])
-            scripts_touched = True
+            scripts_touched |= top == "scripts"
             continue
         if top in plugins:
             if len(parts) >= 3 and parts[1] in plugins[top]:

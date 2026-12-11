@@ -22,8 +22,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-CLI_VERSION = "1.10.1"
-# Archive digests from the corresponding temporalio/cli GitHub release.
+CLI_VERSION = (Path(__file__).resolve().parents[2] / ".temporal-version").read_text(encoding="utf-8").strip()
+CLI_ARCHIVE = "TEMPORAL_TEST_CLI_ARCHIVE"
+# Archive digests from the release checksum file for the pinned version.
 CLI_DIGESTS = {
     "darwin_amd64": "8ec6c513ad2177de4eb15d2cb17a4fe5070e6078afd7f80bdfcc37fae459d3c4",
     "darwin_arm64": "94f7f982b26438e8abbde6000ba471b694be6a2413b31f6162f87a9f9c48c738",
@@ -50,8 +51,30 @@ def check_cancellation() -> None:
         raise SystemExit(128 + _termination_signal)
 
 
-def download_cli() -> Path:
-    """Install just the verified executable into a per-user cache."""
+def download_archive(url: str, archive: Path) -> None:
+    # The CDN rejects the default Python-urllib user agent.
+    request = urllib.request.Request(url, headers={"User-Agent": "ai-integrations-test-launcher"})
+    for attempt in range(1, 4):
+        check_cancellation()
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response, archive.open("wb") as output:
+                while chunk := response.read(64 * 1024):
+                    check_cancellation()
+                    output.write(chunk)
+            return
+        except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.IncompleteRead) as error:
+            check_cancellation()
+            if attempt == 3 or (
+                isinstance(error, urllib.error.HTTPError)
+                and error.code not in (408, 429) and error.code < 500
+            ):
+                raise
+            print(f"Temporal CLI download failed ({error}). Retrying.", flush=True)
+            time.sleep(1)
+
+
+def prepare_cli(*, offline: bool = False) -> Path:
+    """Install the verified executable from a staged archive or the Temporal CDN."""
     machine = platform.machine().lower()
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
     system = platform.system().lower()
@@ -74,40 +97,27 @@ def download_cli() -> Path:
         f"https://temporal.download/cli/archive/v{CLI_VERSION}"
         f"?platform={system}&arch={arch}&format=tar.gz"
     )
-    # The CDN rejects the default Python-urllib user agent.
-    request = urllib.request.Request(url, headers={"User-Agent": "ai-integrations-test-launcher"})
+    source_archive = os.environ.get(CLI_ARCHIVE)
+    if offline and not source_archive:
+        raise ValueError(f"Temporal CLI {CLI_VERSION} is missing from the local cache. Run make prepare-test.")
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as directory:
-        archive = Path(directory) / filename
-        for attempt in range(1, 4):
-            check_cancellation()
-            try:
-                with urllib.request.urlopen(request, timeout=30) as response, archive.open("wb") as output:
-                    while chunk := response.read(64 * 1024):
-                        check_cancellation()
-                        output.write(chunk)
-                break
-            except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.IncompleteRead) as error:
-                check_cancellation()
-                if attempt == 3 or (
-                    isinstance(error, urllib.error.HTTPError)
-                    and error.code not in (408, 429) and error.code < 500
-                ):
-                    raise
-                print(f"Temporal CLI download failed ({error}). Retrying.", flush=True)
-                time.sleep(1)
+        archive = Path(source_archive) if source_archive else Path(directory) / filename
+        if not source_archive:
+            download_archive(url, archive)
+        staged = Path(directory) / executable
         with archive.open("rb") as source:
             if hashlib.file_digest(source, "sha256").hexdigest() != digest:
                 raise ValueError(f"Temporal CLI archive checksum mismatch for {filename}")
-        staged = Path(directory) / executable
-        with tarfile.open(archive) as package:
-            member = next((entry for entry in package if entry.name == executable and entry.isfile()), None)
-            if member is None:
-                raise ValueError(f"Expected a regular file named {executable} in {filename}")
-            binary = package.extractfile(member)
-            assert binary is not None
-            with binary, staged.open("wb") as output:
-                shutil.copyfileobj(binary, output)
+            source.seek(0)
+            with tarfile.open(fileobj=source) as package:
+                member = next((entry for entry in package if entry.name == executable and entry.isfile()), None)
+                if member is None:
+                    raise ValueError(f"Expected a regular file named {executable} in {filename}")
+                binary = package.extractfile(member)
+                assert binary is not None
+                with binary, staged.open("wb") as output:
+                    shutil.copyfileobj(binary, output)
         staged.chmod(0o755)
         try:
             staged.replace(destination)
@@ -262,15 +272,25 @@ def test_attempt(cli: Path, host: str, flags: list[str], command: list[str], log
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prepare-only", action="store_true", help="Cache the pinned Temporal CLI and exit.")
+    parser.add_argument("--offline", action="store_true", help="Use a cached CLI or a local archive.")
     parser.add_argument("--server-arg", action="append", default=[])
     parser.add_argument("--typescript-helper-args", type=json.loads)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    if not command:
+    if args.prepare_only and command:
+        parser.error("--prepare-only takes no test command")
+    if not args.prepare_only and not command:
         parser.error("provide the test command after --")
 
-    cli = download_cli()
+    try:
+        cli = prepare_cli(offline=args.offline)
+    except (OSError, http.client.IncompleteRead, tarfile.TarError, ValueError) as exc:
+        print(f"Temporal test dependency setup failed: {exc}", file=sys.stderr)
+        return 1
+    if args.prepare_only:
+        return 0
     host = os.environ.get("TEMPORAL_TEST_IP") or "127.0.0.1"
     flags = args.server_arg + (args.typescript_helper_args or [])
     with tempfile.TemporaryDirectory(prefix="temporal-test-") as directory:

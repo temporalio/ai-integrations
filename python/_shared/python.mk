@@ -21,7 +21,7 @@ TEST_ARGS ?=
 UV_RUN := uv run --locked
 PYTEST := pytest -n auto --dist=worksteal
 
-.PHONY: help sync sync-latest check-deps format lint test build clean
+.PHONY: help sync sync-latest check-deps format lint prepare-test test test-prepared build clean
 
 help: ## Show available targets
 	@grep -hE '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-20s %s\n", $$1, $$2}'
@@ -50,8 +50,16 @@ lint: ## Import order, formatting, pyright, mypy, basedpyright, docstrings
 	$(UV_RUN) basedpyright
 	$(UV_RUN) pydocstyle --ignore-decorators=overload src
 
-test: ## Run the suite against a local dev server
-	$(UV_RUN) python ../../scripts/dev/run_temporal_tests.py -- $(PYTEST) $(TEST_ARGS)
+prepare-test: ## Install locked test dependencies and prepare the pinned Temporal CLI
+	uv sync --locked
+	$(UV_RUN) --no-sync python ../../scripts/dev/run_temporal_tests.py --prepare-only
+
+test: prepare-test ## Prepare dependencies and run the suite against a local dev server
+
+test-prepared: ## Run the suite with the prepared environment and CLI
+
+test test-prepared:
+	$(UV_RUN) --no-sync --offline python ../../scripts/dev/run_temporal_tests.py --offline -- $(PYTEST) $(TEST_ARGS)
 
 build: ## Build sdist and wheel into dist/
 	rm -rf dist

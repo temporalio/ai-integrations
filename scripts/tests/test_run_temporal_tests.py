@@ -47,7 +47,7 @@ def test_download_restarts_after_a_response_body_failure(monkeypatch, cli_archiv
     download = Mock(side_effect=[incomplete, io.BytesIO(content)])
     monkeypatch.setattr(launcher.urllib.request, "urlopen", download)
 
-    assert launcher.download_cli().read_bytes() == binary
+    assert launcher.prepare_cli().read_bytes() == binary
     assert download.call_count == 2
     request = download.call_args.args[0]
     assert request.full_url == (
@@ -55,7 +55,7 @@ def test_download_restarts_after_a_response_body_failure(monkeypatch, cli_archiv
         "?platform=linux&arch=amd64&format=tar.gz"
     )
     assert request.get_header("User-agent") == "ai-integrations-test-launcher"
-    assert launcher.download_cli().read_bytes() == binary
+    assert launcher.prepare_cli().read_bytes() == binary
     assert download.call_count == 2
 
 
@@ -64,8 +64,39 @@ def test_download_checksum_mismatch_is_terminal(monkeypatch, cli_archive):
     monkeypatch.setattr(launcher.urllib.request, "urlopen", download)
 
     with pytest.raises(ValueError, match="checksum mismatch"):
-        launcher.download_cli()
+        launcher.prepare_cli()
     download.assert_called_once()
+
+
+
+def test_prepare_only_installs_the_staged_cli_offline(monkeypatch, tmp_path, cli_archive):
+    binary, content = cli_archive
+    staged = tmp_path / "release.tar.gz"
+    staged.write_bytes(content)
+    monkeypatch.setenv(launcher.CLI_ARCHIVE, str(staged))
+    monkeypatch.setattr(sys, "argv", ["launcher", "--prepare-only", "--offline"])
+    download, run = Mock(), Mock()
+    monkeypatch.setattr(launcher.urllib.request, "urlopen", download)
+    monkeypatch.setattr(launcher, "test_attempt", run)
+
+    assert launcher.main() == 0
+    staged.unlink()
+    assert launcher.prepare_cli(offline=True).read_bytes() == binary
+    download.assert_not_called()
+    run.assert_not_called()
+
+
+def test_offline_test_reports_missing_cli_as_setup_failure(monkeypatch, capsys, cli_archive):
+    monkeypatch.delenv(launcher.CLI_ARCHIVE, raising=False)
+    monkeypatch.setattr(sys, "argv", ["launcher", "--offline", "--", "pytest"])
+    download, run = Mock(), Mock()
+    monkeypatch.setattr(launcher.urllib.request, "urlopen", download)
+    monkeypatch.setattr(launcher, "test_attempt", run)
+
+    assert launcher.main() == 1
+    assert capsys.readouterr().err.startswith("Temporal test dependency setup failed")
+    download.assert_not_called()
+    run.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -174,7 +205,7 @@ def test_server_exit_stops_the_active_test_runner(monkeypatch, tmp_path):
 def test_launcher_runs_at_most_two_attempts(monkeypatch, capsys, outcomes, expected):
     monkeypatch.setenv(launcher.TEST_ADDRESS, "127.0.0.1:4567")
     monkeypatch.setattr(sys, "argv", ["launcher", "--", "test", "--flag"])
-    monkeypatch.setattr(launcher, "download_cli", Mock(return_value=Path("temporal")))
+    monkeypatch.setattr(launcher, "prepare_cli", Mock(return_value=Path("temporal")))
     seen_logs = []
 
     def attempt(cli, host, flags, command, log):

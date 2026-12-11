@@ -194,7 +194,7 @@ def test_dotnet_checks_package_and_clean_consumer_after_testing() -> None:
 
 
 @pytest.mark.parametrize("language,sync_name", [
-    ("python", "Sync environment"), ("typescript", "Sync dependencies"), ("dotnet", "Sync dependencies"),
+    ("python", "Prepare test dependencies"), ("typescript", "Sync dependencies"), ("dotnet", "Sync dependencies"),
 ])
 def test_cooldown_is_checked_before_installing_the_committed_lock(language: str, sync_name: str) -> None:
     workflow = yaml.safe_load((REPO / f".github/workflows/_{language}-plugin.yml").read_text())
@@ -204,8 +204,15 @@ def test_cooldown_is_checked_before_installing_the_committed_lock(language: str,
     assert check["if"] == "matrix.dist && inputs.deps == 'locked'"
     assert check["run"] == 'cd "$PLUGIN_DIR" && make check-deps'
     assert steps.index(check) < steps.index(sync)
-    assert "locked) make sync ;;" in sync["run"]
-    assert "latest) make sync-latest ;;" in sync["run"]
+    if language == "python":
+        assert "locked) make prepare-test ;;" in sync["run"]
+        assert "latest) make sync-latest && make prepare-test ;;" in sync["run"]
+        test = next(step for step in steps if step.get("name") == "Test")
+        assert steps.index(sync) < steps.index(test)
+        assert "make test-prepared TEST_ARGS=" in test["run"]
+    else:
+        assert "locked) make sync ;;" in sync["run"]
+        assert "latest) make sync-latest ;;" in sync["run"]
 
 
 def test_go_release_reuses_the_full_matrix_and_verifies_the_same_commit() -> None:
@@ -413,7 +420,7 @@ def test_release_publishes_the_tested_artifacts() -> None:
     assert plugin_wf[True]["workflow_call"]["inputs"]["version"]["default"] == ""
     steps = plugin_wf["jobs"]["test"]["steps"]
     inject = next(s for s in steps if s.get("name") == "Apply release version from tag")
-    sync = next(s for s in steps if s.get("name") == "Sync environment")
+    sync = next(s for s in steps if s.get("name") == "Prepare test dependencies")
     assert inject["if"] == "inputs.version != ''"
     assert 'uv version "$RELEASE_VERSION"' in inject["run"]
     assert steps.index(inject) < steps.index(sync), "release version must be injected before sync, test, and build"
