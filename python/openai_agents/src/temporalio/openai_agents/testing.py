@@ -36,8 +36,16 @@ from temporalio.openai_agents._temporal_worker_env_ref import (
     _snapshot_resolvable_env_vars,
 )
 
+# Bound at run time, so typing.get_type_hints() can resolve the annotations of
+# AgentEnvironment. The mcp extra is optional.
 if TYPE_CHECKING:
     from temporalio.mcp import NexusService
+else:
+    try:
+        from temporalio.mcp import NexusService
+    except ImportError:
+        # Without the mcp extra, no caller can pass a NexusService.
+        NexusService = Any
 
 __all__ = [
     "AgentEnvironment",

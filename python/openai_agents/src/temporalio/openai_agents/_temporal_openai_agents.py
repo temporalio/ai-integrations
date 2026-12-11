@@ -461,7 +461,10 @@ class OpenAIAgentsPlugin(SimplePlugin):
         use_otel_instrumentation: bool = False,
         resolvable_worker_env_vars: Collection[str] | AllowAllWorkerEnvVars = (),
         *,
-        mcp_servers: "Mapping[str, Callable[..., MCPServer] | NexusService] | None" = None,
+        # Only the inner type is a string, so inspect.get_annotations() with
+        # eval_str=True resolves without the optional temporalio.mcp package.
+        mcp_servers: Mapping[str, "Callable[..., MCPServer] | NexusService"]
+        | None = None,
         mcp_connection_idle_timeout: timedelta | None = timedelta(minutes=5),
     ) -> None:
         """Initialize the OpenAI agents plugin.
@@ -573,11 +576,16 @@ class OpenAIAgentsPlugin(SimplePlugin):
                 },
                 idle_timeout=mcp_connection_idle_timeout,
             )
+            # A factory name is registered only with its Activities. Without
+            # them, another plugin, such as MCPPlugin, can register the same
+            # name with its own Activities. Nexus names are always registered,
+            # because Nexus calls run in the workflow.
             mcp_interceptors.append(
                 _MCPRegistrations(
                     {
                         name: value if isinstance(value, NexusService) else None
                         for name, value in mcp_servers.items()
+                        if register_activities or isinstance(value, NexusService)
                     }
                 )
             )

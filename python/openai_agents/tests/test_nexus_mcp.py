@@ -1,6 +1,9 @@
 """Run an OpenAI agent with the shared Nexus MCP registration."""
 
+import subprocess
+import sys
 from datetime import timedelta
+from typing import Any
 from uuid import uuid4
 
 import nexusrpc.handler
@@ -8,11 +11,14 @@ import pytest
 from agents import Agent, RunContextWrapper, Runner
 from agents.items import ToolCallOutputItem
 from agents.mcp.util import ToolFilterContext
+from mcp import Client as MCPClient
+from mcp.server.mcpserver import MCPServer as SDKMCPServer
 from mcp.types import Tool
 
 from temporalio import nexus, nexusmcp, workflow
 from temporalio.client import Client
-from temporalio.mcp import MCPPlugin, NexusService
+from temporalio.exceptions import ApplicationError
+from temporalio.mcp import MCPPlugin, NexusService, TemporalMCPClient
 from temporalio.openai_agents import ModelActivityParameters
 from temporalio.openai_agents.testing import (
     AgentEnvironment,
@@ -151,3 +157,67 @@ async def test_nexus_mcp_filter_approval_async_result_and_replay(
             plugins=[environment.openai_agents_plugin, *plugins],
         ).replay_workflow(history)
         assert handler.calls == 1
+
+
+@workflow.defn
+class SplitRegistrationWorkflow:
+    @workflow.run
+    async def run(self) -> list[str]:
+        tools = await TemporalMCPClient("weather").list_tools()
+        try:
+            # An empty name fails in the Nexus client before any operation is
+            # scheduled, so this checks the Nexus route without an endpoint.
+            await TemporalMCPClient("hello").call_tool("")
+        except ApplicationError as error:
+            return [tool.name for tool in tools.tools] + [error.type or ""]
+        raise AssertionError("the Nexus route was not registered")
+
+
+async def test_mcp_plugin_supplies_activities_when_openai_plugin_does_not(
+    client: Client,
+) -> None:
+    def unused_factory() -> Any:
+        raise AssertionError("the OpenAI plugin must not run its factory")
+
+    weather = SDKMCPServer("weather")
+
+    @weather.tool()
+    def forecast() -> str:  # pyright: ignore[reportUnusedFunction]
+        return "sunny"
+
+    async with AgentEnvironment(
+        model=TestModel.returning_responses([]),
+        register_activities=False,
+        mcp_servers={
+            "weather": unused_factory,
+            "hello": NexusService(service="GreetingService", endpoint="unused"),
+        },
+    ) as environment:
+        client = environment.applied_on_client(client)
+        async with new_worker(
+            client,
+            SplitRegistrationWorkflow,
+            plugins=[MCPPlugin({"weather": lambda: MCPClient(weather)})],
+        ) as worker:
+            result = await client.execute_workflow(
+                SplitRegistrationWorkflow.run,
+                id=f"split-registration-{uuid4()}",
+                task_queue=worker.task_queue,
+                execution_timeout=timedelta(seconds=30),
+            )
+    assert result == ["forecast", "MCPError"]
+
+
+@pytest.mark.parametrize("block_mcp", [False, True])
+def test_constructor_annotations_resolve(block_mcp: bool) -> None:
+    # A new interpreter, so blocking temporalio.mcp does not affect other tests.
+    code = (
+        "import sys, typing\n"
+        + ("sys.modules['temporalio.mcp'] = None\n" if block_mcp else "")
+        + "import inspect\n"
+        + "from temporalio.openai_agents import OpenAIAgentsPlugin\n"
+        + "from temporalio.openai_agents.testing import AgentEnvironment\n"
+        + "typing.get_type_hints(AgentEnvironment.__init__)\n"
+        + "inspect.get_annotations(OpenAIAgentsPlugin.__init__, eval_str=True)\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)

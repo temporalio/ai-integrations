@@ -535,6 +535,13 @@ agent = Agent(name="weather", mcp_servers=[server])
 ```
 
 For Nexus-backed tools, replace the factory with a `NexusService` registration.
+`NexusService` needs the `nexus` extra of `temporalio-mcp`, which requires
+`temporalio>=1.38.0`:
+
+```bash
+uv add "temporalio-mcp[nexus]"
+```
+
 The workflow keeps the same `temporal_mcp_server("weather")` call:
 
 ```python
@@ -553,6 +560,9 @@ Discovery and tool calls delegate to `NexusMCPClient` directly in the workflow,
 including async Nexus tools. The OpenAI adapter keeps tool filtering, approvals
 and guardrails in the workflow. Nexus registrations reject Activity options,
 factory arguments, request metadata, prompts and resources.
+
+The Nexus `list_tools` operation must return all tools in one response. The
+client ignores `nextCursor`, so the agent does not see tools on later pages.
 
 Inputs and results are recorded in history and subject to its payload size limit. Keep registrations stable for in-flight runs; switching an existing name between Activities and Nexus requires a new name with a workflow patch, or Worker Deployment Versioning.
 
