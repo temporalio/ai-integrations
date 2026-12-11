@@ -21,8 +21,7 @@ dependencies = [
   "mcp>=2,<3",
   "mcp-types>=2,<3",
   "pydantic>=2,<3",
-  # Temporary Git dependency until the Nexus MCP package is published.
-  "temporalio-nexus-mcp @ git+https://github.com/temporalio/nexus-connector-mcp@long/mcp-inbound-authoring-py#subdirectory=python",
+  "temporalio-nexus-mcp>=0.1.0,<0.2",
 ]
 
 [project.urls]
@@ -58,7 +57,7 @@ dev = [
 default-groups = ["dev"]
 required-version = ">=0.13.0,<0.14"              # same value in scripts/pyproject.toml; CI reads it via setup-uv version-file
 exclude-newer = "2 weeks"                        # org supply-chain cooldown for third-party packages
-exclude-newer-package = { temporalio = false }   # the SDK is exempt: releases must be adoptable on day one
+exclude-newer-package = { temporalio = false, temporalio-nexus-mcp = false }   # first-party packages are exempt: SDK and temporalio-nexus-mcp releases must be adoptable on day one
 cache-keys = [{ file = "pyproject.toml" }, { file = "README.md" }, { file = "src/**/*" }]
 
 [tool.pytest.ini_options]
