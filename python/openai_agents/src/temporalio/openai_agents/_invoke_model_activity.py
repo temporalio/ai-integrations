@@ -36,6 +36,7 @@ from agents import (
 )
 from agents.items import TResponseStreamEvent
 from agents.models import _openai_shared, get_default_model_settings
+from agents.models.openai_responses import ResponsesWebSocketError
 from agents.tool import (
     ApplyPatchTool,
     CustomTool,
@@ -44,6 +45,7 @@ from agents.tool import (
     ToolSearchTool,
 )
 from openai import (
+    APIError,
     APIStatusError,
     AsyncOpenAI,
 )
@@ -435,6 +437,23 @@ def _raise_for_openai_status(e: APIStatusError) -> NoReturn:
     ) from e
 
 
+def _raise_for_openai_code(e: APIError | ResponsesWebSocketError) -> NoReturn:
+    """Fail for good on an input that is too long, and raise any other error as it is.
+
+    On a stream or a websocket, OpenAI accepts the request first and sends this error as
+    an event without a status. The error's type doesn't tell either:
+    ``invalid_request_error`` is also the type of the websocket's connection limit, which
+    a retry gets past.
+    """
+    if e.code != "context_length_exceeded":
+        raise e
+    raise ApplicationError(
+        message=f"Non retryable OpenAI error code: {e.code}",
+        type=type(e).__name__,
+        non_retryable=True,
+    ) from e
+
+
 def _cancel_requested() -> bool:
     """Whether the workflow asked to cancel the running activity."""
     details = activity.cancellation_details()
@@ -492,6 +511,8 @@ class ModelActivity:
             )
         except APIStatusError as e:
             _raise_for_openai_status(e)
+        except (APIError, ResponsesWebSocketError) as e:
+            _raise_for_openai_code(e)
 
     @activity.defn
     async def invoke_model_activity_streaming(
@@ -571,6 +592,8 @@ class ModelActivity:
                             events_topic.publish(event)
                     except APIStatusError as e:
                         _raise_for_openai_status(e)
+                    except (APIError, ResponsesWebSocketError) as e:
+                        _raise_for_openai_code(e)
             # Leaving the context managers swallows a cancel that arrives while they
             # stop the stream's background flusher or the heartbeats, so raise that
             # cancel here.

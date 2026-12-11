@@ -1,11 +1,17 @@
 package io.temporal.springai;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
+import com.google.protobuf.ByteString;
+import io.temporal.api.common.v1.Payload;
 import io.temporal.client.WorkflowClient;
 import io.temporal.client.WorkflowOptions;
+import io.temporal.common.converter.DefaultDataConverter;
+import io.temporal.common.converter.EncodingKeys;
 import io.temporal.springai.activity.ChatModelActivityImpl;
 import io.temporal.springai.model.ActivityChatModel;
+import io.temporal.springai.model.ChatModelTypes;
 import io.temporal.testing.TestWorkflowEnvironment;
 import io.temporal.worker.Worker;
 import io.temporal.workflow.WorkflowInterface;
@@ -69,6 +75,8 @@ class ResponseMetadataTest {
     assertEquals(10, snapshot.promptTokens());
     assertEquals(20, snapshot.completionTokens());
     assertEquals(30, snapshot.totalTokens());
+    assertEquals(64L, snapshot.cacheReadInputTokens());
+    assertEquals(16L, snapshot.cacheWriteInputTokens());
 
     // RateLimit: ditto.
     assertEquals(
@@ -83,6 +91,28 @@ class ResponseMetadataTest {
     assertEquals(Duration.ofSeconds(30), snapshot.tokensReset());
   }
 
+  @Test
+  void usageRecordedWithoutCacheTokens_deserializesWithNullCacheTokens() {
+    // Shape of a chat activity result recorded before the cache token fields existed.
+    String recorded = "{\"prompt_tokens\":10,\"completion_tokens\":20,\"total_tokens\":30}";
+    Payload payload =
+        Payload.newBuilder()
+            .putMetadata(EncodingKeys.METADATA_ENCODING_KEY, ByteString.copyFromUtf8("json/plain"))
+            .setData(ByteString.copyFromUtf8(recorded))
+            .build();
+
+    ChatModelTypes.ChatModelActivityOutput.ChatResponseMetadata.Usage usage =
+        DefaultDataConverter.STANDARD_INSTANCE.fromPayload(
+            payload,
+            ChatModelTypes.ChatModelActivityOutput.ChatResponseMetadata.Usage.class,
+            ChatModelTypes.ChatModelActivityOutput.ChatResponseMetadata.Usage.class);
+
+    assertEquals(
+        new ChatModelTypes.ChatModelActivityOutput.ChatResponseMetadata.Usage(10, 20, 30), usage);
+    assertNull(usage.cacheReadInputTokens());
+    assertNull(usage.cacheWriteInputTokens());
+  }
+
   /**
    * Snapshot flattened to primitives/Strings — {@link Usage} and {@link RateLimit} are interfaces
    * and can't round-trip through the workflow-result serialization without extra type info, so the
@@ -94,6 +124,8 @@ class ResponseMetadataTest {
       Integer promptTokens,
       Integer completionTokens,
       Integer totalTokens,
+      Long cacheReadInputTokens,
+      Long cacheWriteInputTokens,
       Boolean rateLimitPresent,
       Long requestsLimit,
       Long requestsRemaining,
@@ -116,7 +148,7 @@ class ResponseMetadataTest {
       ChatResponseMetadata md = response.getMetadata();
       if (md == null) {
         return new MetadataSnapshot(
-            null, false, null, null, null, false, null, null, null, null, null, null);
+            null, false, null, null, null, null, null, false, null, null, null, null, null, null);
       }
       Usage u = md.getUsage();
       RateLimit r = md.getRateLimit();
@@ -126,6 +158,8 @@ class ResponseMetadataTest {
           u == null ? null : u.getPromptTokens(),
           u == null ? null : u.getCompletionTokens(),
           u == null ? null : u.getTotalTokens(),
+          u == null ? null : u.getCacheReadInputTokens(),
+          u == null ? null : u.getCacheWriteInputTokens(),
           r != null,
           r == null ? null : r.getRequestsLimit(),
           r == null ? null : r.getRequestsRemaining(),
@@ -145,7 +179,7 @@ class ResponseMetadataTest {
       ChatResponseMetadata md =
           ChatResponseMetadata.builder()
               .model("stub-model-v1")
-              .usage(new DefaultUsage(10, 20, 30))
+              .usage(new DefaultUsage(10, 20, 30, null, 64L, 16L))
               .rateLimit(
                   new RateLimit() {
                     @Override

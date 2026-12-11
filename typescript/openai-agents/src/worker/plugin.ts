@@ -428,7 +428,16 @@ export class OpenAIAgentsPlugin extends SimplePlugin {
             ? [existingEntry as string]
             : [];
         const plugins = [...(cfg.plugins ?? []), resolveAgentsCoreAsCommonJs];
-        return { ...cfg, entry: [polyfillPath, ...entries], plugins };
+        // Keep the worker-side client out of the bundle while preserving subpath helpers.
+        const aliases = cfg.resolve?.alias;
+        const alias = Array.isArray(aliases)
+          ? aliases.some(({ name, onlyModule }) => name === 'openai' && onlyModule)
+            ? aliases
+            : [...aliases, { name: 'openai', alias: false as const, onlyModule: true }]
+          : aliases?.openai$ === undefined
+            ? { ...aliases, openai$: false as const }
+            : aliases;
+        return { ...cfg, entry: [polyfillPath, ...entries], plugins, resolve: { ...cfg.resolve, alias } };
       },
     };
   }
