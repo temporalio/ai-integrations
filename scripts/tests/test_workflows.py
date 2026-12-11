@@ -488,19 +488,34 @@ def test_top_level_permissions_are_empty_or_read_only() -> None:
         assert all(v == "read" for v in perms.values()) or perms == {} or path.name == "opengrep.yml", path.name
 
 
-def test_java_matrix_runs_before_artifact_upload() -> None:
-    doc = yaml.safe_load((REPO / '.github/workflows/_java-plugin.yml').read_text())
-    steps = doc['jobs']['test']['steps']
-    test = next(s for s in steps if s.get('name') == 'Lint and test')
-    build = next(s for s in steps if s.get('name') == 'Build and verify tested distributions')
-    upload = next(s for s in steps if s.get('name') == 'Upload tested distributions')
-    assert 'spotlessCheck test' in test['run'] and 'spotlessApply' not in test['run']
-    assert '-PreleaseVersion=$RELEASE_VERSION' in test['run']
-    assert '-PspringBootVersion=$SPRING_BOOT_VERSION' in test['run']
-    assert '--offline' in test['run'] and '--offline' in build['run']
-    assert build['if'] == upload['if'] == 'matrix.dist'
-    assert 'check_java_dist.py' in build['run'] and 'smoke_java.py' in build['run']
-    assert steps.index(test) < steps.index(build) < steps.index(upload)
+@pytest.mark.parametrize(("stage_dist", "tasks"), [
+    ("false", ["spotlessCheck", "test"]),
+    ("true", ["spotlessCheck", "test", "stageDist"]),
+])
+def test_java_matrix_runs_before_artifact_upload(tmp_path: Path, stage_dist: str, tasks: list[str]) -> None:
+    doc = yaml.safe_load((REPO / ".github/workflows/_java-plugin.yml").read_text())
+    steps = doc["jobs"]["test"]["steps"]
+    check = next(s for s in steps if s.get("name") == "Lint, test, and stage distributions")
+    verify = next(s for s in steps if s.get("name") == "Verify tested distributions")
+    upload = next(s for s in steps if s.get("name") == "Upload tested distributions")
+
+    plugin = tmp_path / "java" / "example"
+    plugin.mkdir(parents=True)
+    wrapper = plugin / "gradlew"
+    wrapper.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    wrapper.chmod(0o755)
+    env = dict(os.environ, PLUGIN_DIR="java/example", STAGE_DIST=stage_dist,
+               RELEASE_VERSION="0.1.0", SPRING_BOOT_VERSION="4.2.0", DEPS="locked")
+    result = subprocess.run(["bash", "-e", "-c", check["run"]], cwd=tmp_path, env=env,
+                            check=True, capture_output=True, text=True)
+    assert result.stdout.splitlines() == [
+        "--no-daemon", "--offline", "-PreleaseVersion=0.1.0", "-PspringBootVersion=4.2.0",
+        "-PdependencyMode=locked", *tasks,
+    ]
+    assert check["env"]["STAGE_DIST"] == "${{ matrix.dist }}"
+    assert verify["if"] == upload["if"] == "matrix.dist"
+    assert "check_java_dist.py" in verify["run"] and "smoke_java.py" in verify["run"]
+    assert steps.index(check) < steps.index(verify) < steps.index(upload)
 
 
 def test_java_latest_dependencies_are_selected_and_locked_before_testing() -> None:
@@ -514,18 +529,16 @@ def test_java_latest_dependencies_are_selected_and_locked_before_testing() -> No
     assert doc['jobs']['test']['env']['DEPS'] == '${{ inputs.deps }}'
     steps = doc['jobs']['test']['steps']
     resolve = next(s for s in steps if s.get('name') == 'Resolve dependencies')
-    test = next(s for s in steps if s.get('name') == 'Lint and test')
-    build = next(s for s in steps if s.get('name') == 'Build and verify tested distributions')
+    check = next(s for s in steps if s.get('name') == 'Lint, test, and stage distributions')
     assert 'if' not in resolve
     assert 'resolve_java_dependencies.py' in resolve['run']
     assert '--dependency-mode "$DEPS"' in resolve['run']
     assert '--spring-boot-version "$SPRING_BOOT_VERSION"' in resolve['run']
     assert '--version "$RELEASE_VERSION"' in resolve['run']
-    for step in (test, build):
-        assert '-PdependencyMode=$DEPS' in step['run']
-        assert '-PspringBootVersion=$SPRING_BOOT_VERSION' in step['run']
-    assert '--write-locks' not in test['run'] + build['run']
-    assert steps.index(resolve) < steps.index(test) < steps.index(build)
+    assert '-PdependencyMode=$DEPS' in check['run']
+    assert '-PspringBootVersion=$SPRING_BOOT_VERSION' in check['run']
+    assert '--write-locks' not in check['run']
+    assert steps.index(resolve) < steps.index(check)
 
 
 def test_java_caches_are_isolated_by_matrix_and_locks_and_saved_only_after_success() -> None:
@@ -554,8 +567,8 @@ def test_java_caches_are_isolated_by_matrix_and_locks_and_saved_only_after_succe
     assert "steps.gradle-cache.outputs.cache-hit != 'true'" in save['if']
     assert 'always()' not in save['if'] and 'failure()' not in save['if']
     resolve = next(s for s in steps if s.get('name') == 'Resolve dependencies')
-    build = next(s for s in steps if s.get('name') == 'Build and verify tested distributions')
-    assert steps.index(restore) < steps.index(resolve) < steps.index(build) < steps.index(save)
+    verify = next(s for s in steps if s.get('name') == 'Verify tested distributions')
+    assert steps.index(restore) < steps.index(resolve) < steps.index(verify) < steps.index(save)
 
 
 def test_java_release_reuses_tested_bytes_and_recovers_deployments() -> None:

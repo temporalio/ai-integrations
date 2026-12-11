@@ -2,7 +2,9 @@ import contextlib
 import functools
 import importlib.metadata
 import inspect
+import logging
 import sys
+import types
 import typing
 from collections.abc import AsyncGenerator
 from dataclasses import replace
@@ -46,6 +48,51 @@ from temporalio.testing import ActivityEnvironment
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 from tests.common import CompressionCodec
 from tests.mock_model import MockModel
+
+
+@pytest.mark.parametrize(
+    ("module_name", "tool_type"),
+    [
+        ("strands.tools.decorator", "DecoratedFunctionTool"),
+        ("strands.tools.tools", "PythonAgentTool"),
+    ],
+)
+@pytest.mark.parametrize("change", ["offload", "source"])
+def test_sync_tool_seam_change(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    module_name: str,
+    tool_type: str,
+    change: str,
+) -> None:
+    if change == "offload":
+
+        async def stream(*_args: typing.Any, **_kwargs: typing.Any) -> typing.Any:
+            yield {"result": "changed"}
+
+        cls = getattr(importlib.import_module(module_name), tool_type)
+        monkeypatch.setattr(cls, "stream", stream)
+        with pytest.raises(RuntimeError, match="no longer runs sync tools"):
+            StrandsPlugin().configure_replayer(
+                {"workflow_runner": SandboxedWorkflowRunner()}
+            )
+    else:
+        getsource = inspect.getsource
+        cls = getattr(importlib.import_module(module_name), tool_type)
+
+        def missing_source(obj: typing.Any) -> str:
+            if obj is cls.stream:
+                raise OSError("source not available")
+            return getsource(obj)
+
+        monkeypatch.setattr(inspect, "getsource", missing_source)
+        with caplog.at_level(logging.WARNING):
+            StrandsPlugin().configure_replayer(
+                {"workflow_runner": SandboxedWorkflowRunner()}
+            )
+        assert (
+            f"Cannot read the source of {module_name}.{tool_type}.stream" in caplog.text
+        )
 
 
 def test_default_bedrock_model_disables_botocore_retries(
@@ -484,28 +531,40 @@ async def test_mcp_rejected_results(
     assert error.value.non_retryable
 
 
-def _tenant_factory(tenant: str) -> mcp.Client:
-    return mcp.Client(f"https://{tenant}.example.com/mcp")
+def _two_argument_factory(tenant: str, region: str) -> mcp.Client:
+    return mcp.Client(f"https://{tenant}.{region}.example.com/mcp")
 
 
 def _keyword_tenant_factory(*, tenant: str) -> mcp.Client:
     return mcp.Client(f"https://{tenant}.example.com/mcp")
 
 
+def _argument_then_keyword_factory(tenant: str, *, region: str) -> mcp.Client:
+    return mcp.Client(f"https://{tenant}.{region}.example.com/mcp")
+
+
 @pytest.mark.parametrize(
-    "tenant_factory",
-    [_tenant_factory, _keyword_tenant_factory],
-    ids=["positional", "keyword-only"],
+    "factory",
+    [
+        _two_argument_factory,
+        _keyword_tenant_factory,
+        _argument_then_keyword_factory,
+    ],
+    ids=["two-positional", "keyword-only", "positional-and-keyword-only"],
 )
-def test_mcp_factory_that_needs_arguments_fails_when_the_plugin_is_built(
-    tenant_factory: typing.Callable[..., mcp.Client],
+def test_mcp_factory_with_an_unusable_signature_fails_when_the_plugin_is_built(
+    factory: typing.Callable[..., mcp.Client],
 ) -> None:
-    with pytest.raises(
-        TypeError, match="MCP server factory 'weather' must take no arguments"
-    ):
+    with pytest.raises(TypeError) as error:
         StrandsPlugin(
-            models={}, mcp_clients={"weather": typing.cast(typing.Any, tenant_factory)}
+            models={}, mcp_clients={"weather": typing.cast(typing.Any, factory)}
         )
+    # The plugin renders annotations as strings on Python 3.14 and later.
+    assert str(error.value).startswith(
+        "MCP server factory 'weather' must take no arguments, or exactly one "
+        "required positional argument, which receives the TemporalMCPClient's "
+        "factory_argument; its signature is "
+    )
 
 
 def _weather_client(temp: object = 21) -> mcp.Client:
@@ -557,6 +616,182 @@ async def test_mcp_factory_that_takes_no_arguments_lists_tools(
     result = await ActivityEnvironment().run(list_tools, {"factory_argument": None})
 
     assert [tool["name"] for tool in result["tools"]] == ["weather"]
+
+
+def _mcp_activity(plugin: StrandsPlugin, server: str, operation: str) -> typing.Any:
+    activities = typing.cast(list[typing.Any], plugin.activities)
+    name = f"temporalio.mcp.{server}.{operation}"
+    return next(a for a in activities if a.__temporal_activity_definition.name == name)
+
+
+async def _call_weather(plugin: StrandsPlugin, argument: object) -> object:
+    """Run the weather call-tool activity and return the temperature it reports."""
+    result = await ActivityEnvironment().run(
+        _mcp_activity(plugin, "weather", "call-tool"),
+        {"factory_argument": argument, "name": "weather", "arguments": {}},
+    )
+    return result["structured_content"]["temp"]
+
+
+def _weather_for(temp: object) -> mcp.Client:
+    return _weather_client(temp)
+
+
+def _weather_for_positional_only(temp: object, /) -> mcp.Client:
+    return _weather_client(temp)
+
+
+def _weather_for_with_options(temp: object, scale: str = "C") -> mcp.Client:
+    assert scale == "C"
+    return _weather_client(temp)
+
+
+def _weather_for_with_keyword_options(temp: object, *, scale: str = "C") -> mcp.Client:
+    assert scale == "C"
+    return _weather_client(temp)
+
+
+def _weather_for_region(region: str, temp: object) -> mcp.Client:
+    assert region == "eu"
+    return _weather_client(temp)
+
+
+class _WeatherForFactory:
+    def __call__(self, temp: object) -> mcp.Client:
+        return _weather_client(temp)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        _weather_for,
+        _weather_for_positional_only,
+        _weather_for_with_options,
+        _weather_for_with_keyword_options,
+        _WeatherForFactory(),
+        functools.partial(_weather_for_region, "eu"),
+        lambda temp: _weather_client(temp),
+    ],
+    ids=[
+        "required",
+        "positional-only",
+        "required-and-defaulted",
+        "required-and-defaulted-keyword-only",
+        "callable-object",
+        "partial",
+        "lambda",
+    ],
+)
+async def test_mcp_factory_with_one_required_parameter_receives_the_argument(
+    factory: typing.Callable[[typing.Any], mcp.Client],
+) -> None:
+    plugin = StrandsPlugin(models={}, mcp_clients={"weather": factory})
+
+    # Each activity calls the factory with that activity's argument.
+    assert await _call_weather(plugin, 18) == 18
+    assert await _call_weather(plugin, 25.5) == 25.5
+
+
+async def test_mcp_factory_with_a_defaulted_parameter_keeps_its_default() -> None:
+    # The late-binding idiom of a loop over servers: MCPPlugin would pass None to
+    # this parameter, so the plugin must call the factory with no arguments.
+    calls: list[object] = []
+
+    def factory(temp: object = 21) -> mcp.Client:
+        calls.append(temp)
+        return _weather_client(temp)
+
+    plugin = StrandsPlugin(models={}, mcp_clients={"weather": factory})
+
+    assert await _call_weather(plugin, None) == 21
+    assert calls == [21]
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: _weather_client(),
+        lambda temp=21: _weather_client(temp),
+        _WeatherFactory(),
+    ],
+    ids=["no-parameters", "defaulted", "callable-object"],
+)
+@pytest.mark.parametrize("operation", ["list-tools", "call-tool"])
+async def test_mcp_argument_for_a_factory_that_takes_none_is_non_retryable(
+    factory: typing.Callable[[], mcp.Client], operation: str
+) -> None:
+    plugin = StrandsPlugin(models={}, mcp_clients={"weather": factory})
+
+    with pytest.raises(ApplicationError) as error:
+        await ActivityEnvironment().run(
+            _mcp_activity(plugin, "weather", operation),
+            {"factory_argument": "acme", "name": "weather", "arguments": {}}
+            if operation == "call-tool"
+            else {"factory_argument": "acme"},
+        )
+
+    assert error.value.message == (
+        "MCP server factory 'weather' takes no arguments, but the workflow's "
+        "TemporalMCPClient passed a factory_argument; give the factory one "
+        "required positional parameter to receive it"
+    )
+    assert error.value.type == "MCPServerFactoryArgumentError"
+    assert error.value.non_retryable
+
+
+@pytest.mark.parametrize("operation", ["list-tools", "call-tool"])
+async def test_mcp_no_argument_for_a_factory_that_takes_one_is_non_retryable(
+    operation: str,
+) -> None:
+    calls: list[object] = []
+
+    def factory(temp: object) -> mcp.Client:
+        calls.append(temp)
+        return _weather_client(temp)
+
+    plugin = StrandsPlugin(models={}, mcp_clients={"weather": factory})
+
+    with pytest.raises(ApplicationError) as error:
+        await ActivityEnvironment().run(
+            _mcp_activity(plugin, "weather", operation),
+            {"factory_argument": None, "name": "weather", "arguments": {}}
+            if operation == "call-tool"
+            else {"factory_argument": None},
+        )
+
+    assert error.value.message == (
+        "MCP server factory 'weather' takes a factory argument, but the "
+        "workflow's TemporalMCPClient passed none; pass "
+        "TemporalMCPClient(server='weather', factory_argument=...)"
+    )
+    assert error.value.type == "MCPServerFactoryArgumentError"
+    assert error.value.non_retryable
+    assert calls == []
+
+
+async def test_mcp_factory_that_takes_an_argument_is_checked_for_its_client() -> None:
+    plugin = StrandsPlugin(
+        models={}, mcp_clients={"old": lambda tenant: _old_strands_client()}
+    )
+
+    with pytest.raises(ApplicationError) as error:
+        await ActivityEnvironment().run(
+            _mcp_activity(plugin, "old", "list-tools"), {"factory_argument": "acme"}
+        )
+
+    assert error.value.type == "MCPServerFactoryTypeError"
+    assert error.value.non_retryable
+
+
+def test_mcp_clients_accepts_an_existing_dict_of_no_argument_factories() -> None:
+    # Type-checked by pyright in ``make lint``: dict is invariant in its value
+    # type, so mcp_clients must be a Mapping for this existing annotation to pass.
+    factories: dict[str, typing.Callable[[], mcp.Client]] = {
+        "weather": lambda: _weather_client()
+    }
+    StrandsPlugin(models={}, mcp_clients=factories)
+    # Any read-only mapping works too.
+    StrandsPlugin(models={}, mcp_clients=types.MappingProxyType(factories))
 
 
 @pytest.mark.parametrize(

@@ -119,8 +119,8 @@ public class SessionTests : WorkflowTestBase
     [InlineData(ProviderWaits.ThreadHop, "workflow scheduler")]
     public async Task ProviderThatLeavesTheWorkflowScheduler_FailsTheWorkflowTask(string wait, string sdkMessagePart)
     {
-        // The SDK's scheduler listener stays on for providers, as for any Workflow code: a .NET timer or
-        // a blocking wait on thread-pool work fails the Workflow Task, and the run never reaches the model.
+        // The SDK's scheduler listener catches .NET timers and thread-pool work in providers.
+        // Even a provider that returns a completed task fails the Workflow Task before reaching the model.
         var fake = EchoFake();
         using var worker = Fixture.NewWorker(TestPlugin.For(fake));
         await WithWorkerAsync(worker, async () =>

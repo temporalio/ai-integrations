@@ -15,12 +15,14 @@ from strands.types.tools import AgentTool
 
 from temporalio import workflow
 from temporalio.common import Priority, RetryPolicy
+from temporalio.exceptions import ActivityError
 from temporalio.workflow import ActivityCancellationType, VersioningIntent
 
 from ._temporal_mcp_client import MCPToolNameConflictError, TemporalMCPClient
 from ._temporal_mcp_tool import TemporalMCPTool
 from ._temporal_model import TemporalModel
 from ._temporal_sandbox import TemporalSandbox
+from ._workflow_failure import agent_loop_errors_fail_workflow
 
 _SNAPSHOT_DISABLED = (
     "TemporalAgent disables take_snapshot()/load_snapshot(). Temporal "
@@ -28,6 +30,17 @@ _SNAPSHOT_DISABLED = (
     "a finer granularity than Strands snapshots. Remove the snapshot call "
     "and rely on Temporal's durable execution instead."
 )
+
+# Patch ID that gates raising an Activity's error as itself after a tool call. Never
+# change it: it is recorded in histories as a marker.
+_ACTIVITY_ERRORS_END_TURN_PATCH = "temporalio.strands_agents.activity-errors-end-turn"
+
+
+def _activity_errors_end_turn() -> bool:
+    # Checked before an invocation's first Activity, like the agent-loop error gate,
+    # so a run that started an invocation before the patch keeps getting
+    # EventLoopException. The SDK memoizes the answer for the rest of the run.
+    return workflow.patched(_ACTIVITY_ERRORS_END_TURN_PATCH)
 
 
 def _server_name(tool: AgentTool) -> str:
@@ -255,16 +268,24 @@ class TemporalAgent(Agent):
 
     async def _run_loop(self, *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
         # After a tool call, Strands runs the next model call inside the last
-        # cycle and wraps most errors from it in EventLoopException. Raise a
-        # tool name conflict as itself, so Workflow code can catch it and it
-        # fails the Workflow as a non-retryable ApplicationError.
+        # cycle and wraps most errors from it in EventLoopException, which only
+        # fails the Workflow Task, on every attempt. Raise these as themselves,
+        # as in the first cycle, so Workflow code can catch them:
+        # - a tool name conflict, which fails the Workflow as a non-retryable
+        #   ApplicationError.
+        # - an ActivityError, such as from a model Activity that failed, timed
+        #   out or was cancelled, which fails or cancels the Workflow.
         events = super()._run_loop(*args, **kwargs)
         try:
             async for event in events:
                 yield event
         except EventLoopException as err:
-            if isinstance(err.__cause__, MCPToolNameConflictError):
-                raise err.__cause__ from None
+            cause = err.__cause__
+            if isinstance(cause, MCPToolNameConflictError):
+                raise cause from None
+            if isinstance(cause, ActivityError) and _activity_errors_end_turn():
+                # Keep its cause, the Activity's failure.
+                raise cause
             raise
         finally:
             # Close Strands' loop as stream_async closes this one, so its
@@ -282,6 +303,9 @@ class TemporalAgent(Agent):
         before it starts the agent span. Loading here keeps Strands' rejection,
         deduplication and cancellation of overlapping invocations unchanged.
         """
+        # Evaluate the gates before the invocation schedules its first Activity.
+        agent_loop_errors_fail_workflow()
+        _activity_errors_end_turn()
         await self._temporal_model._load_config()
         if self._temporal_model.stateful:
             self._use_server_side_state()

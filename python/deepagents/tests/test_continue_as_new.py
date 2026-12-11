@@ -1,4 +1,7 @@
-"""Continue-as-new state carry for long-running Deep Agents.
+"""Legacy transcript-based continue-as-new state carry.
+
+These regression tests exercise the retained replay implementation directly.
+New executions use the graph-checkpoint driver in test_checkpoint_continue_as_new.
 
 ``run_deep_agent(continue_as_new_after=...)`` keeps a long conversation from
 bloating workflow history: once the current turn finishes past the threshold and
@@ -27,8 +30,9 @@ import pytest
 from temporalio import workflow
 from temporalio.client import Client, WorkflowExecutionStatus
 from temporalio.common import RetryPolicy
-from temporalio.deepagents import DeepAgentsPlugin, _serde, run_deep_agent
+from temporalio.deepagents import DeepAgentsPlugin, _serde
 from temporalio.deepagents.workflow import _CACHE_KEY, _merge_snapshot
+from temporalio.deepagents.workflow import _run_deep_agent_legacy as run_deep_agent
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 
@@ -128,20 +132,21 @@ async def test_can_defaults_to_server_suggestion(
     or generating thousands of events to reach its default threshold.
     """
     plugin = DeepAgentsPlugin()
+    task_queue = f"da-can-suggested-{uuid.uuid4()}"
     with patch.object(
         workflow.Info, "is_continue_as_new_suggested", return_value=suggested
     ) as suggestion:
         async with Worker(
             env.client,
-            task_queue="da-can-suggested",
+            task_queue=task_queue,
             workflows=[SuggestedCanWorkflow],
             plugins=[plugin],
         ):
             handle = await env.client.start_workflow(
                 SuggestedCanWorkflow.run,
                 {"messages": ["start"]},
-                id=f"da-can-suggested-{uuid.uuid4()}",
-                task_queue="da-can-suggested",
+                id=task_queue,
+                task_queue=task_queue,
             )
             result = await handle.result()
         suggestion.assert_called()

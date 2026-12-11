@@ -13,3 +13,8 @@ minimumReleaseAgeExclude:
   # Exact security fixes; all other third-party releases keep the two-week cooldown.
   - hono@4.13.16
   - '@hono/node-server@2.1.6'
+
+overrides:
+  # gaxios v6 uses CommonJS and only needs uuid.v4 for multipart boundaries.
+  # Remove this when the ADK dependencies no longer resolve gaxios v6.7.1.
+  'gaxios@6.7.1>uuid': '11.1.1'

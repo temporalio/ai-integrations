@@ -178,7 +178,7 @@ CASES: dict[str, tuple[Callable[[Path], None], str]] = {
                                     "Temporalio.Extensions.Fakedotnet.Extra.csproj: TreatWarningsAsErrors must stay true"),
     "extra-project-packable": (lambda r: write_extra_project(r, "<IsPackable>true</IsPackable>"), "only src/<Coordinate> is packable"),
     "root-props-analysis-level-none": (lambda r: write_root_props(r, "<AnalysisLevel>none</AnalysisLevel>"),
-                                       "Directory.Build.props: AnalysisLevel must stay 10.0"),
+                                       "Directory.Build.props: AnalysisLevel must stay 11.0"),
     "code-analysis-warnings": (
         lambda r: edit(r, LIB, "<IsPackable>true</IsPackable>",
                        "<IsPackable>true</IsPackable><CodeAnalysisTreatWarningsAsErrors>false</CodeAnalysisTreatWarningsAsErrors>"),
@@ -284,7 +284,7 @@ def test_shared_props_keep_advisories_warnings_and_pin_the_analysis_level() -> N
     props = ET.parse(REPO_ROOT / "dotnet" / "_shared" / "dotnet.props").getroot()
     properties = {prop.tag: (prop.text or "").strip() for group in props.iter("PropertyGroup") for prop in group}
     assert {"NU1900", "NU1901", "NU1902", "NU1903", "NU1904"} <= set(properties["WarningsNotAsErrors"].split(";"))
-    assert properties["AnalysisLevel"] == check_conventions.DOTNET_ANALYSIS_LEVEL == "10.0"
+    assert properties["AnalysisLevel"] == check_conventions.DOTNET_ANALYSIS_LEVEL == "11.0"
     # The policy the check enforces on plugins is the policy the shared props declare.
     for name, value in check_conventions.DOTNET_POLICY_PROPERTIES.items():
         if name in properties:

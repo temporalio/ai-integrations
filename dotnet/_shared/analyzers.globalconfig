@@ -13,25 +13,25 @@ is_global = true
 dotnet_diagnostic.CA1032.severity = none
 
 # Logging goes through the ILogger extension methods, not LoggerMessage delegates: removal fires
-# CA1848 on 8 call sites in src (AgentLoop x4, ChatOptionsTransport, McpConnectionCache,
+# CA1848 on 9 call sites in src (AgentLoop x4, ChatOptionsTransport x2, McpConnectionCache,
 # ModelActivities, TemporalAgent).
 dotnet_diagnostic.CA1848.severity = none
 
 # No ConfigureAwait(false) anywhere: Workflow code must stay on the Workflow scheduler, so the fixer
 # `dotnet format` runs for this rule would turn a correct await into a hop off it, and worker code
 # gains nothing from it. check_conventions.py fails on ConfigureAwait(false) under dotnet/*/src/.
-# Removal fires CA2007 on every await: 39 sites in src and 206 in tests.
+# Removal fires CA2007 on every await: 39 sites in src and 210 in tests.
 dotnet_diagnostic.CA2007.severity = none
 
 # Unused using directives fail `make lint`: `dotnet format` reports IDE0005 only at warning or above
 # (its default is hidden). No effect on the current tree; kept as the only check for unused usings.
 dotnet_diagnostic.IDE0005.severity = warning
 
-# Members are not qualified with `this.`: removal fires SA1101 on 575 sites (306 src, 269 tests).
+# Members are not qualified with `this.`: removal fires SA1101 on 582 sites (306 src, 276 tests).
 dotnet_diagnostic.SA1101.severity = none
 
-# Using directives sit above the namespace: removal fires SA1200 on 289 sites (112 src, 177 tests).
+# Using directives sit above the namespace: removal fires SA1200 on 296 sites (112 src, 184 tests).
 dotnet_diagnostic.SA1200.severity = none
 
-# No file headers: removal fires SA1633 on every file, 108 sites (36 src, 72 tests).
+# No file headers: removal fires SA1633 on every file, 111 sites (36 src, 75 tests).
 dotnet_diagnostic.SA1633.severity = none
