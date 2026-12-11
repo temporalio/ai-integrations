@@ -113,13 +113,14 @@
     "tsx": "^4.20.6",
     "eslint": "^9.26.0",
     "@eslint/js": "^9.26.0",
-    "typescript-eslint": "^8.10.0",
+    "typescript-eslint": "^8.73.0",
     "eslint-plugin-import": "^2.31.0",
     "eslint-import-resolver-typescript": "^3.6.1",
     "eslint-config-prettier": "^9.1.0",
     "@temporalio/envconfig": "^1.24.0",
     "@types/stack-utils": "^2.0.3",
-    "stack-utils": "^2.0.6"
+    "stack-utils": "^2.0.6",
+    "zod": "^4.6.5"
   },
   "engines": {
     "node": ">=22.12.0"

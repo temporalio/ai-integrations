@@ -88,6 +88,43 @@ func TestModelFactoryLookupByName(t *testing.T) {
 	}
 }
 
+// TestWorkerModelIsAskedForItsOwnName registers a ModelFactory under an alias
+// that builds a model with another name: the model is asked for its own name,
+// as it is outside Temporal, and a name a BeforeModelCallback set passes through.
+func TestWorkerModelIsAskedForItsOwnName(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		requestModel     *string
+		wantRequestModel string
+	}{
+		{name: "agent model", wantRequestModel: "gemini-2.5-flash"},
+		{name: "callback changes request model", requestModel: new("gemini-2.5-pro"), wantRequestModel: "gemini-2.5-pro"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flash := newRecordingModel("gemini-2.5-flash", googleadk.TextResponse("fast answer"))
+			var s testsuite.WorkflowTestSuite
+			env, _ := newEnv(t, &s, googleadk.Config{
+				Models: map[string]googleadk.ModelFactory{
+					"fast": func(context.Context, string) (model.LLM, error) { return flash, nil },
+				},
+			})
+
+			env.ExecuteWorkflow(agentRunWorkflow, runInput{
+				ModelName:    "fast",
+				UserMessage:  "hi",
+				RequestModel: tc.requestModel,
+			})
+
+			require.True(t, env.IsWorkflowCompleted())
+			require.NoError(t, env.GetWorkflowError())
+			var res runResult
+			require.NoError(t, env.GetWorkflowResult(&res))
+			assert.Contains(t, res.Texts, "fast answer")
+			assert.Equal(t, []string{tc.wantRequestModel}, flash.requestModels())
+		})
+	}
+}
+
 // TestInvokeModelInputWithoutModel runs InvokeModel on an input as a Workflow
 // scheduled it before TemporalModel sent its name: with no Model field, the
 // worker-side model comes from LLMRequest.Model. An empty Model, as

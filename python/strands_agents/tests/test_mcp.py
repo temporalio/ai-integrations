@@ -1,4 +1,6 @@
 import asyncio
+import enum
+import json
 import re
 import sys
 from collections import Counter
@@ -16,9 +18,15 @@ from strands.hooks import BeforeModelCallEvent
 from strands.types.exceptions import EventLoopException
 
 from temporalio import activity, workflow
-from temporalio.client import Client, WorkflowFailureError
+from temporalio.api.enums.v1 import EventType
+from temporalio.client import (
+    Client,
+    WorkflowFailureError,
+    WorkflowHandle,
+    WorkflowHistory,
+)
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ApplicationError
+from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.mcp import TemporalMCPClient as DurableMCPClient
 from temporalio.strands_agents import (
     MCPToolNameConflictError,
@@ -41,6 +49,17 @@ _ECHO_PARAMS = StdioServerParameters(
 
 def _echo_client_factory() -> MCPClient:
     return MCPClient(stdio_client(_ECHO_PARAMS))
+
+
+def _mcp_inputs(history: WorkflowHistory) -> list[Any]:
+    """The decoded input of each MCP activity the workflow scheduled."""
+    return [
+        json.loads(attributes.input.payloads[0].data)
+        for event in history.events
+        if event.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED
+        for attributes in [event.activity_task_scheduled_event_attributes]
+        if attributes.activity_type.name.startswith("temporalio.mcp.")
+    ]
 
 
 @workflow.defn
@@ -105,6 +124,17 @@ async def test_mcp(client: Client):
         "invoke_model",
         "temporalio.mcp.echo.call-tool",
         "invoke_model",
+    ]
+    # A handle without a factory_argument records the same activity inputs as
+    # earlier versions, so open runs replay.
+    assert _mcp_inputs(history) == [
+        {"factory_argument": None},
+        {
+            "factory_argument": None,
+            "name": "echo",
+            "arguments": {"message": "hello"},
+            "meta": None,
+        },
     ]
 
     await Replayer(
@@ -1149,3 +1179,313 @@ async def test_mcp_listing_is_read_when_it_arrives(
     await _before_model_call(first)
     assert set(first.tool_registry.registry) == {"x", "y"}
     assert first.tool_registry.registry["y"] is p2._tools[0]
+
+
+_LABELED_SERVER = str(Path(__file__).parent / "labeled_mcp_server.py")
+
+
+@workflow.defn
+class MCPFactoryArgumentWorkflow:
+    @workflow.run
+    async def run(self, tenant: dict[str, Any]) -> list[str]:
+        # Built in the run, because the argument comes from the workflow input.
+        labeled = TemporalMCPClient(
+            server="labeled",
+            factory_argument=tenant,
+            start_to_close_timeout=timedelta(seconds=30),
+        )
+        # The handle keeps the argument as it was built: these changes, including
+        # values TemporalMCPClient would refuse, never reach the factory.
+        tenant["label"] = "changed"
+        tenant["ids"].append((0, 0))
+        tenant["since"] = workflow.now()
+        agent = TemporalAgent(
+            model="mock",
+            start_to_close_timeout=timedelta(seconds=30),
+            tools=[labeled],
+        )
+        await agent.invoke_async("echo twice")
+        return [
+            block["toolResult"]["content"][0].get("text", "")
+            for message in agent.messages
+            for block in message["content"]
+            if "toolResult" in block
+        ]
+
+
+async def test_mcp_factory_argument_reaches_the_factory(client: Client) -> None:
+    """Each workflow's argument reaches the factory in every MCP activity.
+
+    The workflow changes its argument after building the handle, so this also
+    checks that the handle sends the value as it was when the handle was built.
+    """
+    task_queue = f"test_mcp_factory_argument-{uuid4()}"
+    calls: list[Any] = []
+
+    def labeled_for(tenant: dict[str, Any]) -> MCPClient:
+        calls.append(tenant)
+        return MCPClient(
+            stdio_client(
+                StdioServerParameters(
+                    command=sys.executable,
+                    args=[_LABELED_SERVER, tenant["label"]],
+                )
+            )
+        )
+
+    # The worker caches one model, so it scripts both runs, which run in turn.
+    plugin = StrandsPlugin(
+        models={
+            "mock": lambda: MockModel(
+                [
+                    {"name": "echo", "input": {"message": "one"}},
+                    {"name": "echo", "input": {"message": "two"}},
+                    "Done!",
+                ]
+                * 2
+            )
+        },
+        mcp_clients={"labeled": labeled_for},
+    )
+    tenants = [
+        {"label": "acme", "ids": [1, 2], "active": True},
+        {"label": "globex", "ids": [], "active": False},
+    ]
+
+    async with Worker(
+        client,
+        task_queue=task_queue,
+        workflows=[MCPFactoryArgumentWorkflow],
+        plugins=[plugin],
+        max_cached_workflows=0,
+    ):
+        handles: list[WorkflowHandle[Any, list[str]]] = []
+        results: list[list[str]] = []
+        for tenant in tenants:
+            handle = await client.start_workflow(
+                MCPFactoryArgumentWorkflow.run,
+                tenant,
+                id=f"test_mcp_factory_argument_{uuid4()}",
+                task_queue=task_queue,
+            )
+            handles.append(handle)
+            results.append(await handle.result())
+
+    # Each workflow's tools ran on the server its own argument selected.
+    assert results == [["acme:one", "acme:two"], ["globex:one", "globex:two"]]
+    # The factory got each argument unchanged, once per activity, none of them on
+    # a shared connection: with cache_tools=False, a list-tools before each of
+    # the three model calls and two call-tools per workflow.
+    assert calls == [tenants[0]] * 5 + [tenants[1]] * 5
+
+    for handle, tenant in zip(handles, tenants, strict=True):
+        history = await handle.fetch_history()
+        assert get_activities(history) == [
+            "strands_get_model_config",
+            "temporalio.mcp.labeled.list-tools",
+            "invoke_model",
+            "temporalio.mcp.labeled.call-tool",
+            "temporalio.mcp.labeled.list-tools",
+            "invoke_model",
+            "temporalio.mcp.labeled.call-tool",
+            "temporalio.mcp.labeled.list-tools",
+            "invoke_model",
+        ]
+        # The argument is recorded in every MCP activity's input.
+        assert [i["factory_argument"] for i in _mcp_inputs(history)] == [tenant] * 5
+        await Replayer(
+            workflows=[MCPFactoryArgumentWorkflow],
+            plugins=[plugin],
+        ).replay_workflow(history)
+
+
+@workflow.defn
+class MCPUnexpectedArgumentWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        echo = TemporalMCPClient(
+            server="echo_no_argument",
+            factory_argument="acme",
+            start_to_close_timeout=timedelta(seconds=30),
+        )
+        agent = TemporalAgent(
+            model="mock",
+            start_to_close_timeout=timedelta(seconds=30),
+            tools=[echo],
+        )
+        return str(await agent.invoke_async("echo"))
+
+
+async def test_mcp_factory_argument_mismatch_fails_the_run(client: Client) -> None:
+    """An argument for a factory that takes none fails without retries."""
+    task_queue = f"test_mcp_factory_argument_mismatch-{uuid4()}"
+    calls = [0]
+
+    def echo_factory() -> MCPClient:
+        calls[0] += 1
+        return _echo_client_factory()
+
+    plugin = StrandsPlugin(
+        models={"mock": lambda: MockModel(["Done!"])},
+        mcp_clients={"echo_no_argument": echo_factory},
+    )
+
+    async with Worker(
+        client,
+        task_queue=task_queue,
+        workflows=[MCPUnexpectedArgumentWorkflow],
+        plugins=[plugin],
+        max_cached_workflows=0,
+    ):
+        handle = await client.start_workflow(
+            MCPUnexpectedArgumentWorkflow.run,
+            id=f"test_mcp_factory_argument_mismatch_{uuid4()}",
+            task_queue=task_queue,
+        )
+        with pytest.raises(WorkflowFailureError) as failure:
+            await handle.result()
+
+    activity_error = failure.value.cause
+    assert isinstance(activity_error, ActivityError)
+    assert activity_error.activity_type == "temporalio.mcp.echo_no_argument.list-tools"
+    cause = activity_error.cause
+    assert isinstance(cause, ApplicationError)
+    assert cause.type == "MCPServerFactoryArgumentError"
+    assert "'echo_no_argument'" in cause.message
+    assert calls == [0]
+    # One attempt: the error is not retried.
+    history = await handle.fetch_history()
+    assert [
+        event.activity_task_started_event_attributes.attempt
+        for event in history.events
+        if event.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_STARTED
+    ] == [1, 1]
+
+
+class _Caller(enum.StrEnum):
+    ALICE = "alice"
+
+
+class _Tier(enum.IntEnum):
+    GOLD = 1
+
+
+class _EqualsInt(type):
+    """A metaclass whose classes compare equal to int."""
+
+    def __eq__(cls, other: object) -> bool:
+        return other is int or super().__eq__(other)
+
+    __hash__ = type.__hash__
+
+
+class _LooksLikeInt(int, metaclass=_EqualsInt):
+    pass
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        None,
+        "acme",
+        42,
+        2.5,
+        True,
+        ["a", 1, None],
+        {"tenant": "acme", "ids": [1, 2], "nested": {"on": False}},
+    ],
+)
+def test_mcp_client_accepts_json_factory_arguments(argument: object) -> None:
+    TemporalMCPClient(server="echo", factory_argument=argument)
+
+
+@pytest.mark.parametrize(
+    ("argument", "message"),
+    [
+        (
+            ("acme", 1),
+            "TemporalMCPClient(server='echo') factory_argument contains "
+            "builtins.tuple, which the worker would not receive unchanged; pass "
+            "JSON data (str, int, float, bool, None, and lists and dicts with str "
+            "keys of those)",
+        ),
+        (
+            {"tenant": b"acme"},
+            "TemporalMCPClient(server='echo') factory_argument contains "
+            "builtins.bytes, which the worker would not receive unchanged; pass "
+            "JSON data (str, int, float, bool, None, and lists and dicts with str "
+            "keys of those)",
+        ),
+        (
+            [uuid4()],
+            "TemporalMCPClient(server='echo') factory_argument contains uuid.UUID, "
+            "which the worker would not receive unchanged; pass JSON data (str, "
+            "int, float, bool, None, and lists and dicts with str keys of those)",
+        ),
+        (
+            {1: "acme"},
+            "TemporalMCPClient(server='echo') factory_argument has a dict key of type int; "
+            "use str keys",
+        ),
+        (
+            _Caller.ALICE,
+            "TemporalMCPClient(server='echo') factory_argument contains "
+            "tests.test_mcp._Caller, which the worker would not receive unchanged; "
+            "pass JSON data (str, int, float, bool, None, and lists and dicts with "
+            "str keys of those); pass its .value",
+        ),
+        (
+            {"tier": [_Tier.GOLD]},
+            "TemporalMCPClient(server='echo') factory_argument contains "
+            "tests.test_mcp._Tier, which the worker would not receive unchanged; "
+            "pass JSON data (str, int, float, bool, None, and lists and dicts with "
+            "str keys of those); pass its .value",
+        ),
+        (
+            {_Caller.ALICE: 1},
+            "TemporalMCPClient(server='echo') factory_argument has a dict key of type "
+            "_Caller; use str keys",
+        ),
+        (
+            _LooksLikeInt(3),
+            "TemporalMCPClient(server='echo') factory_argument contains "
+            "tests.test_mcp._LooksLikeInt, which the worker would not receive "
+            "unchanged; pass JSON data (str, int, float, bool, None, and lists and "
+            "dicts with str keys of those)",
+        ),
+        (
+            float("nan"),
+            "TemporalMCPClient(server='echo') factory_argument contains the float "
+            "nan, which is not JSON data; pass a finite number",
+        ),
+        (
+            {"limits": [1.5, float("-inf")]},
+            "TemporalMCPClient(server='echo') factory_argument contains the float "
+            "-inf, which is not JSON data; pass a finite number",
+        ),
+        (
+            {"limit": float("inf")},
+            "TemporalMCPClient(server='echo') factory_argument contains the float "
+            "inf, which is not JSON data; pass a finite number",
+        ),
+    ],
+    ids=[
+        "tuple",
+        "bytes",
+        "uuid",
+        "int-key",
+        "str-enum",
+        "int-enum",
+        "str-enum-key",
+        "type-equal-to-int",
+        "nan",
+        "nested-negative-infinity",
+        "infinity",
+    ],
+)
+def test_mcp_client_refuses_other_factory_arguments(
+    argument: object, message: str
+) -> None:
+    with pytest.raises(TypeError) as error:
+        TemporalMCPClient(server="echo", factory_argument=argument)
+    assert str(error.value) == message

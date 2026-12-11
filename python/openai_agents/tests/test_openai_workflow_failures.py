@@ -7,18 +7,15 @@ from agents.exceptions import MaxTurnsExceeded, ModelBehaviorError
 from pydantic import BaseModel
 
 from temporalio import workflow
-from temporalio.api.enums.v1 import EventType
 from temporalio.client import Client, WorkflowFailureError, WorkflowUpdateFailedError
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
-from temporalio.openai_agents._failure_interceptor import AgentFailureInterceptor
 from temporalio.openai_agents.testing import (
     AgentEnvironment,
     ResponseBuilders,
     TestModel,
 )
 from temporalio.worker import Replayer, Worker
-from tests.helpers import assert_event_subsequence
 
 
 class Answer(BaseModel):
@@ -61,8 +58,15 @@ class AgentFailureWorkflow:
         self.finished = True
 
 
-@pytest.mark.parametrize("mode", ["fail", "catch", "update"])
-@pytest.mark.parametrize("failure_type", ["ModelBehaviorError", "MaxTurnsExceeded"])
+@pytest.mark.parametrize(
+    ("mode", "failure_type"),
+    [
+        ("fail", "ModelBehaviorError"),
+        ("fail", "MaxTurnsExceeded"),
+        ("catch", "MaxTurnsExceeded"),
+        ("update", "MaxTurnsExceeded"),
+    ],
+)
 async def test_agent_workflow_failure(
     client: Client, mode: str, failure_type: str
 ) -> None:
@@ -112,54 +116,3 @@ async def test_agent_workflow_failure(
             workflows=[AgentFailureWorkflow], plugins=[agents_env.openai_agents_plugin]
         ).replay_workflow(await handle.fetch_history())
     assert model_calls == (2 if mode == "fail" else 1)
-
-
-async def test_upgrade_fails_workflow_stuck_on_invalid_output(
-    client: Client, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    model = TestModel.returning_responses(
-        [ResponseBuilders.output_message('{"answer": 42}')]
-    )
-    async with AgentEnvironment(model=model) as agents_env:
-        plugin = agents_env.openai_agents_plugin
-        client = agents_env.applied_on_client(client)
-        task_queue = str(uuid4())
-        with monkeypatch.context() as old_worker:
-            # Simulate an older worker without the terminal agent error interceptor.
-            assert plugin.interceptors is not None
-            old_worker.setattr(
-                plugin,
-                "interceptors",
-                [
-                    interceptor
-                    for interceptor in plugin.interceptors
-                    if not isinstance(interceptor, AgentFailureInterceptor)
-                ],
-            )
-            async with Worker(
-                client, task_queue=task_queue, workflows=[AgentFailureWorkflow]
-            ):
-                handle = await client.start_workflow(
-                    AgentFailureWorkflow.run,
-                    "fail",
-                    id=str(uuid4()),
-                    task_queue=task_queue,
-                )
-                await assert_event_subsequence(
-                    handle,
-                    [
-                        EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
-                        EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED,
-                    ],
-                )
-
-        async with Worker(
-            client, task_queue=task_queue, workflows=[AgentFailureWorkflow]
-        ):
-            async with asyncio.timeout(20):
-                with pytest.raises(WorkflowFailureError) as raised:
-                    await handle.result()
-            cause = raised.value.cause
-            assert isinstance(cause, ApplicationError)
-            assert cause.type == "ModelBehaviorError"
-            assert not cause.non_retryable

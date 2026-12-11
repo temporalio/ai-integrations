@@ -396,12 +396,21 @@ When a tool's activity fails, the `AgentsWorkflowError`'s `__cause__` is that to
 `RetryState.NON_RETRYABLE_FAILURE` covers an error raised with `non_retryable=True` and one whose type is in the activity retry policy's `non_retryable_error_types`.
 The `failure_error_function` of `activity_as_tool()` does not change any of this: it only formats the error returned to the model when the tool's arguments are invalid.
 
-Workflow code can catch the Agents SDK's `ModelBehaviorError` (including
-invalid structured output) and `MaxTurnsExceeded`. If either exception
-escapes the Workflow or an Update handler, the plugin reports an
-`ApplicationError` with the SDK exception's class name as its failure type.
-A Workflow retry policy can start another run, which calls the model again.
-Explicit Workflow or Worker failure exception settings still take precedence.
+When the model's final output doesn't match the agent's `output_type`, `Runner.run` raises `ModelBehaviorError`, as it does outside Temporal.
+`Runner.run` raises the Agents SDK's exceptions to its caller unchanged, so a `UserError` whose cause is a `ModelBehaviorError` stays a `UserError`.
+If a `ModelBehaviorError` escapes the Workflow's run method or a Signal handler, the Workflow fails with a retryable `ApplicationError` of type `ModelBehaviorError`.
+It doesn't fail the Workflow Task: the model's answer is in the History, so a retried Workflow Task would get the same answer and fail again.
+To ask the model again, catch the error around the run, or set a Workflow retry policy, which reruns the whole agent run.
+If it escapes an Update handler, only the Update fails: the caller gets a `WorkflowUpdateFailedError` whose cause is that `ApplicationError`, and the Workflow keeps running, so its retry policy doesn't apply.
+This behavior is gated by the patch `temporalio.openai_agents.model-behavior-error-fails-workflow`, checked when `Runner.run` starts.
+Runs that started an agent run on an earlier release keep failing the Workflow Task, so a Workflow code fix can still recover them.
+
+An uncaught `MaxTurnsExceeded` also fails the Workflow or Update with a retryable
+`ApplicationError` of type `MaxTurnsExceeded`. Workflow code can catch the original
+exception around the run. When either agent error stops a run, `Runner.run` waits
+for pending Nexus tools according to their cancellation types before raising it.
+Turn-limit handling and the Nexus cancellation wait are gated by the patch
+`temporalio-openai-agents-terminal-workflow-errors`.
 
 ### Calling OpenAI Agents Tools inside Temporal Workflows
 
@@ -770,6 +779,19 @@ any run that caught a `DedicatedWorkerFailure` with no cause and went on, so do
 not roll back while such runs are open. Drain the earlier version's workers
 before starting this one: while workers of both versions run, a run whose
 session gets a refusal can fail replay when it moves from one to the other.
+
+A block left before its first `await`, whether it is empty or its first
+statement raises, never starts its session activity. It completes, and an
+exception from its body leaves the block unchanged. A cancellation of the
+workflow's task requested in such a block still leaves it. Calling `cleanup()`
+before the session starts disconnects the server: operations fail as not
+connected and leaving the block does nothing more. Earlier versions raised a
+bare `CancelledError` in all of these cases. A run behaves this way once it
+records the patch marker `openai-agents-stateful-mcp-unstarted-session`, which
+it does when it leaves such a block. Histories recorded on an earlier version
+have no marker, so they still raise the `CancelledError` and replay on this
+version. A run with the marker fails replay on an earlier version, so do not
+roll back while such runs are open.
 
 ### Hosted MCP Tool
 

@@ -6,7 +6,7 @@ language = "python"
 coordinate = "temporalio-microsoft-agent-framework"
 registry = "pypi"
 root-api = "temporalio.microsoft_agent_framework"
-maturity = "pre-release"
+maturity = "public-preview"
 docs = "https://docs.temporal.io/develop/python/integrations/microsoft-agent-framework"
 
 [ci]

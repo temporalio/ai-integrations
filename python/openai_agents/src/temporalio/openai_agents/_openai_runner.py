@@ -29,10 +29,6 @@ from temporalio.openai_agents._errors import (
     AgentsWorkflowError,
     NonRetryableAgentsWorkflowError,
 )
-from temporalio.openai_agents._failure_interceptor import (
-    AGENT_WORKFLOW_ERRORS,
-    AGENT_WORKFLOW_FAILURE_PATCH,
-)
 from temporalio.openai_agents._model_parameters import ModelActivityParameters
 from temporalio.openai_agents._temporal_model_provider import (
     _TemporalModelProvider,
@@ -45,6 +41,10 @@ from temporalio.openai_agents._temporal_model_stub import (
     _TemporalModelStub,
 )
 from temporalio.openai_agents._trace_interceptor import _refuse_tracing_key
+from temporalio.openai_agents._workflow_failure import (
+    model_behavior_error_fails_workflow,
+    wait_for_nexus_on_agent_error,
+)
 from temporalio.openai_agents.sandbox._temporal_sandbox_client import (
     TemporalSandboxClient,
 )
@@ -414,6 +414,8 @@ class TemporalOpenAIRunner(AgentRunner):
             )
 
         starting_agent, run_config = self._prepare_workflow_run(starting_agent, kwargs)
+        # Evaluate the gate before the run schedules its first model Activity.
+        model_behavior_error_fails_workflow()
 
         run = _AgentRun()
         parent = _current_agent_run.get()
@@ -432,9 +434,8 @@ class TemporalOpenAIRunner(AgentRunner):
                 raise
             except AgentsException as e:
                 # When a tool fails, the Agents SDK also cancels the run's other tools. Wait
-                # for errors that will fail the Workflow if they escape, including those
-                # classified at the Workflow boundary. Workflow Task failures must leave
-                # no new commands so that a fixed Worker can replay them.
+                # only when the error fails the Workflow: an error that fails the Workflow
+                # Task must leave no new commands, so that a fixed Worker can replay it.
                 if (
                     (
                         e.__cause__ is not None
@@ -442,9 +443,8 @@ class TemporalOpenAIRunner(AgentRunner):
                     )
                     or workflow.is_failure_exception(e)
                     or (
-                        isinstance(e, AGENT_WORKFLOW_ERRORS)
-                        and run.pending(all_nested=True)
-                        and workflow.patched(AGENT_WORKFLOW_FAILURE_PATCH)
+                        run.pending(all_nested=True)
+                        and wait_for_nexus_on_agent_error(e)
                     )
                 ):
                     if await _wait_for_tool_operations(run):
@@ -517,6 +517,8 @@ class TemporalOpenAIRunner(AgentRunner):
             )
 
         starting_agent, run_config = self._prepare_workflow_run(starting_agent, kwargs)
+        # Evaluate the gate before the run schedules its first model Activity.
+        model_behavior_error_fails_workflow()
 
         # The streaming loop runs in a task created inside run_streamed, which copies
         # this context, so the scope only needs to cover the call itself.

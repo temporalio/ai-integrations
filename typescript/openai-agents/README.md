@@ -25,7 +25,6 @@ export async function haikuAgentWorkflow(prompt: string): Promise<string> {
   const agent = new Agent({
     name: 'Assistant',
     instructions: 'You only respond in haikus.',
-    model: 'gpt-4o-mini',
   });
 
   const runner = new TemporalOpenAIRunner();
@@ -192,6 +191,8 @@ The agent passed to `RunState.fromString` must define the same tool names, hando
 Pass `{ stream: true }` to `run()` to stream incremental events as the model responds. The call returns the upstream `StreamedRunResult`, an async-iterable of agent-SDK stream events. Inside a Workflow, each model call executes as a streaming Activity (`invokeModelStreamActivity`) that consumes `Model.getStreamedResponse` and returns the collected list of native model events. The Workflow yields those events deterministically from the Activity's return value — it never polls the live stream, so replay stays deterministic.
 
 External consumers (UIs, tracing pipelines) observe events as they arrive by hosting a [`WorkflowStream`](../workflow-streams/README.md) in the Workflow and subscribing with `WorkflowStreamClient`. The streaming Activity publishes each event to the topic configured on `modelParams.streamingTopic`. The topic is required for streaming runs; calling `run(agent, input, { stream: true })` without a configured topic throws before any Activity is scheduled.
+
+Model Activities pass their cancellation signal to the provider. Once an Activity observes cancellation, it throws `CancelledFailure` even if the provider returns normally or closes its stream without throwing. External subscribers may already have received partial events. With `WAIT_CANCELLATION_COMPLETED`, a cancelled model Activity that previously returned a result can now record `ActivityTaskCanceled` instead of `ActivityTaskCompleted`, changing the branch an in-flight Workflow takes. Let affected runs finish on their existing Workers before upgrading, or keep them pinned to those Workers with Worker Versioning.
 
 Streaming requires a `streamingTopic`. Set it on the `modelParams` of the plugin registered on the **Client** — the Client interceptor injects the config header into every Workflow-starting call:
 
@@ -469,7 +470,7 @@ The framework reads an `asTool()` tool's `runConfig` and `runOptions` only when 
 
 The integration supports stateless and stateful [Model Context Protocol](https://modelcontextprotocol.io/) servers.
 
-Both providers require a factory function, and refuse anything else with a `TypeError` when you create them, so the Worker doesn't start. They also require factories to return a server with callable `connect`, `close`, `listTools` and `callTool` methods. An invalid result fails the Activity with a non-retryable `ApplicationFailure` of type `MCPServerFactoryTypeError` before the server is connected or registered. Plain objects implementing these methods are accepted. A partial server that previously worked for one operation must now provide all four methods. Other invalid results previously failed with ordinary runtime errors that could be retried. Fix these factories before upgrading: deploying a corrected Worker will not automatically resume an Activity that has already failed.
+Both providers require a factory function, and refuse anything else with a `TypeError` when you create them, so the Worker doesn't start. They also require factories to return a server with callable `connect`, `close`, `listTools` and `callTool` methods. An invalid result fails the Activity with a non-retryable `ApplicationFailure` of type `MCPServerFactoryTypeError` before the server is connected or registered. Plain objects implementing these methods are accepted. A partial server that previously worked for one operation must now provide all four methods. Other invalid results previously failed with ordinary runtime errors that could be retried. Fix these factories before upgrading: deploying a corrected Worker will not automatically resume an Activity that has already failed. One edge case remains: if an async factory returns a rejecting Promise subclass whose `Symbol.species` getter throws, the Activity still fails with `MCPServerFactoryTypeError`, but the original rejection stays unhandled and Node may exit on it. Don't return such a Promise subclass from a factory.
 
 ### Stateless MCP servers
 

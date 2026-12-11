@@ -1,3 +1,4 @@
+import { mock } from 'node:test';
 import test from 'ava';
 import {
   Usage,
@@ -412,26 +413,32 @@ test('the plugin passes its hostedToolCredentials to the model Activity it regis
   t.deepEqual(credentialValues(captured[0]!.tools), CREDENTIAL_VALUES);
 });
 
-test('the Activity heartbeats while the callback is asked for credentials, and a quick call sends none', async (t) => {
-  // A callback that reads a secret manager can outlast the heartbeat timeout, so
-  // the Activity must heartbeat while it is awaited. The first heartbeat comes
-  // half the timeout into the call, so a call that ends sooner sends none.
-  const heartbeatsFor = async (callbackMs: number) => {
-    const env = new MockActivityEnvironment({ heartbeatTimeoutMs: 200 });
-    let heartbeats = 0;
-    env.on('heartbeat', () => {
-      heartbeats += 1;
-    });
-    const { invokeModelActivity } = createModelActivity(capturingProvider([]), async () => {
-      await new Promise((resolve) => setTimeout(resolve, callbackMs));
-      return undefined;
-    });
-    await env.run(invokeModelActivity, roundTrip(activityInput(hostedTools())));
-    return heartbeats;
+test.serial('the Activity heartbeats while the callback is asked for credentials, and a quick call sends none', async (t) => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  t.teardown(() => mock.timers.reset());
+
+  const env = new MockActivityEnvironment({ heartbeatTimeoutMs: 200 });
+  let heartbeats = 0;
+  env.on('heartbeat', () => {
+    heartbeats += 1;
+  });
+  const input = roundTrip(activityInput(hostedTools().slice(0, 1)));
+  const run = (resolveCredentials: HostedToolCredentialsResolver) => {
+    const { invokeModelActivity } = createModelActivity(capturingProvider([]), resolveCredentials);
+    return env.run(invokeModelActivity, input);
   };
 
-  t.is(await heartbeatsFor(0), 0);
-  t.true((await heartbeatsFor(350)) >= 2);
+  await run(() => undefined);
+  t.is(heartbeats, 0);
+
+  await run(async () => {
+    // Yield so the Activity is awaiting credentials, then tick in its context.
+    await Promise.resolve();
+    mock.timers.tick(100);
+    mock.timers.tick(100);
+    return undefined;
+  });
+  t.is(heartbeats, 2);
 });
 
 test.serial('a credential for a field the Workflow already declared is never read', async (t) => {

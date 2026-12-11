@@ -9,6 +9,7 @@ from collections import Counter
 from collections.abc import Awaitable, Mapping, Sequence
 from typing import Any
 
+import pytest
 from agent_framework import ChatResponse, ChatResponseUpdate, Message, ResponseStream
 
 from temporalio.api.enums.v1 import EventType
@@ -18,7 +19,10 @@ from temporalio.api.history.v1 import (
     HistoryEvent,
 )
 from temporalio.client import Client, WorkflowHandle
-from temporalio.microsoft_agent_framework import MicrosoftAgentFrameworkPlugin
+from temporalio.microsoft_agent_framework import (
+    MicrosoftAgentFrameworkPlugin,
+    _activities,
+)
 from temporalio.microsoft_agent_framework.testing import FakeChatClient, ScriptEntry
 from temporalio.worker import Worker
 
@@ -215,3 +219,59 @@ class StatusError(Exception):
 class _Response:
     def __init__(self, headers: dict[str, str]) -> None:
         self.headers = headers
+
+
+class FakeWorkflowStream:
+    """Stands in for the workflow stream client.
+
+    Records publishes and the batches a flush or the exit sends them in; fails
+    on exit, or on a flush, if asked.
+    """
+
+    def __init__(
+        self, error: Exception | None = None, flush_error: Exception | None = None
+    ) -> None:
+        self.error = error
+        self.flush_error = flush_error
+        self.published: list[Any] = []
+        self.batches: list[list[Any]] = []
+        self._sent = 0
+        self.exits = 0
+
+    def topic(self, _name: str) -> FakeWorkflowStream:
+        return self
+
+    def publish(self, value: Any) -> None:
+        self.published.append(value)
+
+    def _send(self) -> None:
+        if len(self.published) > self._sent:
+            self.batches.append(self.published[self._sent :])
+            self._sent = len(self.published)
+
+    async def flush(self) -> None:
+        if self.flush_error is not None:
+            raise self.flush_error
+        self._send()
+
+    async def __aenter__(self) -> FakeWorkflowStream:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        self.exits += 1
+        if self.error is not None:
+            raise self.error
+        self._send()
+
+
+def install_fake_stream(
+    monkeypatch: pytest.MonkeyPatch, fake: FakeWorkflowStream
+) -> None:
+    """Make the streaming Activity publish to ``fake``."""
+
+    class _StreamClient:
+        @staticmethod
+        def from_within_activity(**_kwargs: Any) -> FakeWorkflowStream:
+            return fake
+
+    monkeypatch.setattr(_activities, "WorkflowStreamClient", _StreamClient)

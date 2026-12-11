@@ -49,7 +49,6 @@ from temporalio.converter import (
     JSONPlainPayloadConverter,
 )
 from temporalio.openai_agents._errors import AgentsWorkflowError
-from temporalio.openai_agents._failure_interceptor import AgentFailureInterceptor
 from temporalio.openai_agents._invoke_model_activity import ModelActivity
 from temporalio.openai_agents._model_parameters import ModelActivityParameters
 from temporalio.openai_agents._openai_runner import (
@@ -65,6 +64,7 @@ from temporalio.openai_agents._temporal_worker_env_ref import (
 from temporalio.openai_agents._trace_interceptor import (
     OpenAIAgentsContextPropagationInterceptor,
 )
+from temporalio.openai_agents._workflow_failure import AgentFailureInterceptor
 from temporalio.openai_agents.sandbox._on_host_sandbox_client_provider import (
     OnHostSandboxClientProvider,
 )
