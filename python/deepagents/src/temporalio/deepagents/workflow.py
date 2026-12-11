@@ -14,10 +14,14 @@ still works without it.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
+import hashlib
 import importlib
+import json
 import warnings
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from typing import TYPE_CHECKING, Any
 
 from temporalio import workflow
@@ -32,6 +36,94 @@ _CACHE_KEY = "__temporal_cache__"
 _INPUT_CARRIED_KEY = "__temporal_input_in_transcript__"
 
 _CONTINUE_INPUT_UNSET = object()
+
+# Patch id for naming overlapping model Activities by the call they answer (see
+# _model_activity_id). Runs recorded before it use the SDK's sequence ids.
+_CALL_IDENTITY_PATCH = "deepagents.parallel-model-call-lanes"
+
+
+@dataclasses.dataclass
+class _ModelDispatches:
+    """One run's model dispatch state, for naming overlapping model Activities."""
+
+    in_flight: int = 0
+    named: bool | None = None
+    """The patch answer, asked once, at the first overlapping dispatch."""
+    calls: dict[str, int] = dataclasses.field(default_factory=dict)
+    """Model calls dispatched so far on each lane (see ``_call_lane``)."""
+
+
+# The ids of the tool calls the current code runs under, outermost first: a
+# sub-agent started by the ``task`` tool call ``call_1`` runs under
+# ``("call_1",)``. Set by the ``BaseTool`` patch in ``_tools``. Tool call ids
+# come from model responses, which replay from history, so the path replays
+# identically however the lanes interleave.
+_TOOL_CALL_PATH: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "temporal_deepagents_tool_call_path", default=()
+)
+
+
+@contextlib.contextmanager
+def tool_call_scope(tool_call_id: str | None) -> Generator[None, None, None]:
+    """Run the enclosed code under the tool call ``tool_call_id``."""
+    if not tool_call_id:
+        yield
+        return
+    token = _TOOL_CALL_PATH.set((*_TOOL_CALL_PATH.get(), tool_call_id))
+    try:
+        yield
+    finally:
+        # A coroutine closed outside its task (workflow eviction) finishes in
+        # another context, where the token does not apply and nothing leaks.
+        with contextlib.suppress(ValueError):
+            _TOOL_CALL_PATH.reset(token)
+
+
+def _call_lane() -> str:
+    """The lane of the model call being made: its agent and tool call path.
+
+    One lane's model calls run one after another, so a call is named by its
+    lane and its position on it. Both replay identically: the agent name is
+    ``lc_agent_name`` from the run config (``create_agent`` sets it for each
+    sub-agent), and the path holds tool call ids from recorded model
+    responses.
+    """
+    try:
+        with workflow.unsafe.imports_passed_through():
+            from langchain_core.runnables.config import ensure_config
+
+        agent = (ensure_config().get("metadata") or {}).get("lc_agent_name")
+    except Exception:
+        agent = None
+    return json.dumps([str(agent or ""), *_TOOL_CALL_PATH.get()], separators=(",", ":"))
+
+
+# Per-run state lives on the workflow instance itself: it is created and
+# dropped with the run (an evicted run replays on a new instance with fresh
+# state), and the SDK runs one activation of a run at a time, so it needs no
+# lock. A workflow class whose instances take no new attributes (custom
+# ``__slots__``) keeps the SDK's sequence ids.
+_DISPATCHES_ATTR = "_temporal_deepagents_model_dispatches"
+
+
+def _run_dispatches() -> _ModelDispatches | None:
+    """This run's dispatch state, or None if the instance cannot hold it."""
+    instance = workflow.instance()
+    state = getattr(instance, _DISPATCHES_ATTR, None)
+    if isinstance(state, _ModelDispatches):
+        return state
+    state = _ModelDispatches()
+    try:
+        setattr(instance, _DISPATCHES_ATTR, state)
+    except (AttributeError, TypeError):
+        return None
+    return state
+
+
+# Checkpointer classes that keep their state in the workflow's own memory and are
+# therefore rehydrated for free by deterministic replay. Anything else does its
+# own I/O and is not replay-safe from inside the workflow.
+_IN_WORKFLOW_SAVERS = frozenset({"InMemorySaver", "MemorySaver"})
 
 
 def warn_durable_checkpointer(checkpointer: Any) -> None:
@@ -113,6 +205,50 @@ def _legacy_result_cache() -> bool:
     return not workflow.patched("deepagents.retire-result-cache")
 
 
+def _model_activity_id(
+    state: _ModelDispatches | None, opts: Mapping[str, Any]
+) -> str | None:
+    """Name a model Activity by its lane when it overlaps another model call.
+
+    Every model call is the same Activity type, and Temporal does not compare
+    Activity inputs on replay, so with the SDK's sequence ids a recorded result
+    is delivered by position. Sequential calls cannot change places, but two
+    concurrent ones can: when a change in scheduling order (a library upgrade,
+    an ``await`` added in middleware) makes two parallel sub-agents schedule in
+    the other order, each would silently get the other's result. The SDK does
+    compare Activity ids on replay, so naming each call by its lane and its
+    position on that lane (see ``_call_lane``) turns that into a
+    nondeterminism error. Two indistinguishable calls on the same lane can
+    still swap results without detection; their lane and position are equal.
+
+    Only a call dispatched while another model call of the run is in flight is
+    named, and the patch is asked at the first such call, so runs that never
+    overlap model calls keep sequence ids and record no marker. A run recorded
+    before the patch replays it as unset and keeps sequence ids from then on.
+    Returns None (keep the SDK default) when the caller set its own
+    ``activity_id``.
+    """
+    if state is None or "activity_id" in opts:
+        return None
+    lane = _call_lane()
+    position = state.calls.get(lane, 0) + 1
+    state.calls[lane] = position
+    if state.in_flight == 0:
+        return None
+    if state.named is None:
+        state.named = workflow.patched(_CALL_IDENTITY_PATCH)
+    if not state.named:
+        return None
+    activity_id = f"deepagents.model:{lane}:{position}"
+    if len(activity_id.encode("utf-8")) > 200:
+        # Tool-call ids are provider-supplied; a deep path can exceed the
+        # server's Activity id limit. Hash only the lane, keeping the ordinal
+        # readable and the result stable across replay and Workflow Reset.
+        lane = hashlib.sha256(lane.encode("utf-8")).hexdigest()[:32]
+        activity_id = f"deepagents.model:{lane}:{position}"
+    return activity_id
+
+
 async def call_model(
     activity_name: str,
     activity_input: _activity.ModelActivityInput,
@@ -128,13 +264,23 @@ async def call_model(
     )
     if hit:
         return _activity.ModelActivityOutput(message=cached)
-    output = await workflow.execute_activity(
-        activity_name,
-        activity_input,
-        result_type=_activity.ModelActivityOutput,
-        summary=summary,
-        **opts,
-    )
+    state = _run_dispatches()
+    activity_id = _model_activity_id(state, opts)
+    if activity_id is not None:
+        opts = {**opts, "activity_id": activity_id}
+    if state is not None:
+        state.in_flight += 1
+    try:
+        output = await workflow.execute_activity(
+            activity_name,
+            activity_input,
+            result_type=_activity.ModelActivityOutput,
+            summary=summary,
+            **opts,
+        )
+    finally:
+        if state is not None:
+            state.in_flight -= 1
     if legacy_key is not None:
         _serde.cache_put(legacy_key, output.message)
     return output
