@@ -28,7 +28,7 @@ from langchain_core.runnables.config import (
 from langgraph.channels.base import BaseChannel
 from langgraph.channels.untracked_value import UntrackedValue
 from langgraph.checkpoint.base import Checkpoint, CheckpointMetadata
-from langgraph.checkpoint.base.id import uuid6
+from langgraph.checkpoint.base import id as checkpoint_ids
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.errors import GraphRecursionError
@@ -568,7 +568,7 @@ async def run(
             raise DeepAgentsWorkflowError(
                 "Invalid Deep Agents checkpoint snapshot."
             ) from exc
-        checkpoint["id"] = str(uuid6(clock_seq=step))
+        checkpoint["id"] = str(checkpoint_ids.uuid6(clock_seq=step))
         await saver.aput(
             {
                 "configurable": {
