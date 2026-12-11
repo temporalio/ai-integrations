@@ -1,6 +1,6 @@
 import test from 'ava';
-import type { MCPServer } from '@openai/agents-core';
-import { ApplicationFailure } from '@temporalio/common';
+import { MCPServerStdio, type MCPServer } from '@openai/agents-core';
+import { ApplicationFailure, defaultFailureConverter, defaultPayloadConverter } from '@temporalio/common';
 import { TOOL_META_RESOLVER_UNSUPPORTED_TYPE } from '..';
 import { TOOL_FILTER_UNSUPPORTED_TYPE } from '../common/mcp-types';
 import { StatelessMCPServerProvider, filterListedTools } from '../worker/mcp-provider';
@@ -231,4 +231,108 @@ test('StatelessMCPServerProvider refuses a toolMetaResolver without connecting',
     t.true(err?.nonRetryable);
   }
   t.is(connects, 0);
+});
+
+class ProtocolError extends Error {
+  constructor(
+    readonly code: number,
+    message: string,
+    readonly data?: unknown
+  ) {
+    super(message);
+    this.name = 'ProtocolError';
+  }
+}
+
+function failingServer(error: Error): MCPServer {
+  return {
+    ...fakeServer(undefined),
+    async listTools() {
+      throw error;
+    },
+    async callTool() {
+      throw error;
+    },
+  };
+}
+
+test('stateless MCP activities fail a JSON-RPC error a retry cannot fix without retries', async (t) => {
+  for (const code of [-32700, -32600, -32601, -32602]) {
+    const activities = new StatelessMCPServerProvider('files', () =>
+      failingServer(new ProtocolError(code, 'rejected', { why: 'x' }))
+    )._getActivities();
+    for (const name of ['files-stateless-list-tools', 'files-stateless-call-tool']) {
+      const err = await t.throwsAsync(activities[name]!({ toolName: 'read', args: {} }), {
+        instanceOf: ApplicationFailure,
+      });
+      t.is(err?.type, 'MCPProtocolError');
+      t.true(err?.nonRetryable);
+      t.is(err?.message, 'rejected');
+      t.deepEqual(err?.details, [code]);
+      // The server's error data stays out of what the Activity failure records in history.
+      const failure = defaultFailureConverter.errorToFailure(err, defaultPayloadConverter);
+      const recorded = defaultFailureConverter.failureToError(failure, defaultPayloadConverter) as ApplicationFailure;
+      t.deepEqual(recorded.details, [code]);
+      t.false(JSON.stringify(failure).includes('why'));
+    }
+  }
+});
+
+test('stateless MCP activities find a protocol error behind a wrapper error', async (t) => {
+  const wrapped = new Error('call failed', {
+    cause: new ProtocolError(-32602, 'Invalid params'),
+  });
+  const activities = new StatelessMCPServerProvider('files', () => failingServer(wrapped))._getActivities();
+  const err = await t.throwsAsync(activities['files-stateless-call-tool']!({ toolName: 'read', args: {} }), {
+    instanceOf: ApplicationFailure,
+  });
+  t.true(err?.nonRetryable);
+});
+
+test('stateless MCP activities keep internal errors and plain errors retryable', async (t) => {
+  for (const error of [new ProtocolError(-32603, 'Internal error'), new Error('socket hang up')]) {
+    const activities = new StatelessMCPServerProvider('files', () => failingServer(error))._getActivities();
+    for (const name of ['files-stateless-list-tools', 'files-stateless-call-tool']) {
+      const err = await t.throwsAsync(activities[name]!({ toolName: 'read', args: {} }));
+      t.is(err, error);
+    }
+  }
+});
+
+test('stateless MCP activities classify a JSON-RPC rejection of the initialize handshake', async (t) => {
+  // A stdio server that answers every request, including `initialize`, with invalid params.
+  const script = `process.stdin.on('data', (chunk) => {
+    for (const line of String(chunk).split('\\n').filter(Boolean)) {
+      const { id } = JSON.parse(line);
+      if (id === undefined) continue;
+      const error = { code: -32602, message: 'unsupported protocol version' };
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error }) + '\\n');
+    }
+  });`;
+  const activities = new StatelessMCPServerProvider(
+    'files',
+    () => new MCPServerStdio({ command: process.execPath, args: ['-e', script] })
+  )._getActivities();
+  for (const name of ['files-stateless-list-tools', 'files-stateless-call-tool']) {
+    const err = await t.throwsAsync(activities[name]!({ toolName: 'read', args: {} }), {
+      instanceOf: ApplicationFailure,
+    });
+    t.is(err?.type, 'MCPProtocolError');
+    t.true(err?.nonRetryable);
+  }
+});
+
+test('stateless MCP activities keep an ApplicationFailure thrown by the server', async (t) => {
+  const own = ApplicationFailure.create({
+    message: 'try later',
+    type: 'RateLimited',
+    cause: new ProtocolError(-32602, 'Invalid params'),
+  });
+  for (const error of [own, new Error('call failed', { cause: own })]) {
+    const activities = new StatelessMCPServerProvider('files', () => failingServer(error))._getActivities();
+    for (const name of ['files-stateless-list-tools', 'files-stateless-call-tool']) {
+      const err = await t.throwsAsync(activities[name]!({ toolName: 'read', args: {} }));
+      t.is(err, error);
+    }
+  }
 });
