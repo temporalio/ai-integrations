@@ -1,6 +1,7 @@
 """Exercise the shared MCP facade against real Nexus handlers."""
 
 import asyncio
+import sys
 from datetime import timedelta
 from typing import Any, cast
 from uuid import uuid4
@@ -107,6 +108,11 @@ class ConfigWorkflow:
             {"value": "x"},
             nexus_operation_config={"schedule_to_start_timeout": timedelta(minutes=2)},
         )
+        # A start-to-close timeout does not bound list_tools, so list_tools
+        # keeps the default schedule-to-close timeout. Tool calls do not.
+        start_only = TemporalMCPClient("start_only")
+        await start_only.list_tools()
+        await start_only.call_tool("echo", {"value": "x"})
 
 
 @workflow.defn
@@ -120,6 +126,9 @@ class FactoryConfigWorkflow:
         try:
             if mode == "list_tools":
                 await client.list_tools(nexus_operation_config={"summary": "x"})
+            elif mode == "cached_list_tools":
+                await client.list_tools()
+                await client.list_tools(nexus_operation_config={"summary": "x"})
             elif mode == "call_tool":
                 await client.call_tool("echo", nexus_operation_config={"summary": "x"})
             else:
@@ -129,6 +138,31 @@ class FactoryConfigWorkflow:
             assert error.type == "MCPUnsupportedOption"
             return error.message
         raise AssertionError("nexus_operation_config was accepted")
+
+
+@workflow.defn
+class InvalidNexusRequestWorkflow:
+    @workflow.run
+    async def run(self, mode: str) -> str:
+        bad_config: Any = {"retry_policy": None}
+        client = TemporalMCPClient(
+            "tools", nexus_operation_config=bad_config if mode == "client" else None
+        )
+        try:
+            if mode == "list_tools":
+                await client.list_tools(nexus_operation_config=bad_config)
+            elif mode == "call_tool":
+                await client.call_tool("echo", nexus_operation_config=bad_config)
+            elif mode == "empty_name":
+                await client.call_tool("")
+            elif mode == "reserved_name":
+                await client.call_tool("list_tools")
+            else:
+                await client.list_tools()
+        except ApplicationError as error:
+            assert error.non_retryable
+            return f"{error.type}: {error.message}"
+        raise AssertionError("invalid request was accepted")
 
 
 @workflow.defn
@@ -239,6 +273,11 @@ async def test_nexus_operation_config_layers(
     plugin = MCPPlugin(
         {
             "plain": NexusService(service="Tools", endpoint=endpoint),
+            "start_only": NexusService(
+                service="Tools",
+                endpoint=endpoint,
+                nexus_operation_config={"start_to_close_timeout": timedelta(minutes=2)},
+            ),
             "tools": NexusService(
                 service="Tools",
                 endpoint=endpoint,
@@ -272,25 +311,35 @@ async def test_nexus_operation_config_layers(
         for event in history.events
         if event.HasField("nexus_operation_scheduled_event_attributes")
     ]
-    assert [
+    timeouts = [
         (
             attributes.operation,
             attributes.schedule_to_close_timeout.ToTimedelta(),
             attributes.schedule_to_start_timeout.ToTimedelta(),
+            attributes.start_to_close_timeout.ToTimedelta(),
         )
         for attributes in scheduled
-    ] == [
-        ("list_tools", timedelta(minutes=1), timedelta(0)),
-        ("list_tools", timedelta(minutes=5), timedelta(minutes=1)),
-        ("list_tools", timedelta(minutes=6), timedelta(minutes=1)),
-        ("echo", timedelta(minutes=6), timedelta(minutes=2)),
     ]
+    # The server limits start_to_close_timeout to schedule_to_close_timeout, and
+    # sets an unset schedule_to_close_timeout to the time left in the run.
+    assert timeouts[:5] == [
+        ("list_tools", timedelta(minutes=1), timedelta(0), timedelta(0)),
+        ("list_tools", timedelta(minutes=5), timedelta(minutes=1), timedelta(0)),
+        ("list_tools", timedelta(minutes=6), timedelta(minutes=1), timedelta(0)),
+        ("echo", timedelta(minutes=6), timedelta(minutes=2), timedelta(0)),
+        ("list_tools", timedelta(minutes=1), timedelta(0), timedelta(minutes=1)),
+    ]
+    operation, schedule_to_close, _, start_to_close = timeouts[5]
+    assert (operation, start_to_close) == ("echo", timedelta(minutes=2))
+    assert schedule_to_close > timedelta(minutes=1)
     await Replayer(workflows=[ConfigWorkflow], plugins=[plugin]).replay_workflow(
         history
     )
 
 
-@pytest.mark.parametrize("mode", ["client", "list_tools", "call_tool"])
+@pytest.mark.parametrize(
+    "mode", ["client", "list_tools", "cached_list_tools", "call_tool"]
+)
 async def test_factory_registration_rejects_nexus_operation_config(
     client: Client, mode: str
 ) -> None:
@@ -305,8 +354,40 @@ async def test_factory_registration_rejects_nexus_operation_config(
             execution_timeout=timedelta(seconds=10),
         )
         assert "does not support nexus_operation_config" in await handle.result()
-        assert not any(
+        # Only the uncached list_tools of the cached mode runs an Activity.
+        assert sum(
             event.HasField("activity_task_scheduled_event_attributes")
+            for event in (await handle.fetch_history()).events
+        ) == (1 if mode == "cached_list_tools" else 0)
+
+
+@pytest.mark.parametrize(
+    "mode,expected",
+    [
+        ("client", "MCPUnsupportedOption: MCP client 'tools' got unknown Nexus"),
+        ("list_tools", "MCPUnsupportedOption: MCP client 'tools' got unknown Nexus"),
+        ("call_tool", "MCPUnsupportedOption: MCP client 'tools' got unknown Nexus"),
+        ("empty_name", "MCPError: Unknown tool ''"),
+        ("reserved_name", "MCPError: Unknown tool 'list_tools'"),
+    ],
+)
+async def test_invalid_nexus_requests_fail_the_workflow(
+    client: Client, mode: str, expected: str
+) -> None:
+    plugin = MCPPlugin({"tools": NexusService(service="Tools", endpoint="unused")})
+    async with new_worker(
+        client, InvalidNexusRequestWorkflow, plugins=[plugin]
+    ) as worker:
+        handle = await client.start_workflow(
+            InvalidNexusRequestWorkflow.run,
+            mode,
+            id=f"invalid-nexus-{uuid4()}",
+            task_queue=worker.task_queue,
+            execution_timeout=timedelta(seconds=10),
+        )
+        assert (await handle.result()).startswith(expected)
+        assert not any(
+            event.HasField("nexus_operation_scheduled_event_attributes")
             for event in (await handle.fetch_history()).events
         )
 
@@ -402,6 +483,23 @@ def test_empty_destination_fails_at_registration(service: str, endpoint: str) ->
 def test_unknown_nexus_operation_config_fails_at_registration(key: str) -> None:
     config: Any = {key: None}
     with pytest.raises(ValueError, match=f"unknown Nexus operation config keys: {key}"):
+        NexusService(
+            service="Tools", endpoint="endpoint", nexus_operation_config=config
+        )
+
+
+def test_registration_without_connector_names_the_extra(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A None entry in sys.modules makes the import raise ImportError.
+    monkeypatch.setitem(sys.modules, "temporalio.nexusmcp.workflow", None)
+    with pytest.raises(ImportError, match=r"temporalio-mcp\[nexus\]"):
+        NexusService(service="Tools", endpoint="endpoint")
+
+
+def test_event_groups_fail_at_registration() -> None:
+    config: Any = {"event_groups": [object()]}
+    with pytest.raises(ValueError, match="does not support event_groups"):
         NexusService(
             service="Tools", endpoint="endpoint", nexus_operation_config=config
         )

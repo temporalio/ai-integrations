@@ -6,6 +6,7 @@ import dataclasses
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
+from mcp.shared.exceptions import MCPError
 from mcp.types import (
     CallToolResult,
     GetPromptResult,
@@ -26,11 +27,19 @@ from temporalio.mcp._activity import (
     _MCPRequest,
     _ReadResourceRequest,
 )
-from temporalio.mcp._nexus import _registration_key
+from temporalio.mcp._nexus import (
+    _registration_key,
+    _unknown_nexus_operation_config_keys,
+)
 from temporalio.workflow import ActivityConfig
 
 if TYPE_CHECKING:
     from temporalio.nexusmcp.workflow import NexusMCPClient, NexusOperationConfig
+
+# The default schedule-to-close timeout of list_tools. NexusMCPClient applies
+# the same default only when neither schedule_to_close_timeout nor
+# start_to_close_timeout is set.
+_LIST_TOOLS_SCHEDULE_TO_CLOSE_TIMEOUT = timedelta(minutes=1)
 
 
 class TemporalMCPClient:
@@ -93,6 +102,7 @@ class TemporalMCPClient:
         self._explicit_activity_config = bool(activity_config)
         self._nexus_operation_config = nexus_operation_config
         self._nexus: NexusMCPClient | None = None
+        self._nexus_config: NexusOperationConfig = {}
 
     def _nexus_client(self) -> "NexusMCPClient | None":
         if self._nexus is not None:
@@ -108,11 +118,13 @@ class TemporalMCPClient:
                 type="MCPUnsupportedOption",
                 non_retryable=True,
             )
+        self._check_nexus_operation_config(self._nexus_operation_config)
         from temporalio.nexusmcp.workflow import NexusMCPClient, NexusOperationConfig
 
         # The client options override the registration options key by key.
         config = NexusOperationConfig(**(destination["nexus_operation_config"] or {}))
         config.update(self._nexus_operation_config or {})
+        self._nexus_config = config
         self._nexus = NexusMCPClient(
             service=destination["service"],
             endpoint=destination["endpoint"],
@@ -132,6 +144,44 @@ class TemporalMCPClient:
 
     def _request(self) -> _MCPRequest:
         return _MCPRequest(factory_argument=self._factory_argument)
+
+    def _check_nexus_operation_config(
+        self, config: "NexusOperationConfig | None"
+    ) -> None:
+        """Raise a non-retryable error if config has an unknown key.
+
+        NexusMCPClient raises ValueError for an unknown key. In workflow code,
+        that fails the Workflow Task, and each retry fails the same way.
+        """
+        unknown = _unknown_nexus_operation_config_keys(config or {})
+        if unknown:
+            raise ApplicationError(
+                f"MCP client {self._name!r} got unknown Nexus operation config "
+                "keys: " + ", ".join(unknown),
+                type="MCPUnsupportedOption",
+                non_retryable=True,
+            )
+
+    def _list_tools_config(
+        self, call_config: "NexusOperationConfig | None"
+    ) -> "NexusOperationConfig":
+        """Return call_config with a schedule-to-close timeout for list_tools.
+
+        list_tools is a synchronous operation, and start_to_close_timeout applies
+        only to asynchronous operations. Without a schedule-to-close timeout, a
+        configuration that sets only start_to_close_timeout leaves list_tools
+        without a deadline.
+        """
+        from temporalio.nexusmcp.workflow import NexusOperationConfig
+
+        config = NexusOperationConfig(**(call_config or {}))
+        timeout = config.get(
+            "schedule_to_close_timeout",
+            self._nexus_config.get("schedule_to_close_timeout"),
+        )
+        if timeout is None:
+            config["schedule_to_close_timeout"] = _LIST_TOOLS_SCHEDULE_TO_CLOSE_TIMEOUT
+        return config
 
     def _reject_nexus_operation_config(
         self, call_config: "NexusOperationConfig | None"
@@ -170,17 +220,24 @@ class TemporalMCPClient:
         ``nexus_operation_config`` applies to this call only. A cached result
         starts no operation, so the options have no effect.
         """
+        # Check the options before the cache, so the result does not depend on
+        # whether the tool list is cached.
+        nexus = self._nexus_client()
+        if nexus is not None:
+            self._check_nexus_operation_config(nexus_operation_config)
+        else:
+            self._reject_nexus_operation_config(nexus_operation_config)
         if self._cache_tools_list and self._tools is not None:
             return self._tools
-        nexus = self._nexus_client()
         if nexus is not None:
             tools = ListToolsResult(
                 tools=await nexus.list_tools(
-                    nexus_operation_config=nexus_operation_config
+                    nexus_operation_config=self._list_tools_config(
+                        nexus_operation_config
+                    )
                 )
             )
         else:
-            self._reject_nexus_operation_config(nexus_operation_config)
             value = await self._execute("list-tools", self._request(), dict[str, Any])
             tools = ListToolsResult.model_validate(value)
         if self._cache_tools_list:
@@ -209,9 +266,18 @@ class TemporalMCPClient:
                     type="MCPUnsupportedOption",
                     non_retryable=True,
                 )
-            return await nexus.call_tool(
-                name, arguments, nexus_operation_config=nexus_operation_config
-            )
+            self._check_nexus_operation_config(nexus_operation_config)
+            try:
+                return await nexus.call_tool(
+                    name, arguments, nexus_operation_config=nexus_operation_config
+                )
+            except MCPError as error:
+                # NexusMCPClient raises MCPError for an empty or reserved tool
+                # name. In workflow code, that fails the Workflow Task, and each
+                # retry fails the same way.
+                raise ApplicationError(
+                    str(error), type="MCPError", non_retryable=True
+                ) from error
         self._reject_nexus_operation_config(nexus_operation_config)
         request = _CallToolRequest(
             factory_argument=self._factory_argument,
