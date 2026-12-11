@@ -6,10 +6,12 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from strands import ToolContext, tool
+from strands import Agent, ToolContext, tool
 from strands.middleware import InvokeModelStage
 from strands.models import Model
+from strands.tools import PythonAgentTool
 from strands.types.streaming import StreamEvent
+from strands.types.tools import ToolResult, ToolUse
 
 from temporalio import workflow
 from temporalio.api.enums.v1 import EventType
@@ -17,7 +19,6 @@ from temporalio.client import Client, WorkflowHistory
 from temporalio.contrib.workflow_streams import WorkflowStream
 from temporalio.strands_agents import StrandsPlugin, TemporalAgent
 from temporalio.strands_agents._temporal_model import (
-    _TOOL_EXECUTOR_RAN,
     TemporalModel,
     _activity_invocation_state,
 )
@@ -345,6 +346,85 @@ async def test_executor_copies_stay_out_of_a_reused_or_copied_dict(
     ).replay_workflow(history)
 
 
+async def _keyword_names(tool_use: ToolUse, **kwargs: Any) -> ToolResult:
+    # Strands calls a module-based tool with invocation_state as keyword
+    # arguments, so a key the plugin added would reach its signature.
+    return {
+        "toolUseId": tool_use["toolUseId"],
+        "status": "success",
+        "content": [{"text": json.dumps(sorted(kwargs))}],
+    }
+
+
+def _keyword_names_tool() -> PythonAgentTool:
+    return PythonAgentTool(
+        "keyword_names",
+        {
+            "name": "keyword_names",
+            "description": "Report the keyword arguments the tool gets.",
+            "inputSchema": {"json": {"type": "object", "properties": {}}},
+        },
+        _keyword_names,
+    )
+
+
+def _reported_keyword_names(messages: Any) -> list[str]:
+    for message in messages:
+        for block in message["content"]:
+            if "toolResult" in block:
+                return json.loads(block["toolResult"]["content"][0]["text"])
+    raise AssertionError("no tool result")
+
+
+@workflow.defn
+class _ModuleToolWorkflow:
+    @workflow.run
+    async def run(self) -> list[str]:
+        agent = TemporalAgent(
+            model="scripted",
+            tools=[_keyword_names_tool()],
+            start_to_close_timeout=timedelta(seconds=15),
+        )
+        await agent.invoke_async(
+            "Report, then answer.", invocation_state={"user_key": "user_value"}
+        )
+        return _reported_keyword_names(agent.messages)
+
+
+async def test_module_based_tool_gets_the_keyword_arguments_strands_gives_it(
+    client: Client,
+):
+    script: list[str | dict[str, Any]] = [
+        {"name": "keyword_names", "input": {}},
+        "Done.",
+    ]
+    native = Agent(
+        model=MockModel(list(script)),
+        tools=[_keyword_names_tool()],
+        callback_handler=None,
+    )
+    await native.invoke_async(
+        "Report, then answer.", invocation_state={"user_key": "user_value"}
+    )
+
+    task_queue = f"test_invocation_state_module_tool-{uuid4()}"
+    plugin = StrandsPlugin(models={"scripted": lambda: MockModel(list(script))})
+    async with Worker(
+        client,
+        task_queue=task_queue,
+        workflows=[_ModuleToolWorkflow],
+        plugins=[plugin],
+        max_cached_workflows=0,
+    ):
+        names = await client.execute_workflow(
+            _ModuleToolWorkflow.run,
+            id=f"test_invocation_state_module_tool_{uuid4()}",
+            task_queue=task_queue,
+        )
+
+    assert names == _reported_keyword_names(native.messages)
+
+
 @pytest.fixture
 def plain_logger(monkeypatch: pytest.MonkeyPatch) -> None:
     # Outside a workflow, the debug log about dropped keys needs a plain logger.
@@ -357,11 +437,10 @@ def test_executor_copies_left_by_another_agent_are_omitted_without_changing_the_
     # follow another agent's tool call: its copies are left out too.
     live: dict[str, Any] = {
         "agent": object(),
-        "model": MockModel([]),
+        "model": TemporalModel("other"),
         "messages": [{"role": "user", "content": [{"text": "hi"}]}],
         "system_prompt": "Answer briefly.",
         "tool_config": {"tools": [], "toolChoice": {"auto": {}}},
-        _TOOL_EXECUTOR_RAN: True,
         "request_state": {},
         "user_key": "user_value",
     }
@@ -375,12 +454,13 @@ def test_executor_copies_left_by_another_agent_are_omitted_without_changing_the_
 
 
 @pytest.mark.usefixtures("plain_logger")
-def test_a_model_in_the_dict_before_any_tool_call_keeps_the_callers_keys():
-    # A caller or a hook can put a model in the dict before any tool runs; only
-    # the executor's own write is a sign that the names hold its copies.
+def test_another_kind_of_model_in_the_dict_keeps_the_callers_keys():
+    # A caller or a hook can put a model in the dict before any tool runs. Only
+    # a TemporalModel, which in a workflow only the executor writes there, is a
+    # sign that the names hold its copies.
     assert _activity_invocation_state(
         {
-            "model": TemporalModel("other"),
+            "model": MockModel([]),
             "messages": "the caller's",
             "system_prompt": "the caller's",
         }
@@ -397,9 +477,13 @@ class _Proxy:
 
 
 @pytest.mark.usefixtures("plain_logger")
-@pytest.mark.parametrize("ran", [False, True])
-def test_a_value_that_raises_on_class_access_is_dropped_without_failing(ran: bool):
-    state: dict[str, Any] = {"model": _Proxy(), "user_key": "user_value"}
-    if ran:
-        state[_TOOL_EXECUTOR_RAN] = True
+@pytest.mark.parametrize("model", [_Proxy, lambda: TemporalModel("other")])
+def test_a_value_that_raises_on_class_access_is_dropped_without_failing(
+    model: Any,
+):
+    state: dict[str, Any] = {
+        "model": model(),
+        "proxy": _Proxy(),
+        "user_key": "user_value",
+    }
     assert _activity_invocation_state(state) == {"user_key": "user_value"}
