@@ -73,6 +73,7 @@ from temporalio.worker import Worker, WorkflowRunner
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
 if typing.TYPE_CHECKING:
+    from temporalio.mcp import NexusService
     from temporalio.openai_agents import (
         SandboxClientProvider,
         StatefulMCPServerProvider,
@@ -460,7 +461,7 @@ class OpenAIAgentsPlugin(SimplePlugin):
         use_otel_instrumentation: bool = False,
         resolvable_worker_env_vars: Collection[str] | AllowAllWorkerEnvVars = (),
         *,
-        mcp_servers: Mapping[str, Callable[..., MCPServer]] | None = None,
+        mcp_servers: "Mapping[str, Callable[..., MCPServer] | NexusService] | None" = None,
         mcp_connection_idle_timeout: timedelta | None = timedelta(minutes=5),
     ) -> None:
         """Initialize the OpenAI agents plugin.
@@ -476,7 +477,8 @@ class OpenAIAgentsPlugin(SimplePlugin):
                 ``tool_filter``, a ``require_approval`` policy that can ask for
                 approval, a ``tool_meta_resolver``, or a tool guardrail is
                 rejected in every MCP operation; a static filter is applied.
-            mcp_servers: Named OpenAI MCP server factories to register on the worker.
+            mcp_servers: Named OpenAI MCP server factories or ``temporalio.mcp.NexusService``
+                registrations. Nexus tools run directly as workflow Nexus operations.
                 Each factory may declare at most one positional parameter, which
                 receives the workflow's ``factory_argument`` (``None`` when the
                 workflow supplied none); a factory declaring more raises here. A
@@ -546,11 +548,14 @@ class OpenAIAgentsPlugin(SimplePlugin):
             )
 
         mcp_activities = None
+        mcp_interceptors = []
         if mcp_servers:
             # The shared Activity layer requires MCP v2, but the legacy OpenAI
             # provider path remains importable with MCP v1.
             try:
+                from temporalio.mcp import NexusService
                 from temporalio.mcp._activities import _MCPActivities
+                from temporalio.mcp._interceptor import _MCPRegistrations
                 from temporalio.openai_agents._mcp_backend import (
                     _mcp_server_backend_factory,
                 )
@@ -564,8 +569,17 @@ class OpenAIAgentsPlugin(SimplePlugin):
                 {
                     name: _mcp_server_backend_factory(name, factory)
                     for name, factory in mcp_servers.items()
+                    if not isinstance(factory, NexusService)
                 },
                 idle_timeout=mcp_connection_idle_timeout,
+            )
+            mcp_interceptors.append(
+                _MCPRegistrations(
+                    {
+                        name: value if isinstance(value, NexusService) else None
+                        for name, value in mcp_servers.items()
+                    }
+                )
             )
 
         resolvable_env_vars = _snapshot_resolvable_env_vars(resolvable_worker_env_vars)
@@ -671,7 +685,11 @@ class OpenAIAgentsPlugin(SimplePlugin):
         super().__init__(
             name="OpenAIAgentsPlugin",
             data_converter=_data_converter,
-            interceptors=[interceptor, ModelBehaviorErrorInterceptor()],
+            interceptors=[
+                interceptor,
+                ModelBehaviorErrorInterceptor(),
+                *mcp_interceptors,
+            ],
             activities=add_activities,
             workflow_runner=workflow_runner,
             workflow_failure_exception_types=[AgentsWorkflowError],
