@@ -525,8 +525,7 @@ async def _get_response(
 def _background_model(client: AsyncOpenAI, model_name: str | None) -> Model:
     """The model of a call in background mode: the default provider's, over HTTP, on ``client``.
 
-    Background mode works over HTTP, where the request returns at once and the response is
-    read by its ID. The websocket transport, if set, would wait for the whole response.
+    The websocket transport, if set, would wait for the whole response.
     """
     return OpenAIProvider(
         openai_client=client, use_responses=True, use_responses_websocket=False
@@ -577,6 +576,8 @@ class ModelActivity:
             return None
         model = _background_model(self._default_client, model_name)
         response = await _get_response(model, input, self._env_refs)
+        # None would make the workflow run the call with invoke_model_activity, which
+        # starts a second response and returns it unfinished.
         if response.response_id is None:
             raise ApplicationError(
                 "OpenAI answered a request in background mode without a response ID",

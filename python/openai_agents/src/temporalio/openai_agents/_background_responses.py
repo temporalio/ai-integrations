@@ -1,12 +1,10 @@
 """Model calls in OpenAI's background mode, run as Activities that submit and retrieve the response.
 
-With ``background=True`` in ``ModelSettings.extra_args`` or ``extra_body``, OpenAI runs a response
-as a job and answers the request with the response's ID before the response finishes. The Agents
-SDK would take that first answer for the model's reply. Instead, one Activity submits the request
-and returns the ID, which Temporal records in the Workflow History, and another checks the
-response once per attempt until it finishes. Temporal schedules each check after the delay in
-retrieval's own retry policy and holds no Activity slot in between, so a Worker that stops costs
-no new response, and the Workflow can cancel the response at any point.
+With ``background=True`` in ``ModelSettings.extra_args`` or ``extra_body``, OpenAI answers the
+request with the response's ID before the response finishes, and the Agents SDK would take that
+answer for the model's reply. Instead, one Activity submits the request and returns the ID, which
+Temporal records in the Workflow History, so a Worker that stops costs no new response. Another
+Activity checks the response once per attempt until it finishes.
 
 This module holds what the model stub in the Workflow and the Activities share.
 """
@@ -34,13 +32,13 @@ response, and keep doing so.
 """
 
 RUNNING_ERROR_TYPE = "OpenAIBackgroundResponseRunning"
-"""Type of the error with which a check finds the response still running."""
+"""The ``ApplicationError`` type of a check that finds the response still running."""
 
 CANCELLED_ERROR_TYPE = "OpenAIBackgroundResponseCancelled"
-"""Type of the error with which a check finds the response cancelled by someone else."""
+"""The ``ApplicationError`` type of a check that finds the response cancelled by someone else."""
 
 ENDED_ERROR_TYPES = (ModelBehaviorError.__name__, CANCELLED_ERROR_TYPE)
-"""Types of the errors with which a check finds the response ended without an answer.
+"""The ``ApplicationError`` types of a check that finds the response ended without an answer.
 
 The Agents SDK raises a ``failed`` or ``incomplete`` response as ``ModelBehaviorError``, with or
 without background mode.
@@ -64,8 +62,7 @@ def requests_background(settings: ModelSettings) -> bool:
 def retrieval_retry_policy(policy: RetryPolicy | None) -> RetryPolicy:
     """Retrieval's retry policy, which doesn't check a response again once it has ended.
 
-    Reading it again would give the same answer. The model stub decides instead whether to
-    submit a new response.
+    The model stub decides instead whether to submit a new response.
     """
     policy = policy or RetryPolicy()
     return dataclasses.replace(
@@ -78,12 +75,16 @@ def retrieval_retry_policy(policy: RetryPolicy | None) -> RetryPolicy:
 
 
 def retry_delay(
-    policy: RetryPolicy | None, attempt: int, error: ApplicationError
+    policy: RetryPolicy | None,
+    attempt: int,
+    error: ApplicationError,
+    time_left: timedelta | None = None,
 ) -> timedelta | None:
     """How long Temporal would wait to retry an Activity whose ``attempt``-th attempt raised ``error``.
 
     ``None`` if Temporal wouldn't retry it. Follows the server's rules for a retry policy and
-    its defaults.
+    its defaults, and for a ``schedule_to_close_timeout`` that passes in ``time_left``: no
+    retry starts after it.
     """
     policy = policy or RetryPolicy()
     if (
@@ -94,10 +95,13 @@ def retry_delay(
         return None
     longest = policy.maximum_interval or policy.initial_interval * 100
     try:
-        delay = policy.initial_interval * policy.backoff_coefficient ** (attempt - 1)
+        delay = min(
+            policy.initial_interval * policy.backoff_coefficient ** (attempt - 1),
+            longest,
+        )
     except OverflowError:
-        return longest
-    return min(delay, longest)
+        delay = longest
+    return None if time_left is not None and delay > time_left else delay
 
 
 def refused_code(response: Response) -> str | None:
@@ -129,14 +133,15 @@ class ReadingClient:
 
 
 class _ReadingResponses:
-    """``client.responses``, with ``create`` reading the response."""
+    """``client.responses``, with ``create`` reading the response.
+
+    Nothing else is forwarded, so no other path reaches the real ``create``, which starts a
+    new response.
+    """
 
     def __init__(self, responses: AsyncResponses, response_id: str) -> None:
         self._responses = responses
         self._response_id = response_id
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._responses, name)
 
     async def create(self, **kwargs: Any) -> Response:
         return await self._responses.retrieve(

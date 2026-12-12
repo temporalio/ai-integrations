@@ -10,7 +10,7 @@ import sys
 import uuid
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -277,6 +277,9 @@ def test_retry_delay_follows_the_server_rules():
     assert retry_delay(None, 1, final) is None
     listed = RetryPolicy(non_retryable_error_types=[ModelBehaviorError.__name__])
     assert retry_delay(listed, 1, retryable) is None
+    # No retry starts after the schedule_to_close_timeout.
+    assert retry_delay(None, 1, retryable, timedelta(seconds=2)) == timedelta(seconds=1)
+    assert retry_delay(None, 1, retryable, timedelta(seconds=0.5)) is None
 
 
 def test_retrieval_never_retries_a_response_that_ended():
@@ -289,16 +292,11 @@ def test_retrieval_never_retries_a_response_that_ended():
     assert retrieval_retry_policy(None).maximum_attempts == 0
 
 
-@pytest.mark.parametrize(
-    "settings",
-    [BACKGROUND, ModelSettings(extra_body={"background": True})],
-    ids=["extra_args", "extra_body"],
-)
-async def test_submit_starts_the_response_and_returns_its_id(
-    api: FakeResponsesAPI, settings: ModelSettings
-):
+async def test_submit_starts_the_response_and_returns_its_id(api: FakeResponsesAPI):
+    """With ``background`` in ``extra_body``: the workflow tests set it in ``extra_args``."""
     response_id = await ActivityEnvironment().run(
-        ModelActivity().submit_background_response, model_input(settings)
+        ModelActivity().submit_background_response,
+        model_input(ModelSettings(extra_body={"background": True})),
     )
 
     assert response_id == "resp_1"
@@ -309,7 +307,6 @@ async def test_submit_starts_the_response_and_returns_its_id(
 async def test_submit_goes_over_http_when_the_websocket_is_set(
     api: FakeResponsesAPI, monkeypatch: pytest.MonkeyPatch
 ):
-    """The websocket would wait for the whole response."""
     monkeypatch.setattr(_openai_shared, "_use_responses_websocket_by_default", True)
 
     response_id = await ActivityEnvironment().run(
@@ -345,8 +342,24 @@ async def test_submit_sends_nothing_when_the_response_couldnt_be_read(
     assert api.creates == []
 
 
+async def test_a_response_without_an_id_fails_the_submission(
+    api: FakeResponsesAPI, monkeypatch: pytest.MonkeyPatch
+):
+    """A gateway can answer with a null ID: the client doesn't validate."""
+    body = Job.body
+    monkeypatch.setattr(Job, "body", lambda job: {**body(job), "id": None})
+
+    with pytest.raises(ApplicationError) as raised:
+        await ActivityEnvironment().run(
+            ModelActivity().submit_background_response, model_input()
+        )
+
+    assert raised.value.non_retryable
+    assert "without a response ID" in str(raised.value)
+    assert len(api.creates) == 1
+
+
 async def test_a_worker_with_a_custom_provider_cant_check_a_response():
-    """Its Workers disagree with the one that submitted the response."""
     custom = ModelActivity(
         model_provider=TestModelProvider(
             TestModel.returning_responses([ResponseBuilders.output_message("Hi")])
@@ -408,7 +421,6 @@ async def test_an_ended_response_becomes_the_sdks_reply(api: FakeResponsesAPI):
 async def test_a_response_that_failed_raises_as_without_background_mode(
     api: FakeResponsesAPI, status: str
 ):
-    """The Agents SDK raises it, and the model stub decides whether to submit again."""
     api.add("resp_7", status)
 
     with pytest.raises(ModelBehaviorError):
@@ -432,7 +444,6 @@ async def test_an_input_that_openai_refuses_is_final(api: FakeResponsesAPI, code
 
 
 async def test_a_response_cancelled_elsewhere_fails_the_check(api: FakeResponsesAPI):
-    """The Agents SDK would take the unfinished response for the reply."""
     api.add("resp_7", "cancelled")
 
     with pytest.raises(ApplicationError) as raised:
@@ -544,12 +555,12 @@ async def started(
     client: Client,
     workflow_class: type,
     params: ModelActivityParameters = QUICK,
-    **worker_options: Any,
+    model: TestModel | None = None,
 ) -> AsyncGenerator[WorkflowHandle[Any, str]]:
     """Start ``workflow_class`` on a Worker with the plugin, and yield its handle."""
-    async with AgentEnvironment(model_params=params) as env:
+    async with AgentEnvironment(model_params=params, model=model) as env:
         client = env.applied_on_client(client)
-        async with new_worker(client, workflow_class, **worker_options) as worker:
+        async with new_worker(client, workflow_class) as worker:
             yield await client.start_workflow(
                 workflow_class.run,  # type: ignore[attr-defined]
                 id=f"openai-background-{uuid.uuid4()}",
@@ -588,42 +599,38 @@ async def test_a_call_without_background_runs_as_before(
 async def test_a_custom_provider_runs_the_call_as_before(client: Client):
     """As in the Agents SDK alone, its model gets ``background`` as a setting."""
     model = TestModel.returning_responses([ResponseBuilders.output_message("Hi")])
-    async with AgentEnvironment(model_params=QUICK, model=model) as env:
-        client = env.applied_on_client(client)
-        async with new_worker(client, BackgroundAgentWorkflow) as worker:
-            handle = await client.start_workflow(
-                BackgroundAgentWorkflow.run,
-                id=f"openai-background-custom-{uuid.uuid4()}",
-                task_queue=worker.task_queue,
-            )
-            assert await result(handle) == "Hi"
-            assert await activity_types(handle) == [
-                "submit_background_response",
-                "invoke_model_activity",
-            ]
+    async with started(client, BackgroundAgentWorkflow, model=model) as handle:
+        assert await result(handle) == "Hi"
+        assert await activity_types(handle) == [
+            "submit_background_response",
+            "invoke_model_activity",
+        ]
 
 
 @pytest.mark.parametrize(
-    ("cancellation_type", "cancels"),
+    ("cancellation_type", "local", "cancels"),
     [
-        (ActivityCancellationType.TRY_CANCEL, ["resp_1"]),
-        (ActivityCancellationType.WAIT_CANCELLATION_COMPLETED, ["resp_1"]),
-        (ActivityCancellationType.ABANDON, []),
+        (ActivityCancellationType.TRY_CANCEL, False, ["resp_1"]),
+        (ActivityCancellationType.WAIT_CANCELLATION_COMPLETED, False, ["resp_1"]),
+        (ActivityCancellationType.ABANDON, False, []),
+        (ActivityCancellationType.TRY_CANCEL, True, ["resp_1"]),
     ],
-    ids=["try-cancel", "wait-cancellation-completed", "abandon"],
+    ids=["try-cancel", "wait-cancellation-completed", "abandon", "local-try-cancel"],
 )
 async def test_cancelling_the_workflow_cancels_the_response(
     client: Client,
     api: FakeResponsesAPI,
     cancellation_type: ActivityCancellationType,
+    local: bool,
     cancels: list[str],
 ):
     """The cancel lands while the check waits for its next attempt. ``ABANDON`` sends no
     cancel, so the response runs to the end."""
     api.hold = True
-    params = ModelActivityParameters(
-        start_to_close_timeout=timedelta(seconds=10),
+    params = replace(
+        QUICK,
         cancellation_type=cancellation_type,
+        use_local_activity=local,
         background_retrieval_retry_policy=RetryPolicy(
             initial_interval=timedelta(seconds=30)
         ),
@@ -639,18 +646,28 @@ async def test_cancelling_the_workflow_cancels_the_response(
 
 
 @pytest.mark.parametrize(
-    "cancel_error", [None, 404], ids=["cancel-succeeds", "cancel-fails"]
+    ("cancellation_type", "cancel_error"),
+    [
+        (ActivityCancellationType.TRY_CANCEL, None),
+        (ActivityCancellationType.TRY_CANCEL, 404),
+        (ActivityCancellationType.ABANDON, None),
+    ],
+    ids=["cancel-succeeds", "cancel-fails", "abandon"],
 )
 async def test_the_retrieval_deadline_cancels_the_response(
-    client: Client, api: FakeResponsesAPI, cancel_error: int | None
+    client: Client,
+    api: FakeResponsesAPI,
+    cancellation_type: ActivityCancellationType,
+    cancel_error: int | None,
 ):
-    """A cancel that fails is logged, and the call fails with retrieval's error."""
+    """A cancel that fails is logged, and the call fails with retrieval's error.
+    ``ABANDON`` skips the cancel only when the workflow cancels the call."""
     api.hold = True
     api.cancel_errors = [cancel_error] if cancel_error else []
-    params = ModelActivityParameters(
-        start_to_close_timeout=timedelta(seconds=10),
+    params = replace(
+        QUICK,
+        cancellation_type=cancellation_type,
         background_retrieval_timeout=timedelta(seconds=3),
-        background_retrieval_retry_policy=RetryPolicy(backoff_coefficient=1.0),
     )
     async with started(client, BackgroundAgentWorkflow, params) as handle:
         with pytest.raises(WorkflowFailureError) as raised:
@@ -664,17 +681,21 @@ async def test_the_retrieval_deadline_cancels_the_response(
     assert response_ids(api.cancels) == ["resp_1"]
 
 
-@pytest.mark.parametrize("final", ["failed", "incomplete", "cancelled"])
+@pytest.mark.parametrize(
+    ("final", "local"),
+    [
+        ("failed", False),
+        ("incomplete", False),
+        ("cancelled", False),
+        ("failed", True),
+    ],
+    ids=["failed", "incomplete", "cancelled", "local-failed"],
+)
 async def test_a_response_that_ends_without_an_answer_is_submitted_again(
-    client: Client, api: FakeResponsesAPI, final: str
+    client: Client, api: FakeResponsesAPI, final: str, local: bool
 ):
-    """As a model activity that fails is retried, by the model call's retry policy."""
     api.finals = [final, "completed"]
-    params = ModelActivityParameters(
-        start_to_close_timeout=timedelta(seconds=10),
-        retry_policy=RetryPolicy(initial_interval=timedelta(seconds=1)),
-        background_retrieval_retry_policy=RetryPolicy(backoff_coefficient=1.0),
-    )
+    params = replace(QUICK, use_local_activity=local)
     async with started(client, BackgroundAgentWorkflow, params) as handle:
         assert await result(handle) == "Done."
 
@@ -683,22 +704,35 @@ async def test_a_response_that_ends_without_an_answer_is_submitted_again(
 
 
 @pytest.mark.parametrize(
-    ("error_code", "maximum_attempts"),
-    [("server_error", 2), ("context_length_exceeded", 0)],
-    ids=["attempts-used-up", "refused"],
+    ("error_code", "overrides", "creates"),
+    [
+        ("server_error", {"retry_policy": RetryPolicy(maximum_attempts=2)}, 2),
+        ("context_length_exceeded", {}, 1),
+        (
+            "server_error",
+            # Each response fails after about 2 s. The second starts at about 10 s, and
+            # a third would start at about 20 s, after the deadline.
+            {
+                "retry_policy": RetryPolicy(
+                    initial_interval=timedelta(seconds=8), backoff_coefficient=1.0
+                ),
+                "schedule_to_close_timeout": timedelta(seconds=15),
+            },
+            2,
+        ),
+    ],
+    ids=["attempts-used-up", "refused", "deadline"],
 )
 async def test_the_retry_policy_ends_a_call_whose_responses_fail(
-    client: Client, api: FakeResponsesAPI, error_code: str, maximum_attempts: int
+    client: Client,
+    api: FakeResponsesAPI,
+    error_code: str,
+    overrides: dict[str, Any],
+    creates: int,
 ):
     api.finals = ["failed"]
     api.error_code = error_code
-    params = ModelActivityParameters(
-        start_to_close_timeout=timedelta(seconds=10),
-        retry_policy=RetryPolicy(
-            initial_interval=timedelta(seconds=1), maximum_attempts=maximum_attempts
-        ),
-        background_retrieval_retry_policy=RetryPolicy(backoff_coefficient=1.0),
-    )
+    params = replace(QUICK, **overrides)
     async with started(client, BackgroundAgentWorkflow, params) as handle:
         with pytest.raises(WorkflowFailureError) as raised:
             await result(handle)
@@ -707,18 +741,45 @@ async def test_the_retry_policy_ends_a_call_whose_responses_fail(
     assert isinstance(error, ActivityError)
     assert isinstance(error.cause, ApplicationError)
     assert error.cause.type == ModelBehaviorError.__name__
-    assert len(api.creates) == (maximum_attempts or 1)
+    assert len(api.creates) == creates
     assert api.cancels == []
+
+
+@pytest.mark.parametrize(
+    ("local", "cancel_error"),
+    [(False, None), (True, None), (True, 404)],
+    ids=["regular", "local", "local-cancel-fails"],
+)
+async def test_a_check_that_fails_for_good_cancels_the_response(
+    client: Client, api: FakeResponsesAPI, local: bool, cancel_error: int | None
+):
+    """Here retrieval uses up its attempts while the response runs. The call fails with
+    retrieval's error, even when the cancel fails."""
+    api.hold = True
+    api.cancel_errors = [cancel_error] if cancel_error else []
+    params = replace(
+        QUICK,
+        use_local_activity=local,
+        background_retrieval_retry_policy=RetryPolicy(
+            backoff_coefficient=1.0, maximum_attempts=2
+        ),
+    )
+    async with started(client, BackgroundAgentWorkflow, params) as handle:
+        with pytest.raises(WorkflowFailureError) as raised:
+            await result(handle)
+
+    # A local activity's failure arrives bare, a regular one's in an ActivityError.
+    error = raised.value.cause
+    cause = error.cause if isinstance(error, ActivityError) else error
+    assert isinstance(cause, ApplicationError)
+    assert cause.type == RUNNING_ERROR_TYPE
+    assert response_ids(api.cancels) == ["resp_1"]
 
 
 async def test_local_activities_wait_for_the_response_in_workflow_timers(
     client: Client, api: FakeResponsesAPI
 ):
-    params = ModelActivityParameters(
-        start_to_close_timeout=timedelta(seconds=10),
-        use_local_activity=True,
-        background_retrieval_retry_policy=RetryPolicy(backoff_coefficient=1.0),
-    )
+    params = replace(QUICK, use_local_activity=True)
     async with started(client, BackgroundAgentWorkflow, params) as handle:
         assert await result(handle) == "Done."
         timers = [
@@ -729,14 +790,6 @@ async def test_local_activities_wait_for_the_response_in_workflow_timers(
     assert len(api.creates) == 1
     # One timer before each check after the first.
     assert len(timers) == 2
-
-
-# The Worker that the next test kills runs in another process, with the plugin
-# on a client that reaches the fake Responses API over HTTP.
-CRASH_PARAMS = ModelActivityParameters(
-    start_to_close_timeout=timedelta(seconds=10),
-    background_retrieval_retry_policy=RetryPolicy(backoff_coefficient=1.0),
-)
 
 
 @asynccontextmanager
@@ -774,7 +827,7 @@ async def run_worker(address: str, task_queue: str, base_url: str) -> None:
         AsyncOpenAI(api_key="not-a-real-key", base_url=base_url, max_retries=0)
     )
     client = await Client.connect(
-        address, plugins=[OpenAIAgentsPlugin(model_params=CRASH_PARAMS)]
+        address, plugins=[OpenAIAgentsPlugin(model_params=QUICK)]
     )
     await new_worker(client, BackgroundAgentWorkflow, task_queue=task_queue).run()
 
@@ -789,7 +842,7 @@ async def test_another_worker_continues_the_response_after_a_crash(
     task_queue = str(uuid.uuid4())
     async with (
         served(api) as base_url,
-        AgentEnvironment(model_params=CRASH_PARAMS) as env,
+        AgentEnvironment(model_params=QUICK) as env,
     ):
         client = env.applied_on_client(client)
         process = await asyncio.create_subprocess_exec(

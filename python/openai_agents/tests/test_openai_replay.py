@@ -42,9 +42,8 @@ HISTORIES = Path(__file__).with_name("histories") / f"{REPLAY_MAJOR}.x"
         # Recorded before the background-responses patch: one model activity returned
         # the unfinished response. Without the patch, the run fails replay.
         "background-model-call-workflow-history.json",
-        # The same call submitted and retrieved, and a call whose first response
-        # failed, so that a timer waits before the second submission.
-        "background-model-call-marker-workflow-history.json",
+        # The same call recorded with the patch: its first response failed, so a
+        # timer waits before the second submission.
         "background-model-call-submitted-again-marker-workflow-history.json",
         # The run gets its own agent back, so it starts a timer.
         "caller-agent-workflow-history.json",
