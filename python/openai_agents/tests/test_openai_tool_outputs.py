@@ -11,6 +11,7 @@ models is sent as a string too.
 from __future__ import annotations
 
 import html
+import sys
 import uuid
 from datetime import timedelta
 from types import SimpleNamespace
@@ -30,6 +31,7 @@ from agents import (
 )
 from agents.items import ToolCallOutputItem
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
+from typing_extensions import TypeAliasType
 
 import temporalio.openai_agents as openai_agents
 from temporalio import activity, workflow
@@ -49,6 +51,7 @@ from tests.helpers.nexus import make_nexus_endpoint_name
 IMAGE_URL = "https://example.com/chart.png"
 IMAGE_ITEM = {"type": "input_image", "image_url": IMAGE_URL}
 TEXT_ITEM = {"type": "input_text", "text": "Sales"}
+DETAILED_IMAGE_ITEM = {"type": "input_image", "file_id": "file-img", "detail": "high"}
 
 
 class Forecast(BaseModel):
@@ -169,6 +172,30 @@ async def file_or_image() -> ToolOutputImage | ToolOutputFileContent:
 
 
 @activity.defn
+async def detailed_image() -> ToolOutputImage | ToolOutputFileContent:
+    return ToolOutputImage(file_id="file-img", detail="high")
+
+
+@activity.defn
+async def named_file() -> ToolOutputImage | ToolOutputFileContent:
+    return ToolOutputFileContent(file_id="file-abc", filename="report.pdf")
+
+
+# `type Chart = ToolOutputImage`, spelled so it also runs on Python 3.11.
+Chart = TypeAliasType("Chart", ToolOutputImage)
+
+
+@activity.defn
+async def aliased_chart() -> Chart:
+    return ToolOutputImage(image_url=IMAGE_URL)
+
+
+@activity.defn
+async def aliased_captions() -> list[ToolOutputText | Chart]:
+    return [ToolOutputText(text="Sales"), ToolOutputImage(image_url=IMAGE_URL)]
+
+
+@activity.defn
 async def chart_dict() -> dict[str, str]:
     return {"type": "image", "image_url": IMAGE_URL}
 
@@ -206,6 +233,10 @@ ACTIVITIES = {
     "file_and_image": file_and_image,
     "default_chart": default_chart,
     "file_or_image": file_or_image,
+    "detailed_image": detailed_image,
+    "named_file": named_file,
+    "aliased_chart": aliased_chart,
+    "aliased_captions": aliased_captions,
     "signed_text": signed_text,
     "escaped_text": escaped_text,
     "stamped_text": stamped_text,
@@ -222,6 +253,7 @@ ACTIVITIES = {
 class ChartService:
     chart: nexusrpc.Operation[str, ToolOutputImage]
     report: nexusrpc.Operation[str, ToolOutputImage | ToolOutputFileContent]
+    detailed: nexusrpc.Operation[str, ToolOutputImage | ToolOutputFileContent]
     raw: nexusrpc.Operation[str, RawValue]
     aliased: nexusrpc.Operation[str, AliasedChart]
     captioned: nexusrpc.Operation[str, CaptionedImage | ToolOutputText]
@@ -244,6 +276,14 @@ class ChartServiceHandler:
         input: str,  # type: ignore[reportUnusedParameter]
     ) -> ToolOutputImage | ToolOutputFileContent:
         return ToolOutputFileContent(file_id="file-abc")
+
+    @nexusrpc.handler.sync_operation
+    async def detailed(
+        self,
+        ctx: nexusrpc.handler.StartOperationContext,  # type: ignore[reportUnusedParameter]
+        input: str,  # type: ignore[reportUnusedParameter]
+    ) -> ToolOutputImage | ToolOutputFileContent:
+        return ToolOutputImage(file_id="file-img", detail="high")
 
     @nexusrpc.handler.sync_operation
     async def raw(
@@ -355,6 +395,15 @@ def _model(tool_name: str, arguments: str = "{}") -> TestModel:
         ),
         # A file and an image with only a file_id fit both models, so it stays a string.
         ("file_or_image", "{'file_id': 'file-abc'}"),
+        # A field only one of them has tells them apart.
+        ("detailed_image", [DETAILED_IMAGE_ITEM]),
+        (
+            "named_file",
+            [{"type": "input_file", "file_id": "file-abc", "filename": "report.pdf"}],
+        ),
+        # A type alias is read as the type it names.
+        ("aliased_chart", [IMAGE_ITEM]),
+        ("aliased_captions", [TEXT_ITEM, IMAGE_ITEM]),
         # A subclass is sent as its string, as before: rebuilding it in the workflow
         # would run its defaults and validators again instead of using what the
         # activity returned.
@@ -427,6 +476,8 @@ async def test_activity_tool_with_default_payload_converter(client: Client):
         # Decoded as the declared union, a file with only a file_id also fits the
         # image, so it is sent as the string main sent.
         ("report", str(ToolOutputImage(file_id="file-abc"))),
+        # With a field only the image has, it is sent as the image.
+        ("detailed", [DETAILED_IMAGE_ITEM]),
         # A RawValue result is decoded and sent as before.
         ("raw", None),
         # Decoded as its one declared model, the result is sent as decoded.
@@ -480,3 +531,40 @@ def test_unpatched_run_does_not_rebuild_tool_outputs(monkeypatch: pytest.MonkeyP
         {"text": "Sales!"}, SignedText
     )
     assert output == "{'text': 'Sales!'}"
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="type statements need Python 3.12"
+)
+def test_type_statement_alias_is_resolved(monkeypatch: pytest.MonkeyPatch):
+    """An activity declared with a ``type`` statement alias sends what the named type does."""
+    monkeypatch.setattr(
+        openai_agents.workflow,
+        "temporal_workflow",
+        SimpleNamespace(patched=lambda _: True),
+    )
+    namespace: dict[str, Any] = {"ToolOutputImage": ToolOutputImage}
+    # Not written as a statement, which would be a syntax error on Python 3.11.
+    exec("type Chart = ToolOutputImage", namespace)
+    output = openai_agents.workflow._tool_output(  # type: ignore[reportPrivateUsage]
+        {"image_url": IMAGE_URL}, namespace["Chart"]
+    )
+    assert output == ToolOutputImage(image_url=IMAGE_URL)
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="type statements need Python 3.12"
+)
+def test_alias_of_undefined_name_keeps_the_string(monkeypatch: pytest.MonkeyPatch):
+    """An alias whose value can't be evaluated sends the string, not an error."""
+    monkeypatch.setattr(
+        openai_agents.workflow,
+        "temporal_workflow",
+        SimpleNamespace(patched=lambda _: True),
+    )
+    namespace: dict[str, Any] = {}
+    exec("type Chart = Undefined", namespace)
+    output = openai_agents.workflow._tool_output(  # type: ignore[reportPrivateUsage]
+        {"image_url": IMAGE_URL}, namespace["Chart"]
+    )
+    assert output == str({"image_url": IMAGE_URL})

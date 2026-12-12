@@ -19,6 +19,7 @@ if sys.version_info >= (3, 14):
     import annotationlib  # type: ignore[reportUnreachable]
 
 import nexusrpc
+import typing_extensions
 from agents import (
     ModelBehaviorError,
     RunContextWrapper,
@@ -130,6 +131,45 @@ _STRUCTURED_TOOL_OUTPUT_PATCH = "openai-agents-structured-tool-output"
 
 _TOOL_OUTPUT_MODELS = (ToolOutputText, ToolOutputImage, ToolOutputFileContent)
 
+# A ``type`` statement (Python 3.12+) and typing_extensions.TypeAliasType (4.6+) make
+# aliases of different classes.
+_TYPE_ALIAS_TYPES: tuple[Any, ...] = tuple(
+    alias_type
+    for alias_type in (
+        getattr(typing, "TypeAliasType", None),
+        getattr(typing_extensions, "TypeAliasType", None),
+    )
+    if alias_type is not None
+)
+
+
+def _unwrap(annotation: Any) -> Any:
+    """Return the type ``annotation`` names, under any ``Annotated`` and type aliases."""
+    seen: list[Any] = []
+    while not any(annotation is earlier for earlier in seen):
+        seen.append(annotation)
+        if isinstance(annotation, _TYPE_ALIAS_TYPES):
+            try:
+                annotation = annotation.__value__
+            except Exception:  # An alias that names nothing names no tool output.
+                break
+        elif typing.get_origin(annotation) is typing.Annotated:
+            annotation = typing.get_args(annotation)[0]
+    return annotation
+
+
+def _union_members(annotation: Any) -> tuple[Any, ...]:
+    """Return the types a union declares, with aliases and nested unions resolved."""
+    annotation = _unwrap(annotation)
+    origin = typing.get_origin(annotation)
+    if origin is typing.Union or origin is types.UnionType:  # pyright: ignore[reportDeprecated]
+        return tuple(
+            member
+            for arg in typing.get_args(annotation)
+            for member in _union_members(arg)
+        )
+    return (annotation,)
+
 
 def _tool_output_models(annotation: Any) -> tuple[type[BaseModel], ...]:
     """Return the text, image and file output models ``annotation`` declares.
@@ -137,11 +177,7 @@ def _tool_output_models(annotation: Any) -> tuple[type[BaseModel], ...]:
     Returns no models unless ``annotation`` is one of these models (or a subclass), or
     a union of only such models.
     """
-    if typing.get_origin(annotation) is typing.Annotated:
-        annotation = typing.get_args(annotation)[0]
-    origin = typing.get_origin(annotation)
-    union = origin is typing.Union or origin is types.UnionType  # pyright: ignore[reportDeprecated]
-    members = typing.get_args(annotation) if union else (annotation,)
+    members = tuple(dict.fromkeys(_union_members(annotation)))
     if all(
         isinstance(member, type) and issubclass(member, _TOOL_OUTPUT_MODELS)
         for member in members
@@ -152,8 +188,7 @@ def _tool_output_models(annotation: Any) -> tuple[type[BaseModel], ...]:
 
 def _item_annotations(annotation: Any, count: int) -> list[Any] | None:
     """Return the declared type of each item of a list or tuple result of ``count`` items."""
-    if typing.get_origin(annotation) is typing.Annotated:
-        annotation = typing.get_args(annotation)[0]
+    annotation = _unwrap(annotation)
     origin = typing.get_origin(annotation)
     args = typing.get_args(annotation)
     if origin is tuple and args and args[-1] is not Ellipsis:
@@ -167,8 +202,7 @@ def _declares_tool_output(annotation: Any) -> bool:
     """Return whether ``annotation`` is a text, image or file output, or a list or tuple of them."""
     if _tool_output_models(annotation):
         return True
-    if typing.get_origin(annotation) is typing.Annotated:
-        annotation = typing.get_args(annotation)[0]
+    annotation = _unwrap(annotation)
     args = [arg for arg in typing.get_args(annotation) if arg is not Ellipsis]
     return (
         typing.get_origin(annotation) in (list, tuple, collections.abc.Sequence)
@@ -186,8 +220,9 @@ def _as_tool_output(value: Any, annotation: Any) -> BaseModel | None:
     SDK's own models are rebuilt from those fields, because they are plain data. A
     subclass's validators, default factories or aliases would run again in the workflow
     and need not give back what the activity returned, so its value is not taken as a
-    model. A file and an image that only have a ``file_id`` fit both models; such a
-    value is not taken as either.
+    model. A model fits only if it has every field the value records, so an image's
+    ``detail`` or a file's ``filename`` tells the two apart. A file and an image that
+    only have a ``file_id`` fit both models; such a value is not taken as either.
     """
     models = _tool_output_models(annotation)
     if not models:
@@ -203,6 +238,9 @@ def _as_tool_output(value: Any, annotation: Any) -> BaseModel | None:
         return None
     fits = []
     for model in models:
+        # Validation ignores fields the model doesn't have, so check them first.
+        if not fields.keys() <= model.model_fields.keys():
+            continue
         try:
             fits.append(model.model_validate(fields))
         except ValidationError:  # Fields that don't make the model keep the string.
