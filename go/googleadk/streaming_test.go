@@ -28,7 +28,7 @@ import (
 // Gemini ends a stream with the aggregate; when fail is set, it ends with that
 // error instead.
 type chunkedModel struct {
-	name   string
+	*googleadk.FakeModel
 	chunks []string
 	final  string
 	fail   error
@@ -36,8 +36,6 @@ type chunkedModel struct {
 	mu        sync.Mutex
 	sawStream bool
 }
-
-func (m *chunkedModel) Name() string { return m.name }
 
 func (m *chunkedModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	m.mu.Lock()
@@ -86,7 +84,7 @@ func (m *chunkedModel) streamed() bool {
 // publish path (which requires a live Temporal server for the workflowstreams
 // side channel) is exercised by TestStreamingIntegration in integration_test.go.
 func TestNonStreamingDoesNotStream(t *testing.T) {
-	cm := &chunkedModel{name: "fake-model", chunks: []string{"x", "y"}}
+	cm := &chunkedModel{FakeModel: googleadk.NewFakeModel().WithName("fake-model"), chunks: []string{"x", "y"}}
 
 	var s testsuite.WorkflowTestSuite
 	env, counter := newEnv(t, &s, googleadk.Config{
