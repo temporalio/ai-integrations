@@ -104,8 +104,11 @@ def scope_router(name: str, path: Runnable[Any, Any]) -> Runnable[Any, Any]:
     when the nodes' results come from the cache. Like a workflow-side node,
     a router counts its calls per call of ``name`` with its input (see
     :func:`call_scope`), and per LangGraph task, which tells apart the
-    tasks that ``Send`` makes for one node.
+    tasks that ``Send`` makes for one node. Wraps a router once, however
+    many plugins are built with its graph, so each counts the same keys.
     """
+    if isinstance(path, RunnableCallable) and path in _scoped:
+        return path
 
     async def aroute(value: Any, config: RunnableConfig) -> Any:
         with call_scope(name, (_task_path(config), value)):
@@ -115,11 +118,15 @@ def scope_router(name: str, path: Runnable[Any, Any]) -> Runnable[Any, Any]:
         with call_scope(name, (_task_path(config), value)):
             return path.invoke(value, config)
 
-    return RunnableCallable(
+    scoped = RunnableCallable(
         route, aroute, name=path.get_name(), trace=False, recurse=False
     )
+    _scoped.add(scoped)
+    return scoped
 
 
+# The routers that scope_router() has made.
+_scoped: weakref.WeakSet[RunnableCallable] = weakref.WeakSet()
 # The entrypoint functions that track_invocations() has wrapped.
 _tracked: weakref.WeakSet[RunnableCallable] = weakref.WeakSet()
 

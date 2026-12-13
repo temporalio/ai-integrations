@@ -768,6 +768,65 @@ def test_restored_subgraph_keeps_its_places(
     assert ran == 0
 
 
+def test_parallel_graph_runs_keep_their_results(monkeypatch: pytest.MonkeyPatch):
+    """Parallel runs of one graph get their own results back after continue-as-new.
+
+    An entrypoint runs a graph for two inputs at once, and both runs reach a
+    workflow-side node with the same input, the second input's run first.
+    After continue-as-new the Activities before that node come from the
+    cache, so the first input's run reaches it first. Each run still gets
+    its own result, and no Activity runs.
+    """
+    executed: list[Any] = []
+
+    async def execute_activity(*args: Any, **kwargs: Any) -> ActivityOutput:  # pyright: ignore[reportUnusedParameter]
+        executed.append(args[1].args)
+        index = len(executed)
+        if args[1].args == (1,):
+            await asyncio.sleep(0.01)
+        return ActivityOutput(result=index)
+
+    monkeypatch.setattr(workflow, "info", lambda: SimpleNamespace(run_id="run"))
+    monkeypatch.setattr(workflow, "execute_activity", execute_activity)
+    prepare = wrap_execute_activity(execute_activity, "graph-node:runs.prepare")
+    fetch = wrap_execute_activity(execute_activity, "task:fetch")
+
+    async def prepare_node(state: State) -> dict[str, int]:
+        await prepare(state["value"])
+        return {"value": 0}
+
+    async def fetch_node(state: State) -> dict[str, int]:  # pyright: ignore[reportUnusedParameter]
+        return {"value": await fetch("job-42")}
+
+    runs = StateGraph(State)
+    runs.add_node("prepare", prepare_node)
+    runs.add_node("fetch", wrap_workflow("runs.fetch", fetch_node))
+    runs.add_edge(START, "prepare")
+    runs.add_edge("prepare", "fetch")
+    monkeypatch.setitem(_workflow_graphs, "run", {"runs": runs})
+
+    async def run_both(inputs: list[int]) -> list[int]:
+        app = graph("runs").compile()
+        results = await asyncio.gather(*(app.ainvoke({"value": x}) for x in inputs))
+        return [result["value"] for result in results]
+
+    both: Any = lg_entrypoint()(run_both)
+    for node in both.nodes.values():
+        track_invocations(node.bound)
+
+    async def run() -> tuple[list[int], list[int], int]:
+        _new_run()
+        first = await both.ainvoke([1, 2])
+        _new_run(get_task_cache())
+        before = len(executed)
+        return first, await both.ainvoke([1, 2]), len(executed) - before
+
+    first, again, ran = asyncio.run(run())
+    assert first == [4, 3]
+    assert again == first
+    assert ran == 0
+
+
 async def _wrapped_scope(injected: frozenset[str], **kwargs: Any) -> str:
     """Return the key of a call made in a workflow-side function given ``kwargs``."""
     keys: list[str] = []
@@ -1051,3 +1110,45 @@ def test_router_calls_count_per_task():
     first = asyncio.run(_route_twice([1, 0]))
     assert asyncio.run(_route_twice([0, 1])) == first
     assert first[0] != first[1]
+
+
+def test_router_registered_twice_keeps_its_keys(monkeypatch: pytest.MonkeyPatch):
+    """A graph that two plugins are built with has its router wrapped once.
+
+    Its calls then take the same keys as on a Worker or Replayer that
+    registered the graph once, so after continue-as-new the router's call
+    gets its cached result and no Activity runs.
+    """
+    executed: list[Any] = []
+
+    async def execute_activity(*args: Any, **kwargs: Any) -> ActivityOutput:  # pyright: ignore[reportUnusedParameter]
+        executed.append(args)
+        return ActivityOutput(result="done")
+
+    monkeypatch.setattr(workflow, "info", lambda: SimpleNamespace(run_id="run"))
+    monkeypatch.setattr(workflow, "execute_activity", execute_activity)
+    check = wrap_execute_activity(execute_activity, "task:check")
+
+    async def route(state: State) -> str:
+        await check(state["value"])
+        return END
+
+    def routed() -> StateGraph[Any, Any, Any, Any]:
+        builder = StateGraph(State)
+        builder.add_conditional_edges(START, route, [END])
+        return builder
+
+    once, twice = routed(), routed()
+    LangGraphPlugin(graphs={"routed": once})
+    LangGraphPlugin(graphs={"routed": twice})
+    LangGraphPlugin(graphs={"routed": twice})
+
+    async def run() -> int:
+        _new_run()
+        await once.compile().ainvoke({"value": 1})
+        _new_run(get_task_cache())
+        before = len(executed)
+        await twice.compile().ainvoke({"value": 1})
+        return len(executed) - before
+
+    assert asyncio.run(run()) == 0

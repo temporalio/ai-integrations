@@ -109,6 +109,8 @@ def _counting_run() -> _RunCache | None:
 # The call of a workflow-side node or task that the current code runs in (see
 # call_scope()), or "" outside one.
 _scope: ContextVar[str] = ContextVar("_temporal_task_scope", default="")
+# The checkpoint namespace of the LangGraph task that call runs in, or "".
+_scope_task: ContextVar[str] = ContextVar("_temporal_task_scope_task", default="")
 # The keys that the calls made in that call took, its nested calls' included.
 _taken: ContextVar[list[str] | None] = ContextVar("_temporal_task_taken", default=None)
 # The keys whose places the calls of the current entrypoint invocation gave
@@ -144,7 +146,7 @@ def get_task_cache() -> dict[str, Any]:
     }
 
 
-def occurrence_key(key: str) -> str:
+def occurrence_key(key: str, per_run: bool = True) -> str:
     """Return the cache key for this occurrence of a call in the current run.
 
     Calls are counted per scope (see :func:`call_scope`). The first call with
@@ -158,9 +160,14 @@ def occurrence_key(key: str) -> str:
     :func:`release`). A call made in a graph compiled with
     ``checkpointer=False`` is noted, since LangGraph makes it again when it
     resumes the node, task or entrypoint that ran the graph (see
-    :func:`call_scope`).
+    :func:`call_scope`). A call made in a subgraph run that its node, task
+    or entrypoint started after another also counts per run (see
+    :func:`_subgraph_runs`), unless ``per_run`` is false.
     """
     scope = _scope.get()
+    runs = _subgraph_runs() if per_run else ""
+    if runs:
+        scope = f"{scope}/{runs}"
     base = f"{key}@{scope}" if scope else key
     run = _counting_run()
     if run is None:
@@ -259,9 +266,10 @@ def invocation_scope(
             key = earlier_key
             _reclaim([key])
         else:
-            key = occurrence_key(_scope_key(name, args, {}))
+            key = occurrence_key(_scope_key(name, args, {}), per_run=False)
         scope = sha256(key.encode()).hexdigest()[:16]
     scope_token = _scope.set(scope)
+    task_token = _scope_task.set(task or "")
     _reclaim(restored)
     taken: list[str] = list(restored)
     returned: list[str] = []
@@ -287,6 +295,7 @@ def invocation_scope(
     finally:
         _returned.reset(returned_token)
         _taken.reset(taken_token)
+        _scope_task.reset(task_token)
         _scope.reset(scope_token)
         if outer_taken is not None:
             # The enclosing call has the restored keys from the earlier attempt.
@@ -340,6 +349,7 @@ def call_scope(
             _restart(failed_keys)
     taken: list[str] = list(restored)
     token = _scope.set(scope)
+    task_token = _scope_task.set(task or "")
     taken_token = _taken.set(taken)
     try:
         yield
@@ -356,6 +366,7 @@ def call_scope(
         raise
     finally:
         _taken.reset(taken_token)
+        _scope_task.reset(task_token)
         _scope.reset(token)
         outer = _taken.get()
         if outer is not None:
@@ -371,6 +382,25 @@ def _langgraph_task() -> str | None:
     """
     config = var_child_runnable_config.get() or {}
     return (config.get("metadata") or {}).get("langgraph_checkpoint_ns")
+
+
+def _subgraph_runs() -> str:
+    """Return the numbers of the subgraph runs the current code runs in.
+
+    LangGraph numbers the subgraph runs that one node, task or entrypoint
+    starts, in the order they start, and adds the number of each run after
+    the first to its checkpoint namespace. Only the runs started below the
+    task of the current scope count (see :func:`call_scope`), so parallel
+    runs of one graph keep their calls apart even when they reach the same
+    input in another order after continue-as-new, when the calls before it
+    come from the cache. An entrypoint invoked again keeps its key (see
+    :func:`invocation_scope`), and its calls count from its own task.
+    """
+    namespace = _langgraph_task() or ""
+    outer = _scope_task.get()
+    if outer and namespace.startswith(outer):
+        namespace = namespace[len(outer) :]
+    return ".".join(part for part in namespace.split("|") if part.isdigit())
 
 
 def _retire(keys: list[str]) -> None:
