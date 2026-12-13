@@ -23,6 +23,7 @@ from temporalio.api.enums.v1 import EventType
 from temporalio.api.workflowservice.v1 import ResetWorkflowExecutionRequest
 from temporalio.claude_agent_sdk import (
     ClaudeAgentSDKPlugin,
+    ConnectActivityInput,
     ConnectionHooks,
     Output,
     SubprocessConnector,
@@ -31,6 +32,7 @@ from temporalio.claude_agent_sdk._constants import (
     CLOSE_OPTIONS,
     CONNECT_OPTIONS,
     END_INPUT_OPTIONS,
+    MAX_RECONNECTS_PER_TURN,
     READ_OPTIONS,
     WRITE,
     WRITE_OPTIONS,
@@ -398,6 +400,78 @@ async def test_a_worker_run_returns_once_the_plugin_stopped_claude_code(
 
     assert harness.running() == []
     assert asyncio.all_tasks() - tasks_before == set()
+
+
+@pytest.mark.usefixtures("fast_timeouts")
+async def test_claude_code_failing_on_its_own_after_a_crash_fails_the_workflow(
+    harness: Harness,
+) -> None:
+    """Claude Code's own exit code (here 1, as when a session can't be resumed) isn't retried; a crash is."""
+    pids = harness.root / "cli.pids"
+    harness.set_cli(
+        f'[ "$(wc -l < "{pids}")" -gt 1 ] && '
+        "{ echo 'No conversation found' >&2; exit 1; }\n"
+        f'exec "{CLAUDE}" "$@"'
+    )
+    reached, release = threading.Event(), threading.Event()
+
+    def answer_after_the_crash(_: dict[str, Any]) -> str:
+        reached.set()
+        release.wait(30)
+        return "Hi."
+
+    async def crash_during_the_call() -> None:
+        await until(reached.is_set)
+        harness.kill_processes()
+        release.set()
+
+    crash = asyncio.create_task(crash_during_the_call())
+    with pytest.raises(WorkflowFailureError) as raised:
+        await harness.run({"hello": answer_after_the_crash}, ["hello"], recover=True)
+    await crash
+
+    error = raised.value.cause
+    assert isinstance(error, ActivityError)
+    assert isinstance(error.cause, ApplicationError)
+    assert "exit code: 1" in error.cause.message
+    # The crashed CLI and the one that failed on its own, not one per retry.
+    assert len(harness.cli_pids()) == 2
+
+
+async def test_a_failure_that_keeps_coming_back_reaches_the_caller(
+    harness: Harness,
+) -> None:
+    connects = 0
+
+    class UnavailableConnector:
+        """Starts Claude Code as the default connector does, then fails every prompt with a retryable error."""
+
+        async def connect(self, request: ConnectActivityInput) -> Any:
+            nonlocal connects
+            connects += 1
+            transport = await SubprocessConnector().connect(request)
+            write = transport.write
+
+            async def unavailable(data: str) -> None:
+                lines = [json.loads(line) for line in data.splitlines() if line]
+                if any(line.get("type") == "user" for line in lines):
+                    raise ApplicationError("The sandbox answered 503")
+                await write(data)
+
+            setattr(transport, "write", unavailable)
+            return transport
+
+    harness.plugin = ClaudeAgentSDKPlugin(connector=UnavailableConnector())
+
+    with pytest.raises(WorkflowFailureError) as raised:
+        await harness.run({}, ["one"], recover=True)
+
+    error = raised.value.cause
+    assert isinstance(error, ActivityError)
+    assert isinstance(error.cause, ApplicationError)
+    assert error.cause.message == "The sandbox answered 503"
+    # The first connection and one per reconnect the turn allows, not forever.
+    assert connects == 1 + MAX_RECONNECTS_PER_TURN
 
 
 async def test_a_cli_that_cannot_run_fails_the_workflow(harness: Harness) -> None:

@@ -6,7 +6,7 @@ import asyncio
 import logging
 from typing import Any
 
-from claude_agent_sdk import Transport
+from claude_agent_sdk import ProcessError, Transport
 
 from temporalio import activity
 from temporalio.claude_agent_sdk._constants import (
@@ -135,6 +135,8 @@ class _ClaudeCodeConnection:
         self._query_context: Any = None
         self._input_ended = False
         self._closing = False
+        # Set when Claude Code exits with its own failure; a new connection would repeat it.
+        self._exit_failure: str | None = None
 
     async def connect(self, request: ConnectActivityInput) -> None:
         """Start Claude Code for the reservation."""
@@ -143,9 +145,22 @@ class _ClaudeCodeConnection:
 
     async def write(self, request: WriteActivityInput) -> None:
         """Write to Claude Code's stdin."""
+        self._raise_exit_failure()
         transport = self._running_transport()
         self._query_context = request.query_context
-        await transport.write(request.text)
+        try:
+            await transport.write(request.text)
+        except Exception:
+            # Writing can see Claude Code's exit before reading does.
+            self._raise_exit_failure()
+            raise
+
+    def _raise_exit_failure(self) -> None:
+        """Fail without retries if Claude Code exited with its own failure."""
+        if self._exit_failure is not None:
+            raise ApplicationError(
+                self._exit_failure, type="ProcessError", non_retryable=True
+            )
 
     async def end_input(self) -> None:
         """Close Claude Code's stdin."""
@@ -174,6 +189,19 @@ class _ClaudeCodeConnection:
                     self._connection_hooks.on_message(message, self._query_context)
                 )
                 await handle.signal(request.signal_name, [message])
+        except ProcessError as error:
+            if self._closing:
+                return
+
+            # An exit code below 128 is Claude Code's own failure, such as a flag
+            # it rejects or a session it can't resume, which a new connection
+            # would repeat. A signal, from a crash or a kill, stays retryable:
+            # a negative code, or 128 plus the signal when Claude Code catches
+            # it (143 for SIGTERM).
+            if error.exit_code is not None and 0 < error.exit_code < 128:
+                self._exit_failure = str(error)
+                self._raise_exit_failure()
+            raise
         except Exception:
             if self._closing:
                 return
