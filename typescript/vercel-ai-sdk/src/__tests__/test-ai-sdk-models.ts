@@ -4,6 +4,7 @@ import type {
   ImageModelV4,
   LanguageModelV4,
   LanguageModelV4CallOptions,
+  LanguageModelV4Citation,
   LanguageModelV4GenerateResult,
   LanguageModelV4StreamPart,
   LanguageModelV4StreamResult,
@@ -155,8 +156,11 @@ class StreamingTestProvider implements ProviderV4 {
   }
 }
 
-test('Streaming text, reasoning, finish and response metadata survive activity execution and workflow replay', async (t) => {
+test('Streaming text, citations, reasoning, finish and response metadata survive activity execution and workflow replay', async (t) => {
   const providerMetadata = { test: { source: 'delta' } };
+  const citations: LanguageModelV4Citation[] = [
+    { source: { type: 'source', sourceType: 'url', id: 'source-1', url: 'https://example.com/' }, citedText: 'hello' },
+  ];
   const reasoningMetadata = { test: { signature: 'signed' } };
   const finishMetadata = { test: { cachedTokens: 7 } };
   const responseMetadata = { id: 'response-1', modelId: 'test-model', timestamp: new Date('2026-01-01T00:00:00Z') };
@@ -165,7 +169,7 @@ test('Streaming text, reasoning, finish and response metadata survive activity e
     { type: 'response-metadata', ...responseMetadata },
     { type: 'text-start', id: 'provider-part' },
     { type: 'text-delta', id: 'provider-part', delta: 'hello', providerMetadata },
-    { type: 'text-end', id: 'provider-part' },
+    { type: 'text-end', id: 'provider-part', citations },
     { type: 'reasoning-start', id: 'provider-reasoning' },
     { type: 'reasoning-delta', id: 'provider-reasoning', delta: 'thinking' },
     { type: 'reasoning-delta', id: 'provider-reasoning', delta: '', providerMetadata: reasoningMetadata },
@@ -185,7 +189,7 @@ test('Streaming text, reasoning, finish and response metadata survive activity e
       { type: 'response-metadata', ...responseMetadata, timestamp: responseMetadata.timestamp.toISOString() },
       { type: 'text-start', id: 'part-0', providerMetadata },
       { type: 'text-delta', id: 'part-0', delta: 'hello' },
-      { type: 'text-end', id: 'part-0' },
+      { type: 'text-end', id: 'part-0', citations },
       { type: 'reasoning-start', id: 'part-1', providerMetadata: reasoningMetadata },
       { type: 'reasoning-delta', id: 'part-1', delta: 'thinking' },
       { type: 'reasoning-end', id: 'part-1' },
