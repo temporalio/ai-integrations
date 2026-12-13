@@ -1249,13 +1249,10 @@ The plugin may submit a new response when a response ends without an answer (`fa
 call's `retry_policy` and `schedule_to_close_timeout` decide whether and when a new response
 starts.
 
-A response that fails with `context_length_exceeded` or `invalid_prompt` fails the call without a
-new response, as without background mode.
-
-**Warning:** Temporal can terminate a workflow with a call whose responses keep failing, with the
-default `retry_policy` and no `schedule_to_close_timeout`. Unlike a retry without background mode,
-each new response records the model call's input twice more in the workflow history, until the
-history reaches Temporal's size limit. To bound new responses, set `maximum_attempts` in
+**Warning:** With the default `retry_policy` and no `schedule_to_close_timeout`, Temporal can
+terminate a workflow due to a call whose responses keep failing. Unlike a retry without background
+mode, each new response records the model call's input twice more in the workflow history, which
+grows until it reaches Temporal's size limit. To bound new responses, set `maximum_attempts` in
 `retry_policy` or set `schedule_to_close_timeout`.
 
 ### Supported Calls
