@@ -1,9 +1,11 @@
 import asyncio
+from base64 import b64decode
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from threading import Event
 from typing import Any
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -18,8 +20,10 @@ from langgraph.graph import START, StateGraph  # pyright: ignore[reportMissingTy
 from typing_extensions import TypedDict
 
 from temporalio import workflow
+from temporalio.api.common.v1 import Payload
 from temporalio.client import Client
 from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
+from temporalio.converter import PayloadConverter
 from temporalio.langgraph import LangGraphPlugin, TopicPublisher, graph
 from temporalio.langgraph._activity import ActivityInput, wrap_activity
 from temporalio.worker import Replayer, Worker
@@ -223,8 +227,7 @@ async def test_callback_factory_attaches_to_sync_node_config(
     events: list[dict[str, Any]] = []
     started, finished = asyncio.Event(), asyncio.Event()
     release_model = Event()
-    closed = False
-    late: list[str] = []
+    draining, release_drain = asyncio.Event(), asyncio.Event()
 
     class BlockingModel(FakeListChatModel):
         def _stream(self, *args: Any, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
@@ -232,25 +235,21 @@ async def test_callback_factory_attaches_to_sync_node_config(
             assert release_model.wait(5)
             yield from super()._stream(*args, **kwargs)
 
-    class Topic:
-        def publish(self, event: dict[str, Any]) -> None:
-            assert asyncio.get_running_loop() is loop
-            events.append(event)
-            if closed:
-                late.append(event["event"])
+    async def signal(name: str, batch: Any) -> None:
+        assert asyncio.get_running_loop() is loop
+        assert name == "__temporal_workflow_stream_publish"
+        for entry in batch.items:
+            payload = Payload.FromString(b64decode(entry.data))
+            events.append(PayloadConverter.default.from_payload(payload))
+        if cancelled:
+            draining.set()
+            await release_drain.wait()
 
-    class Stream:
-        def topic(self, name: str) -> Topic:
-            assert name == "events"
-            return Topic()
+    handle = Mock(id="sync-model")
+    handle.signal = signal
 
-    @asynccontextmanager
-    async def open_stream(**_: Any) -> AsyncGenerator[Stream, None]:
-        nonlocal closed
-        try:
-            yield Stream()
-        finally:
-            closed = True
+    def open_stream(**kwargs: Any) -> WorkflowStreamClient:
+        return WorkflowStreamClient(handle, **kwargs)
 
     monkeypatch.setattr(WorkflowStreamClient, "from_within_activity", open_stream)
 
@@ -269,20 +268,23 @@ async def test_callback_factory_attaches_to_sync_node_config(
         finally:
             loop.call_soon_threadsafe(finished.set)
 
-    wrapped = wrap_activity(node, callbacks=[factory])
+    wrapped = wrap_activity(
+        node, callbacks=[factory], streaming_batch_interval=timedelta(days=1)
+    )
     input = ActivityInput(args=(), kwargs={"config": {}}, langgraph_config={})
     if cancelled:
         task = asyncio.ensure_future(wrapped(input))
         try:
             await asyncio.wait_for(started.wait(), 5)
             task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert closed
+            await asyncio.wait_for(draining.wait(), 5)
+            release_model.set()
+            await asyncio.wait_for(finished.wait(), 5)
         finally:
             release_model.set()
-        await asyncio.wait_for(finished.wait(), 5)
-        assert late == []
+            release_drain.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
         assert [item["event"] for item in events] == ["model_start"]
         return
 

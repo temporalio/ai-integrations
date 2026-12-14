@@ -26,7 +26,6 @@ from pydantic import BaseModel
 from typing_extensions import is_typeddict
 
 from temporalio import activity, workflow
-from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.converter import PayloadConverter
 from temporalio.exceptions import ApplicationError
 from temporalio.langgraph._callbacks import CallbackFactory, activity_callbacks
@@ -410,13 +409,11 @@ def wrap_activity(
             if handlers and "config" in kwargs:
                 kwargs["config"] = {**kwargs["config"], "callbacks": handlers}
 
-            async def invoke() -> Any:
-                if iscoroutinefunction(func):
-                    return await func(*args, **kwargs)
-                return await asyncio.to_thread(func, *args, **kwargs)
-
             try:
-                result = await invoke()
+                if iscoroutinefunction(func):
+                    result = await func(*args, **kwargs)
+                else:
+                    result = await asyncio.to_thread(func, *args, **kwargs)
                 # A top-level Command keeps its own field for older Workflows.
                 output = (
                     {"langgraph_command": _command_to_payload(result)}
@@ -431,18 +428,18 @@ def wrap_activity(
 
         if streaming_topic is None and not callbacks:
             return await run(stream_writer=None)
-        async with WorkflowStreamClient.from_within_activity(
-            batch_interval=streaming_batch_interval,
-        ) as client:
-            with activity_callbacks(client, callbacks) as handlers:
-                return await run(
-                    stream_writer=(
-                        client.topic(streaming_topic).publish
-                        if streaming_topic is not None
-                        else None
-                    ),
-                    handlers=handlers,
-                )
+        async with activity_callbacks(callbacks, streaming_batch_interval) as (
+            client,
+            handlers,
+        ):
+            return await run(
+                stream_writer=(
+                    client.topic(streaming_topic).publish
+                    if streaming_topic is not None
+                    else None
+                ),
+                handlers=handlers,
+            )
 
     return wrapper
 

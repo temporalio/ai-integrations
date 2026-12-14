@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Generator, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import timedelta
 from threading import get_ident
 from typing import Any, TypeVar
 from uuid import UUID
@@ -64,8 +65,6 @@ class _TopicHandler(BaseCallbackHandler):
             self._topic.publish(item)
 
     def close(self) -> None:
-        # A cancelled Activity can return before its synchronous node exits.
-        # Do not publish queued or later callbacks into the closed client.
         self._active = False
 
     def on_chat_model_start(
@@ -125,15 +124,20 @@ class _TopicHandler(BaseCallbackHandler):
             self._publish("tool_error", name)
 
 
-@contextmanager
-def activity_callbacks(
-    stream: WorkflowStreamClient, factories: Sequence[CallbackFactory]
-) -> Generator[list[BaseCallbackHandler], None, None]:
-    """Limit built-in publishers to the lifetime of the Activity stream."""
-    handlers = [factory(stream) for factory in factories]
-    try:
-        yield handlers
-    finally:
-        for handler in handlers:
-            if isinstance(handler, _TopicHandler):
-                handler.close()
+@asynccontextmanager
+async def activity_callbacks(
+    factories: Sequence[CallbackFactory], batch_interval: timedelta
+) -> AsyncGenerator[tuple[WorkflowStreamClient, list[BaseCallbackHandler]], None]:
+    """Open an Activity stream and create its callback handlers."""
+    async with WorkflowStreamClient.from_within_activity(
+        batch_interval=batch_interval
+    ) as stream:
+        handlers = [factory(stream) for factory in factories]
+        try:
+            yield stream, handlers
+        finally:
+            # Cancellation can leave a synchronous call running while the SDK
+            # drains its final batches. Stop accepting built-in events first.
+            for handler in handlers:
+                if isinstance(handler, _TopicHandler):
+                    handler.close()

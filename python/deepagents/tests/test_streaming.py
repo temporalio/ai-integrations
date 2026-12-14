@@ -14,7 +14,7 @@ from temporalio.testing import WorkflowEnvironment
 pytest.importorskip("langchain_core")
 
 from temporalio import workflow  # noqa: E402
-from temporalio.worker import Replayer, Worker  # noqa: E402
+from temporalio.worker import Worker  # noqa: E402
 from tests.helpers.deepagents import count_scheduled_activities  # noqa: E402
 
 with workflow.unsafe.imports_passed_through():
@@ -73,8 +73,8 @@ async def test_stream_chunks_published(env: WorkflowEnvironment) -> None:
 
 @pytest.mark.asyncio
 async def test_batch_interval_coalesces(env: WorkflowEnvironment) -> None:
-    # A custom batch interval is threaded into the streaming activity that
-    # coalesces chunks; streaming still returns the aggregated message.
+    # A custom batch interval configures event delivery from the model
+    # Activity. The model still returns the completed response.
     plugin = DeepAgentsPlugin(
         model_provider=mock_model_provider(["Batched."]),
         callbacks=[TopicPublisher("da-batch-topic")],
@@ -99,37 +99,3 @@ async def test_batch_interval_coalesces(env: WorkflowEnvironment) -> None:
     assert "Batched." in out
     counts = await count_scheduled_activities(handle)
     assert counts[INVOKE_MODEL] == 1, counts
-
-
-@pytest.mark.asyncio
-async def test_legacy_stream_dispatch_and_payload_replay(
-    env: WorkflowEnvironment,
-) -> None:
-    plugin = DeepAgentsPlugin(
-        model_provider=mock_model_provider(["Legacy reply."]),
-        streaming_topic="legacy-chunks",
-    )
-    queue = str(uuid.uuid4())
-    async with Worker(
-        env.client, task_queue=queue, workflows=[StreamWorkflow], plugins=[plugin]
-    ):
-        handle = await env.client.start_workflow(
-            StreamWorkflow.run, "stream", id=str(uuid.uuid4()), task_queue=queue
-        )
-        assert await handle.result() == "Legacy reply."
-        stream = WorkflowStreamClient.create(env.client, handle.id)
-        from langchain_core.load import load
-
-        chunks = [
-            load(item.data, allowed_objects="messages")
-            async for item in stream.subscribe("legacy-chunks")
-        ]
-        assert "".join(chunk.text for chunk in chunks) == "Legacy reply."
-        history = await handle.fetch_history()
-
-    counts = await count_scheduled_activities(handle)
-    assert counts["deepagents.invoke_model_streaming"] == 1
-    assert counts[INVOKE_MODEL] == 0
-    await Replayer(workflows=[StreamWorkflow], plugins=[plugin]).replay_workflow(
-        history
-    )

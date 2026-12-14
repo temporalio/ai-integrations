@@ -44,7 +44,6 @@ if TYPE_CHECKING:
 # Activity type names. The workflow dispatches by these strings, so the
 # in-workflow model / tool stubs never import the activity class itself.
 INVOKE_MODEL = "deepagents.invoke_model"
-INVOKE_MODEL_STREAMING = "deepagents.invoke_model_streaming"
 INVOKE_TOOL = "deepagents.invoke_tool"
 BACKEND_OP = "deepagents.backend_op"
 GET_MODEL_PROFILE = "deepagents.get_model_profile"
@@ -74,7 +73,6 @@ class ModelActivityInput:
     bind_kwargs: dict[str, Any] = dataclasses.field(default_factory=dict)
     config: dict[str, Any] = dataclasses.field(default_factory=dict)
     """A stripped ``RunnableConfig`` (see :func:`_serde.strip_runnable_config`)."""
-    streaming_topic: str | None = None
 
 
 @dataclasses.dataclass
@@ -385,16 +383,14 @@ class DeepAgentActivities:
 
         from langchain_core.runnables.config import merge_configs
 
-        from temporalio.contrib.workflow_streams import WorkflowStreamClient
         from temporalio.deepagents._callbacks import activity_callbacks
 
-        async with WorkflowStreamClient.from_within_activity(
-            batch_interval=self._streaming_batch_interval,
-        ) as stream:
-            with activity_callbacks(stream, self._callbacks) as handlers:
-                return await runnable.ainvoke(
-                    value, config=merge_configs(config, {"callbacks": handlers})
-                )
+        async with activity_callbacks(
+            self._callbacks, self._streaming_batch_interval
+        ) as (_, handlers):
+            return await runnable.ainvoke(
+                value, config=merge_configs(config, {"callbacks": handlers})
+            )
 
     @activity.defn(name=GET_MODEL_PROFILE)
     async def get_model_profile(self, model_name: str) -> dict[str, Any] | None:
@@ -423,46 +419,6 @@ class DeepAgentActivities:
                 raise translated from exc
             raise
         return ModelActivityOutput(message=_serde.dump_object(message))
-
-    @activity.defn(name=INVOKE_MODEL_STREAMING)
-    @_auto_heartbeater
-    async def invoke_model_streaming(
-        self, input: ModelActivityInput
-    ) -> ModelActivityOutput:
-        """Keep the released streaming Activity and payloads for old executions."""
-        from temporalio.contrib.workflow_streams import WorkflowStreamClient
-
-        messages = _serde.load_messages(input.messages)
-        config = _serde.rebuild_runnable_config(input.config)
-        model = self._build_bound_model(input)
-
-        final: Any = None
-        try:
-            async with WorkflowStreamClient.from_within_activity(
-                batch_interval=self._streaming_batch_interval
-            ) as client:
-                topic = (
-                    client.topic(input.streaming_topic)
-                    if input.streaming_topic
-                    else None
-                )
-                async for chunk in model.astream(messages, config=config):
-                    if topic is not None:
-                        topic.publish(_serde.dump_object(chunk))
-                    final = chunk if final is None else final + chunk
-        except Exception as exc:
-            overflow = _context_overflow_error(exc)
-            if overflow is not None:
-                raise overflow from exc
-            translated = _translate_api_error(exc)
-            if translated is not None:
-                activity.logger.warning(
-                    "Streaming model call failed with an HTTP status error",
-                    exc_info=True,
-                )
-                raise translated from exc
-            raise
-        return ModelActivityOutput(message=_serde.dump_object(final))
 
     @activity.defn(name=INVOKE_TOOL)
     @_auto_heartbeater

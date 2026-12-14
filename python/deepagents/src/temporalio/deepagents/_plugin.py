@@ -87,9 +87,6 @@ class DeepAgentsPlugin(SimplePlugin):
             workflow supplies no argument.
             Configure the same names on every worker polling backend activities;
             credentials and connections belong in these factories.
-        streaming_topic: Legacy topic for ``astream()`` executions. Keep the
-            original setting when continuing or replaying those executions.
-            New configurations should use ``callbacks``.
         callbacks: Worker-side factories called with a WorkflowStreamClient
             for each model and tool Activity. Use TopicPublisher for live events.
         streaming_batch_interval: How long the Activity stream client batches
@@ -110,7 +107,6 @@ class DeepAgentsPlugin(SimplePlugin):
         model_activity_options: Any = None,
         tool_activity_options: Any = None,
         backends: Mapping[str, Callable[..., Any]] | None = None,
-        streaming_topic: str | None = None,
         callbacks: Sequence[CallbackFactory] = (),
         streaming_batch_interval: timedelta = timedelta(milliseconds=100),
         passthrough_modules: Sequence[str] | None = None,
@@ -143,10 +139,7 @@ class DeepAgentsPlugin(SimplePlugin):
         # dispatch path by ``_tools._resolve_tool_options(...)`` — which
         # ``tool_as_activity`` calls to compute each tool activity's timeout/retry
         # when the caller does not override ``activity_options``.
-        _serde.set_settings(
-            model_activity_options=model_activity_options,
-            streaming_topic=streaming_topic,
-        )
+        _serde.set_settings(model_activity_options=model_activity_options)
         # wired-via-composition: consumed on the tool dispatch path in _tools.py
         # (_resolve_tool_options), renamed to ``options`` at the callsite.
         _tools.set_tool_defaults(self._tool_activity_options)
@@ -157,7 +150,6 @@ class DeepAgentsPlugin(SimplePlugin):
         self._backends = dict(backends or {})
         self._streaming_batch_interval = streaming_batch_interval
         self._callbacks = tuple(callbacks)
-        self._streaming_topic = streaming_topic
 
         # The activities that carry the nondeterministic work. model_provider and
         # the batch interval are captured here so API keys never enter an input.
@@ -170,7 +162,6 @@ class DeepAgentsPlugin(SimplePlugin):
         # Kept apart from the public ``activities`` setting, which callers may change.
         self._builtin_activities = (
             self._activities.invoke_model,
-            self._activities.invoke_model_streaming,
             self._activities.invoke_tool,
             self._activities.backend_op,
             self._activities.get_model_profile,
@@ -332,15 +323,15 @@ class DeepAgentsPlugin(SimplePlugin):
             "name, so it can serve several models, and backends= takes every "
             "factory. To run another instance, build its Worker from a Client "
             "without DeepAgentsPlugin, on its own task queue; in one process, "
-            "model_activity_options, tool_activity_options and streaming_topic "
-            "still come from the instance built last."
+            "model_activity_options and tool_activity_options still come from "
+            "the instance built last."
         )
 
     def _differences(self, other: DeepAgentsPlugin) -> list[str]:
         """The inputs of ``other``'s activities that differ from this instance's.
 
         ``model_provider`` and each backend factory must be the same object;
-        ``callbacks``, ``streaming_topic`` and ``streaming_batch_interval`` must be equal.
+        ``callbacks`` and ``streaming_batch_interval`` must be equal.
         """
         same_backends = self._backends.keys() == other._backends.keys() and all(
             _same_callable(factory, other._backends[name])
@@ -352,7 +343,6 @@ class DeepAgentsPlugin(SimplePlugin):
             ),
             "backends": same_backends,
             "callbacks": self._callbacks == other._callbacks,
-            "streaming_topic": self._streaming_topic == other._streaming_topic,
             "streaming_batch_interval": (
                 self._streaming_batch_interval == other._streaming_batch_interval
             ),

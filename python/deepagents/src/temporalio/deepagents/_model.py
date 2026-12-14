@@ -16,7 +16,7 @@ Two ways to get one:
   ``create_deep_agent`` so a bare ``model="anthropic:..."`` string is wrapped
   automatically (see :func:`install_model_patch`).
 
-Worker-wide dispatch defaults (activity options, streaming topic) live in
+Worker-wide dispatch defaults (activity options) live in
 :class:`temporalio.deepagents._serde.Settings`, a module global set by
 the plugin. They live in ``_serde`` (not here) so the plugin can configure them
 without importing this module — which would drag LangChain into plugin
@@ -27,7 +27,7 @@ passes through, so the object the workflow reads is the same one the plugin set.
 from __future__ import annotations
 
 import importlib
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from datetime import timedelta
 from typing import Any
@@ -43,8 +43,8 @@ with workflow.unsafe.imports_passed_through():
     )
     from langchain_core.exceptions import ContextOverflowError
     from langchain_core.language_models import BaseChatModel, LanguageModelInput
-    from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
-    from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+    from langchain_core.messages import AIMessage, BaseMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
     from langchain_core.runnables import RunnableConfig
     from langchain_core.runnables.config import ensure_config
 
@@ -54,18 +54,6 @@ with workflow.unsafe.imports_passed_through():
 _model_config: ContextVar[dict[str, Any] | None] = ContextVar(
     "_temporal_deepagents_model_config", default=None
 )
-
-
-def _as_message_chunk(message: Any) -> Any:
-    """Re-shape a finished ``AIMessage`` as the ``AIMessageChunk`` a stream yields."""
-    return AIMessageChunk(
-        content=getattr(message, "content", ""),
-        additional_kwargs=getattr(message, "additional_kwargs", {}) or {},
-        response_metadata=getattr(message, "response_metadata", {}) or {},
-        id=getattr(message, "id", None),
-        tool_calls=getattr(message, "tool_calls", []) or [],
-        usage_metadata=getattr(message, "usage_metadata", None),
-    )
 
 
 # Patch id for rebuilding ContextOverflowError from a failed model Activity.
@@ -190,35 +178,6 @@ class TemporalModel(BaseChatModel):
         finally:
             _model_config.reset(token)
 
-    async def astream(
-        self,
-        input: LanguageModelInput,
-        config: RunnableConfig | None = None,
-        *,
-        stop: list[str] | None = None,
-        **kwargs: Any,
-    ) -> AsyncIterator[AIMessageChunk]:
-        """Forward portable configuration without leaking it across yielded chunks."""
-        portable = _serde.strip_runnable_config(ensure_config(config))
-        stream = super().astream(input, config, stop=stop, **kwargs)
-        try:
-            while True:
-                token = _model_config.set(portable)
-                try:
-                    chunk = await anext(stream)
-                except StopAsyncIteration:
-                    break
-                finally:
-                    _model_config.reset(token)
-                yield chunk
-        finally:
-            token = _model_config.set(portable)
-            try:
-                if close := getattr(stream, "aclose", None):
-                    await close()
-            finally:
-                _model_config.reset(token)
-
     def bind_tools(
         self,
         tools: Sequence[Any],
@@ -249,8 +208,6 @@ class TemporalModel(BaseChatModel):
     def _build_input(
         self,
         messages: Sequence[BaseMessage],
-        *,
-        streaming_topic: str | None = None,
         **kwargs: Any,
     ) -> _activity.ModelActivityInput:
         tools = kwargs.get("tools") or []
@@ -273,7 +230,6 @@ class TemporalModel(BaseChatModel):
             config=_serde.strip_runnable_config(
                 kwargs.get("config") or _model_config.get() or {}
             ),
-            streaming_topic=streaming_topic,
         )
 
     def _generate(
@@ -306,39 +262,6 @@ class TemporalModel(BaseChatModel):
         )
         message = _serde.load_object(output.message)
         return ChatResult(generations=[ChatGeneration(message=message)])
-
-    async def _astream(
-        self,
-        messages: list[BaseMessage],
-        stop: list[str] | None = None,
-        run_manager: AsyncCallbackManagerForLLMRun | None = None,
-        **kwargs: Any,
-    ) -> AsyncIterator[ChatGenerationChunk]:
-        # Keep the released Activity dispatch for Workers and Replayers that
-        # use the legacy topic. New configurations publish from invoke_model.
-        if topic := _serde.get_settings().streaming_topic:
-            output = await _call_model(
-                _activity.INVOKE_MODEL_STREAMING,
-                self._build_input(messages, streaming_topic=topic, stop=stop, **kwargs),
-                summary=f"invoke_model_streaming[{self.model}]",
-                **_resolve_activity_options(self.model, self.activity_options),
-            )
-            message = _serde.load_object(output.message)
-        else:
-            result = await self._agenerate(messages, stop, run_manager, **kwargs)
-            message = result.generations[0].message
-        yield ChatGenerationChunk(message=_as_message_chunk(message))
-
-    def _stream(
-        self,
-        messages: list[BaseMessage],
-        stop: list[str] | None = None,
-        run_manager: CallbackManagerForLLMRun | None = None,
-        **kwargs: Any,
-    ) -> Iterator[ChatGenerationChunk]:
-        raise NotImplementedError(
-            "TemporalModel streaming is async-only; use `agent.astream(...)`."
-        )
 
 
 # ---------------------------------------------------------------------------

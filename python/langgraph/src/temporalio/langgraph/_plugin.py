@@ -25,7 +25,7 @@ from temporalio.langgraph._activity import (
     wrap_activity,
     wrap_execute_activity,
 )
-from temporalio.langgraph._callbacks import CallbackFactory, TopicPublisher
+from temporalio.langgraph._callbacks import CallbackFactory
 from temporalio.langgraph._entrypoint import (
     validate_entrypoint_checkpointers,
     workflow_entrypoint,
@@ -460,9 +460,6 @@ class LangGraphPlugin(SimplePlugin):
             graphs or {},
             entrypoints or {},
             streaming_topic=streaming_topic,
-            streaming_callbacks=any(
-                isinstance(factory, TopicPublisher) for factory in self._callbacks
-            ),
         )
         super().__init__(
             "langchain.LangGraphPlugin",

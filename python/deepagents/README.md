@@ -561,13 +561,13 @@ To customize event handling, supply a callable that takes the Activity's
 `WorkflowStreamClient` and returns a LangChain callback handler. The callable
 and handler live on the Worker.
 
-**Migration from `streaming_topic`:** keep the original `streaming_topic`
-configuration on Workers and Replayers for executions that have scheduled
-`deepagents.invoke_model_streaming`. It still publishes serialized
-`AIMessageChunk` objects and replays those histories. For new executions,
-configure `callbacks=[TopicPublisher(...)]` without `streaming_topic` and
-update subscribers to read event dictionaries. Run the new Worker in a separate
-process with its own task queue while older executions drain.
+**Breaking change for users of `streaming_topic`:** replace that option with
+`callbacks=[TopicPublisher(...)]`, and update subscribers to read event
+dictionaries instead of serialized `AIMessageChunk` objects. The
+`deepagents.invoke_model_streaming` Activity has been removed. A Workflow
+history that scheduled it cannot replay on the new Workers. Before upgrading,
+let those executions finish on the previous plugin version or keep them pinned
+there with Worker Versioning. Use the previous version to replay those histories.
 
 ## Continue-as-new: what carries and what does not
 
@@ -848,15 +848,15 @@ worker is unaffected, and the original function is restored when the worker
 stops. If you would rather be explicit, use `create_temporal_deep_agent` or
 pass `TemporalModel("provider:name")` yourself.
 
-Each plugin instance registers five Activities: `deepagents.invoke_model`,
-`deepagents.invoke_model_streaming`, `deepagents.invoke_tool`,
-`deepagents.backend_op` and `deepagents.get_model_profile`. Use one
+Each plugin instance registers four Activities: `deepagents.invoke_model`,
+`deepagents.invoke_tool`, `deepagents.backend_op` and
+`deepagents.get_model_profile`. Use one
 `DeepAgentsPlugin` per Worker: one
 `model_provider` receives every model name, so it can serve several models, and
 `backends` takes every factory. The same instance on both the Client and the
 Worker works. So do one instance on the Client and one on the Worker built with
-the same `model_provider` and `backends` factories (the same objects) and the
-same `streaming_batch_interval`; two default instances match. Any other second
+the same `model_provider` and `backends` factories (the same objects), and
+matching `callbacks` and `streaming_batch_interval`; two default instances match. Any other second
 instance fails at Worker start with a `ValueError` that names
 `DeepAgentsPlugin`. With one instance on each side, the Worker instance does
 not add an Activity whose name is already
