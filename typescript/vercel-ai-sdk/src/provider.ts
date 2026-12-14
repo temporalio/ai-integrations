@@ -35,7 +35,7 @@ function abortReason(signal: AbortSignal): unknown {
 //
 // Not an `async` function. A call that cancels nothing must resume the Workflow at the
 // same point as a direct Activity call, or its commands can change order on replay.
-function runAbortable<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+export function runAbortable<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
   if (signal === undefined) return fn();
   return cancelOnAbort(signal, fn);
 }
