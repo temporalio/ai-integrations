@@ -44,6 +44,41 @@ def _filter_serializable(state: dict[str, Any]) -> dict[str, Any]:
     return clean
 
 
+# Before each tool call, Strands' tool executor writes the agent, its model, the
+# agent's messages, its system prompt and a tool config into invocation_state,
+# for backwards compatibility. That dict lives for the whole invocation and
+# every later model call gets it, but the model already gets the same messages,
+# system prompt and tool specs as stream() arguments. Sending these copies would
+# record the conversation twice in every later model activity input.
+_TOOL_EXECUTOR_KEYS = ("messages", "system_prompt", "tool_config")
+
+
+def _activity_invocation_state(state: dict[str, Any] | None) -> dict[str, Any]:
+    """Return the copy of ``state`` that a model activity input carries.
+
+    The live dict is never changed: tools and hooks in the workflow keep seeing
+    every key. In a workflow, only the tool executor writes a ``TemporalModel``
+    under ``"model"``: a ``TemporalAgent``'s model is always one. The executor
+    writes it in the same update as its copies of the conversation, so once it
+    is there those names hold the executor's values (it overwrote any caller
+    value with the same name) and are left out. Before any tool call, a
+    caller's value under one of those names is sent as before, even next to
+    another kind of model under ``"model"``. The check reads the value's type
+    with ``type()``, which runs none of the value's code, and does not compare
+    with the current agent's model, because agents in a Swarm or Graph share
+    one invocation_state and another agent's tool call leaves that agent's
+    copies behind. The model stays in the dict, so a dict reused by a later
+    invocation, or copied by middleware, keeps leaving the copies out.
+    """
+    if not state:
+        return {}
+    if type(state.get("model")) is TemporalModel:
+        state = {
+            key: value for key, value in state.items() if key not in _TOOL_EXECUTOR_KEYS
+        }
+    return _filter_serializable(state)
+
+
 class TemporalModel(Model):
     """A Strands ``Model`` that runs ``stream()`` as a Temporal activity.
 
@@ -179,7 +214,7 @@ class TemporalModel(Model):
         **kwargs: Any,
     ) -> AsyncIterable[StreamEvent]:
         """Run the model via the registered Temporal activity and yield events."""
-        clean_state = _filter_serializable(invocation_state) if invocation_state else {}
+        clean_state = _activity_invocation_state(invocation_state)
         # A stateful model gets a copy of the agent's model state and returns the
         # updated state, through activity types that only workers with stateful
         # support register.

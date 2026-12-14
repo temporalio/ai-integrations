@@ -88,7 +88,7 @@ DOTNET_SHARED_IMPORT_PATH = "$(MSBuildThisFileDirectory)../_shared/dotnet.props"
 DOTNET_SHARED_IMPORT = f'<Project>\n  <Import Project="{DOTNET_SHARED_IMPORT_PATH}" />\n'
 # Keep equal to dotnet/_shared/dotnet.props and the SDK channel the plugins' global.json pins (the newest
 # listed runtime; the floor is the oldest).
-DOTNET_ANALYSIS_LEVEL = "10.0"
+DOTNET_ANALYSIS_LEVEL = "11.0"
 DOTNET_REPOSITORY_TREE = "https://github.com/temporalio/ai-integrations/tree/main"
 # MSBuild composes every project from these files along the directory chain: a nearer Directory.Build.props
 # replaces the plugin-root one (and its shared import), Directory.Build.targets is evaluated after the csproj

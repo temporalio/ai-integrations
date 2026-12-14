@@ -71,9 +71,13 @@ public sealed class TemporalAgent : AIAgent
         ValidateStateKeys();
         if (Options.ChatHistoryProvider is not null and not InMemoryChatHistoryProvider && Workflow.InWorkflow)
         {
-            Workflow.Logger.LogWarning(
-                "TemporalAgent is using {Provider} as its chat history provider. It runs inside the Workflow and persists next to Event History, which already holds the conversation; InMemoryChatHistoryProvider is the default for that reason.",
-                Options.ChatHistoryProvider.GetType().Name);
+            var logger = Workflow.Logger;
+            if (logger.IsEnabled(LogLevel.Warning))
+            {
+                logger.LogWarning(
+                    "TemporalAgent is using {Provider} as its chat history provider. It runs inside the Workflow and persists next to Event History, which already holds the conversation; InMemoryChatHistoryProvider is the default for that reason.",
+                    Options.ChatHistoryProvider.GetType().Name);
+            }
         }
     }
 

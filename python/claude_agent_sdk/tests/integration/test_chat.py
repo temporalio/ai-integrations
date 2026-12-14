@@ -305,6 +305,10 @@ async def test_losing_claude_code_during_a_model_call_repeats_the_turn(
     await crash
 
     assert results(messages) == [["Hi."]]
+    if sig == signal.SIGTERM and harness.asked == ["hello"]:
+        # Claude Code 2.1.330 finishes the call in flight on SIGTERM.
+        assert len(harness.cli_pids()) == 1
+        return
     assert harness.asked == ["hello", "hello"]
     assert len(harness.cli_pids()) == 2
 
@@ -724,8 +728,10 @@ async def test_an_sdk_mcp_tool_runs_once_in_the_workflow(harness: Harness) -> No
 
 
 async def test_an_mcp_server_turned_off_stays_off_after_losing_claude_code(
-    harness: Harness,
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Claude Code 2.1.330 defers MCP tools behind tool search.
+    monkeypatch.setenv("ENABLE_TOOL_SEARCH", "false")
     reached, release = threading.Event(), threading.Event()
     tools_seen: list[list[str]] = []
 

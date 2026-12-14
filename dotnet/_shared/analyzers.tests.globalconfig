@@ -14,14 +14,14 @@ global_level = 1
 dotnet_diagnostic.CA1062.severity = none
 
 # Test types are public for the test framework; a test executable has no API surface to hide:
-# removal fires CA1515 on 52 types.
+# removal fires CA1515 on 56 types.
 dotnet_diagnostic.CA1515.severity = none
 
-# Test method names use underscores: removal fires CA1707 on 124 tests.
+# Test method names use underscores: removal fires CA1707 on 126 tests.
 dotnet_diagnostic.CA1707.severity = none
 
 # Activity methods, Workflow handlers and fixture helpers are instance members on purpose: removal
-# fires CA1822 on 15 members (WeatherActivities x5, DevServerFixture.WorkflowOptions and 9 handlers
+# fires CA1822 on 16 members (WeatherActivities x6, DevServerFixture.WorkflowOptions and 9 handlers
 # in *.workflow.cs).
 dotnet_diagnostic.CA1822.severity = none
 
@@ -29,10 +29,10 @@ dotnet_diagnostic.CA1822.severity = none
 # StyleCop reports once per build: removal fires SA0001.
 dotnet_diagnostic.SA0001.severity = none
 
-# Helper members and types sit next to the tests that use them: removal fires SA1201 in 3 files
-# (DevServerFixture, McpTests, WorkflowTestBase).
+# Helper members and types sit next to the tests that use them: removal fires SA1201 in McpTests and
+# WorkflowTestBase.
 dotnet_diagnostic.SA1201.severity = none
 
 # Test members are undocumented. The build skips the documentation rules while the documentation
-# file is off, but `dotnet format` runs them: removal fails `make lint` with SA1600 on 291 members.
+# file is off, but `dotnet format` runs them: removal fails `make lint` with SA1600 on 301 members.
 dotnet_diagnostic.SA1600.severity = none

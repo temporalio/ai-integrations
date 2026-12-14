@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import enum
+import math
 import re
 from collections.abc import Sequence
 from datetime import timedelta
@@ -49,8 +51,9 @@ class TemporalMCPClient(ToolProvider):
 
     The ``mcp.Client`` factory lives worker-side via
     ``StrandsPlugin(mcp_clients={"server": lambda: Client(...)})``. This handle
-    carries the server name (which selects the registered factory), the tool
-    ``prefix`` and ``tool_filters``, and the per-call activity options. MCP
+    carries the server name (which selects the registered factory), the
+    ``factory_argument``, the tool ``prefix`` and ``tool_filters``, and the
+    per-call activity options. MCP
     operations run as the ``temporalio.mcp.{server}.list-tools`` and
     ``temporalio.mcp.{server}.call-tool`` activities from ``temporalio-mcp``.
     Tool discovery is dispatched from inside the workflow by ``TemporalAgent``
@@ -76,17 +79,41 @@ class TemporalMCPClient(ToolProvider):
     failed activity, such as one whose MCP server is down, without limit; set
     ``retry_policy`` or ``schedule_to_close_timeout`` to bound it.
 
+    ``factory_argument`` is passed to the server's worker-side factory in every
+    MCP activity, so the factory can tell which workflow or caller it serves,
+    for example to look up that caller's credentials on the worker. Pass one
+    exactly when the factory takes one: a factory with one required positional
+    parameter needs it, and a factory that can be called with no arguments
+    refuses it. Either mismatch fails the activity without retries, with type
+    ``MCPServerFactoryArgumentError``. ``None``, the default, means no
+    argument. With an argument, every MCP activity of this handle opens its own
+    connection (a new process for stdio) and closes it when the activity ends,
+    instead of sharing the worker's pooled connection, so callers never share a
+    connection. The argument is recorded in workflow history as the input of
+    every MCP activity, and is visible in the UI without a payload codec: it
+    must not be a secret. It is chosen by whoever starts the workflow, so it is
+    not proof of who the caller is: check that the caller may act for it
+    before starting the workflow, or in the factory. It must be JSON data
+    (``str``, ``int``, finite ``float``, ``bool``, ``None``, and ``list``s and
+    ``dict``s with ``str`` keys of those), which the factory receives
+    unchanged; anything else, including NaN, infinities and subclasses such as
+    ``StrEnum`` or ``IntEnum`` members, raises ``TypeError`` here. The handle
+    keeps a copy of the argument made here, so changing the list or dict you
+    passed afterwards does not change what the factory receives.
+
     Construct once at module level and pass to ``TemporalAgent(tools=[...])``
-    inside the workflow. Multiple handles may reference the same server name
-    with different activity options or prefixes. On one agent, two handles of
-    a server must not list the same name: give them different prefixes or
-    disjoint ``tool_filters``.
+    inside the workflow, or construct it in the workflow when the
+    ``factory_argument`` depends on the run. Multiple handles may reference the
+    same server name with different activity options, prefixes or factory
+    arguments. On one agent, two handles of a server must not list the same
+    name: give them different prefixes or disjoint ``tool_filters``.
     """
 
     def __init__(
         self,
         server: str,
         *,
+        factory_argument: Any = None,
         cache_tools: bool = False,
         prefix: str | None = None,
         tool_filters: ToolFilters | None = None,
@@ -101,7 +128,7 @@ class TemporalMCPClient(ToolProvider):
         summary: str | None = None,
         priority: Priority = Priority.default,
     ) -> None:
-        """Configure the server name, tool naming and filtering, and activity options."""
+        """Configure the server, factory argument, tool naming, and activity options."""
         try:
             from temporalio.mcp import TemporalMCPClient as DurableMCPClient
         except ImportError as err:
@@ -109,6 +136,9 @@ class TemporalMCPClient(ToolProvider):
                 "TemporalMCPClient requires the 'mcp' extra and MCP Python SDK v2; "
                 "install temporalio-strands-agents[mcp]"
             ) from err
+        # The handle keeps its own copy of the checked value, so changing the
+        # caller's list or dict afterwards cannot skip the check.
+        factory_argument = _snapshot_factory_argument(server, factory_argument)
         self._server = server
         self._cache_tools = cache_tools
         self._prefix = prefix
@@ -131,6 +161,7 @@ class TemporalMCPClient(ToolProvider):
             ),
             # TemporalAgent stops calling _refresh once a cached listing is fetched.
             cache_tools_list=False,
+            factory_argument=factory_argument,
         )
 
     @property
@@ -170,6 +201,55 @@ class TemporalMCPClient(ToolProvider):
     def remove_consumer(self, consumer_id: Any, **_kwargs: Any) -> None:
         """No-op; consumer tracking is handled by the underlying MCP client."""
         return None
+
+
+_JSON_SCALARS = (str, int, float, bool)
+
+
+def _snapshot_factory_argument(server: str, argument: object) -> Any:
+    """Return a copy of a factory argument that the worker receives unchanged.
+
+    The argument crosses the activity boundary inside a ``dict`` input, so the
+    worker decodes it as JSON: a tuple would arrive as a list and a dataclass
+    or Pydantic model as a ``dict``. Lists and dicts are copied, so changing
+    the caller's object after the check cannot change what is sent.
+    """
+    # Exact types, compared by identity: a subclass such as a StrEnum or
+    # IntEnum member passes an isinstance check, and `in` compares types with
+    # ==, but the worker receives a plain str or int.
+    if argument is None or any(type(argument) is kind for kind in _JSON_SCALARS):
+        # JSON has no NaN or infinities: the default converter writes them as
+        # non-standard tokens that a strict JSON converter rejects.
+        if type(argument) is float and not math.isfinite(argument):
+            raise TypeError(
+                f"TemporalMCPClient(server={server!r}) factory_argument contains "
+                f"the float {argument!r}, which is not JSON data; pass a finite "
+                "number"
+            )
+        return argument
+    if type(argument) is list:
+        return [
+            _snapshot_factory_argument(server, item)
+            for item in cast("list[object]", argument)
+        ]
+    if type(argument) is dict:
+        snapshot: dict[str, Any] = {}
+        for key, value in cast("dict[object, object]", argument).items():
+            if type(key) is not str:
+                raise TypeError(
+                    f"TemporalMCPClient(server={server!r}) factory_argument has a "
+                    f"dict key of type {type(key).__qualname__}; use str keys"
+                )
+            snapshot[key] = _snapshot_factory_argument(server, value)
+        return snapshot
+    kind = type(argument)
+    hint = "; pass its .value" if isinstance(argument, enum.Enum) else ""
+    raise TypeError(
+        f"TemporalMCPClient(server={server!r}) factory_argument contains "
+        f"{kind.__module__}.{kind.__qualname__}, which the worker would not "
+        "receive unchanged; pass JSON data (str, int, float, bool, None, and "
+        f"lists and dicts with str keys of those){hint}"
+    )
 
 
 def _included(tool: TemporalMCPTool, filters: ToolFilters | None) -> bool:

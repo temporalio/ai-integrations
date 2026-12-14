@@ -199,12 +199,10 @@ These rules apply to every plugin that runs model or tool calls in Activities.
   references that break locked restores across SDK patches.
 - Dependency cooldown: `nuget.config` sets `minPublishAgeHours="336"` on the nuget.org source and
   exempts `Temporalio` and `Temporalio.*` in `<minPublishAgeExceptions>` (not a `Temporalio*` prefix,
-  which would also cover `TemporalioCommunity.*`), the syntax NuGet's accepted cooldown spec
-  (NuGet/Home#14983) defines. NuGet does not enforce it yet; `make check-deps`
-  (`scripts/ci/check_dotnet_deps.py`) fails when any version in a committed lock was published less
-  than 336 hours ago or is unlisted. `make sync-latest` (nightly) updates every direct dependency to
-  its newest version with `dotnet package update` and re-locks in the CI checkout only; until NuGet
-  reads the cooldown that lane tests versions younger than the window. Known-vulnerability advisories
+  which would also cover `TemporalioCommunity.*`). The .NET 11 SDK's `dotnet package update` respects
+  the cooldown. `make check-deps` (`scripts/ci/check_dotnet_deps.py`) also checks the age and listing
+  status of every committed lock entry. `make sync-latest` (nightly) updates direct dependencies to
+  their newest allowed versions and re-locks in the CI checkout only. Known-vulnerability advisories
   (`NuGetAuditMode=all`) are warnings, not errors; fix them with `dotnet package update --vulnerable`.
 - The package declares the MIT license as `PackageLicenseExpression` (no packed LICENSE; the plugin
   directory keeps a committed copy of the root file for the repository) and ships `README.md`
@@ -234,15 +232,16 @@ These rules apply to every plugin that runs model or tool calls in Activities.
   last entry is the SDK channel `global.json` pins (`latestFeature`), the dist cell and the
   framework the clean consumer targets. The library targets one framework: `netstandard2.0`, like
   the SDK's own `Temporalio.Extensions.*` packages, when its dependencies' netstandard2.0 assemblies
-  behave like their net8.0 ones, otherwise the oldest listed runtime. Microsoft Agent Framework's
-  netstandard2.0 assemblies polyfill `IsExternalInit` as their own internal type, so their `init`
-  accessors (for example `AgentResponse<T>.IsWrappedInObject`) have a different signature from the
-  net8.0 assemblies, and code compiled against the netstandard2.0 assembly fails at run time on .NET
-  8 and later (every runtime that loads the net8.0 assembly) with `MissingMethodException`; the
-  plugin therefore targets `net8.0`. A second framework would ship an asset the suite never runs.
-  The test project targets `net<major>.<minor>` for every listed runtime. The matrix runs the oldest
-  runtime on Ubuntu and the newest on Ubuntu (the dist cell), macOS and Windows; every cell installs
-  the `global.json` SDK plus its runtime, fails if `dotnet --version` leaves the SDK channel, and
+  behave like their modern .NET assemblies, otherwise the oldest listed runtime. Microsoft Agent
+  Framework's netstandard2.0 assemblies polyfill `IsExternalInit` as their own internal type, so their
+  `init` accessors (for example `AgentResponse<T>.IsWrappedInObject`) have a different signature from the
+  modern .NET assemblies. Code compiled against the netstandard2.0 assembly can fail with
+  `MissingMethodException` when the runtime loads a modern assembly. The plugin targets `net10.0`,
+  the oldest modern target Agent Framework 1.29.0 ships. A second framework would ship an asset
+  the suite never runs.
+  The test project targets `net<major>.<minor>` for every listed runtime. The matrix runs the newest
+  runtime on Ubuntu (the dist cell), macOS and Windows, and the oldest on Ubuntu when it differs.
+  Every cell installs the `global.json` SDK plus its runtime, fails if `dotnet --version` leaves the SDK channel, and
   runs `make test TEST_FRAMEWORK=net<runtime>`. A plain `make test` runs every listed runtime, so a
   machine needs their runtimes installed next to the SDK.
 
@@ -518,9 +517,16 @@ gallery.
    version, not by the lock; an unlisted version still restores) and
    `dotnet pack` compares the public API with it, failing the build on a breaking
    change; the comparison is incremental, so it re-runs when the csproj or the
-   assembly changes and on every CI checkout. Move the baseline forward with
-   each release, and record an intended break with `<SuppressionFile>` only
-   after review.
+   assembly changes and on every CI checkout. Development builds keep the `0.0.0`
+   placeholder, which is below the baseline's assembly version, so the csproj sets
+   `CompatibilitySuppressionFilePath` to `DevelopmentVersion.CompatibilitySuppressions.xml`
+   only when `Version` is `0.0.0`. That file suppresses the assembly version check
+   (CP0003) and nothing else, so a pull request still fails on an API break, and
+   release builds, which pass the tag version, load no suppression file. Generate it
+   with `-p:ApiCompatGenerateSuppressionFile=true` on a `0.0.0` build that has no
+   other difference from the baseline, and again if the target framework changes.
+   Move the baseline forward with each release, and record an intended break with
+   `<SuppressionFile>` only after review.
 
 ### Python releases
 

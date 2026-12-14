@@ -3,10 +3,10 @@ from __future__ import annotations
 import importlib.metadata
 import inspect
 import sys
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import timedelta
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from botocore.config import Config as BotocoreConfig
 from strands.models import BedrockModel, Model
@@ -58,15 +58,28 @@ class StrandsPlugin(SimplePlugin):
     When ``mcp_clients`` is supplied, registers the activities of a
     ``temporalio.mcp.MCPPlugin`` (``temporalio.mcp.{server}.list-tools``,
     ``temporalio.mcp.{server}.call-tool`` and the other MCP operations) for each
-    entry. Each factory takes no arguments, returns an ``mcp.Client`` (MCP
-    Python SDK v2) and needs the ``mcp`` extra. The worker calls a factory each
-    time it opens a connection, so return a new ``mcp.Client`` and transport
-    from every call instead of caching one. Workflow-side
-    ``TemporalMCPClient(server="...")`` discovers tools by running
-    ``list-tools``; whether it lists once per workflow or once per agent turn is
-    controlled by its ``cache_tools`` option. Don't register the same server
-    name through ``MCPPlugin`` or ``OpenAIAgentsPlugin`` on the same worker:
-    the activity names clash.
+    entry. Each factory returns an ``mcp.Client`` (MCP Python SDK v2) and needs
+    the ``mcp`` extra. The worker calls a factory each time it opens a
+    connection, so return a new ``mcp.Client`` and transport from every call
+    instead of caching one. Workflow-side ``TemporalMCPClient(server="...")``
+    discovers tools by running ``list-tools``; whether it lists once per
+    workflow or once per agent turn is controlled by its ``cache_tools``
+    option. Don't register the same server name through ``MCPPlugin`` or
+    ``OpenAIAgentsPlugin`` on the same worker: the activity names clash.
+
+    A factory's signature says whether it takes the workflow's
+    ``factory_argument``. A factory that can be called with no arguments, such
+    as ``lambda: Client(...)`` or ``lambda params=params: Client(params)``, is
+    always called with none, so its defaults stay as written. A factory with
+    exactly one required positional parameter, such as
+    ``def per_caller(caller_id: str) -> Client``, is called with the
+    ``factory_argument`` of the ``TemporalMCPClient`` that runs the Activity.
+    Any other signature raises ``TypeError`` here. An MCP Activity whose
+    ``TemporalMCPClient`` passes an argument the factory does not take, or
+    passes none to a factory that takes one, fails without retries with type
+    ``MCPServerFactoryArgumentError``. The argument is recorded in workflow
+    history, so it must be JSON data and must not be a secret: send an
+    identifier and resolve credentials inside the factory.
 
     ``mcp_connection_idle_timeout`` controls how long a worker-process MCP
     connection is kept open between activities before it is disconnected; the
@@ -74,7 +87,10 @@ class StrandsPlugin(SimplePlugin):
     connections until the worker shuts down, and zero closes them as soon as
     they are idle. Only servers that negotiate the modern MCP protocol share a
     connection; a server on an older protocol, such as one built with MCP
-    Python SDK 1.x, gets a new connection for every activity.
+    Python SDK 1.x, gets a new connection for every activity. A factory that
+    takes a ``factory_argument`` never shares one: each MCP activity calls it,
+    opens its own connection (a new process for stdio) and closes it when the
+    activity ends, so this timeout does not apply to it.
 
     When ``sandboxes`` is supplied, registers one stable set of activities that
     dispatches each operation by sandbox name. Each factory receives the
@@ -91,7 +107,10 @@ class StrandsPlugin(SimplePlugin):
         self,
         *,
         models: dict[str, Callable[[], Model]] | None = None,
-        mcp_clients: dict[str, Callable[[], Client]] | None = None,
+        # A Mapping, not a dict: dict is invariant in its value type, so an existing
+        # dict[str, Callable[[], Client]] would no longer type-check.
+        mcp_clients: Mapping[str, Callable[[], Client] | Callable[[Any], Client]]
+        | None = None,
         sandboxes: dict[str, SandboxFactory] | None = None,
         mcp_connection_idle_timeout: timedelta | None = timedelta(minutes=5),
         resolvable_worker_env_vars: Collection[str] | AllowAllWorkerEnvVars = (),
@@ -174,10 +193,9 @@ class StrandsPlugin(SimplePlugin):
             return ""
 
 
-def _client_factory(server: str, factory: Callable[[], Client]) -> Callable[[], Client]:
-    # MCPPlugin passes a factory argument (None) to any factory with a positional
-    # parameter, even a defaulted one such as ``lambda params=params: ...``, so the
-    # wrapper takes none.
+def _client_factory(
+    server: str, factory: Callable[[], Client] | Callable[[Any], Client]
+) -> Callable[[Any], Client]:
     import mcp
 
     # Fail when the plugin is built, not on every activity attempt.
@@ -187,32 +205,35 @@ def _client_factory(server: str, factory: Callable[[], Client]) -> Callable[[], 
             f"MCP server factory {server!r} is "
             f"{kind.__module__}.{kind.__qualname__}, not callable"
         )
-    try:
-        if sys.version_info >= (3, 14):
-            import annotationlib  # type: ignore[reportUnreachable]
+    takes_argument = _factory_takes_argument(server, factory)
 
-            # Only the parameters matter; don't evaluate deferred annotations, which
-            # may name imports that exist only under TYPE_CHECKING.
-            signature = inspect.signature(
-                factory, annotation_format=annotationlib.Format.STRING
-            )
+    # MCPPlugin passes the factory argument to any factory with a positional
+    # parameter, None when the workflow supplied none, even to a defaulted one
+    # such as ``lambda params=params: ...``. So the wrapper always takes it and
+    # calls a factory that can be called with no arguments with none, keeping
+    # its defaults. Whether the argument is None, not the wrapper's arity,
+    # decides whether MCPPlugin reuses a pooled connection.
+    def create(argument: Any) -> Client:
+        if takes_argument:
+            if argument is None:
+                raise ApplicationError(
+                    f"MCP server factory {server!r} takes a factory argument, but "
+                    "the workflow's TemporalMCPClient passed none; pass "
+                    f"TemporalMCPClient(server={server!r}, factory_argument=...)",
+                    type="MCPServerFactoryArgumentError",
+                    non_retryable=True,
+                )
+            client = cast("Callable[[Any], Client]", factory)(argument)
         else:
-            signature = inspect.signature(factory)  # type: ignore[reportUnreachable]
-    except (TypeError, ValueError):
-        signature = (
-            None  # Some callables have no signature; the call reports a mismatch.
-        )
-    if signature is not None:
-        try:
-            signature.bind()
-        except TypeError as err:
-            # Fail when the plugin is built, not on every activity attempt.
-            raise TypeError(
-                f"MCP server factory {server!r} must take no arguments: {err}"
-            ) from err
-
-    def create() -> Client:
-        client = factory()
+            if argument is not None:
+                raise ApplicationError(
+                    f"MCP server factory {server!r} takes no arguments, but the "
+                    "workflow's TemporalMCPClient passed a factory_argument; give "
+                    "the factory one required positional parameter to receive it",
+                    type="MCPServerFactoryArgumentError",
+                    non_retryable=True,
+                )
+            client = cast("Callable[[], Client]", factory)()
         if not isinstance(client, mcp.Client):
             kind = type(client)
             if inspect.iscoroutine(client):
@@ -241,6 +262,46 @@ def _client_factory(server: str, factory: Callable[[], Client]) -> Callable[[], 
         return client
 
     return create
+
+
+def _factory_takes_argument(server: str, factory: Callable[..., object]) -> bool:
+    """Return whether an ``mcp_clients`` factory receives the factory argument.
+
+    A factory that can be called with no arguments never receives it, so a
+    defaulted parameter keeps its default. A factory that needs exactly one
+    positional argument always receives it. Any other signature raises
+    ``TypeError``, so the plugin fails when it is built, not on every activity
+    attempt.
+    """
+    try:
+        if sys.version_info >= (3, 14):
+            import annotationlib  # type: ignore[reportUnreachable]
+
+            # Only the parameters matter; don't evaluate deferred annotations, which
+            # may name imports that exist only under TYPE_CHECKING.
+            signature = inspect.signature(
+                factory, annotation_format=annotationlib.Format.STRING
+            )
+        else:
+            signature = inspect.signature(factory)  # type: ignore[reportUnreachable]
+    except (TypeError, ValueError):
+        # Some callables have no signature; the call reports a mismatch.
+        return False
+    try:
+        signature.bind()
+    except TypeError:
+        pass
+    else:
+        return False
+    try:
+        signature.bind(None)
+    except TypeError as err:
+        raise TypeError(
+            f"MCP server factory {server!r} must take no arguments, or exactly one "
+            "required positional argument, which receives the TemporalMCPClient's "
+            f"factory_argument; its signature is {signature}"
+        ) from err
+    return True
 
 
 def _workflow_runner(runner: WorkflowRunner | None) -> WorkflowRunner:
