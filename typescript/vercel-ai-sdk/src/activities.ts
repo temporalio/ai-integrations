@@ -406,6 +406,7 @@ export function createActivities(
               type: 'text',
               text: block?.text ?? '',
               providerMetadata: part.providerMetadata ?? block?.providerMetadata,
+              ...(part.citations !== undefined && { citations: part.citations }),
             });
             textBlocks.delete(part.id);
             break;
