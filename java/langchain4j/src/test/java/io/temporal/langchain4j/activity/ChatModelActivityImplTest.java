@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.langchain4j.data.image.Image;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.exception.AuthenticationException;
@@ -20,6 +21,8 @@ import io.temporal.langchain4j.internal.ChatCodec;
 import io.temporal.langchain4j.internal.Failures;
 import io.temporal.testing.TestActivityEnvironment;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -128,5 +131,57 @@ class ChatModelActivityImplTest {
 
     assertThrows(RuntimeException.class, () -> activity.chat(REQUEST));
     assertEquals(0, requests.get(), "no request is sent after the cancellation");
+  }
+
+  @Test
+  void generatedImagesReachTheWorkflowAsImages() {
+    Image image = Image.builder().base64Data("iVBORw0KGgo=").mimeType("image/png").build();
+    environment.registerActivitiesImplementations(
+        new ChatModelActivityImpl(
+            Map.of(
+                "model",
+                () ->
+                    new ChatModel() {
+                      @Override
+                      public ChatResponse doChat(ChatRequest request) {
+                        return ChatResponse.builder()
+                            .aiMessage(
+                                AiMessage.builder()
+                                    .text("A fox")
+                                    .attributes(
+                                        Map.of(AiMessage.GENERATED_IMAGES_KEY, List.of(image)))
+                                    .build())
+                            .build();
+                      }
+                    })));
+    ChatModelActivity activity = environment.newActivityStub(ChatModelActivity.class, OPTIONS);
+
+    AiMessage message = ChatCodec.decode(activity.chat(REQUEST)).aiMessage();
+    assertEquals(List.of(image), message.images());
+  }
+
+  @Test
+  void aResponseAttributeThatCantReachTheWorkflowIsRefusedWithoutRetries() {
+    AtomicInteger calls = new AtomicInteger();
+    ApplicationFailure failure =
+        failure(
+            () ->
+                new ChatModel() {
+                  @Override
+                  public ChatResponse doChat(ChatRequest request) {
+                    calls.incrementAndGet();
+                    return ChatResponse.builder()
+                        .aiMessage(
+                            AiMessage.builder()
+                                .text("Hi")
+                                .attributes(Map.of("created", Instant.EPOCH))
+                                .build())
+                        .build();
+                  }
+                });
+    assertEquals(ChatCodec.UNSUPPORTED_RESULT, failure.getType());
+    assertTrue(failure.isNonRetryable());
+    assertTrue(failure.getOriginalMessage().contains("'created'"), failure.getOriginalMessage());
+    assertEquals(1, calls.get(), "the same response type would fail again, so it isn't retried");
   }
 }

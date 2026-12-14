@@ -64,7 +64,7 @@ class LangChain4jPluginTest {
   }
 
   @Test
-  void mcpClientsStayOpenUntilTheLastFactoryShutsDown() {
+  void mcpClientsStayOpenUntilTheLastFactoryShutsDown() throws Exception {
     McpActivitiesImpl mcp = new McpActivitiesImpl(Map.of("fake", this::newClient));
     LangChain4jPlugin plugin = new LangChain4jPlugin(LangChain4jPlugin.newBuilder(), mcp);
     activities.registerActivitiesImplementations(mcp);
@@ -89,7 +89,11 @@ class LangChain4jPluginTest {
     assertEquals(0, closed.get(), "the second factory still serves MCP calls");
 
     plugin.shutdownWorkerFactory(second, factory -> {});
-    assertEquals(1, closed.get());
+    long deadline = System.nanoTime() + 5_000_000_000L;
+    while (closed.get() == 0 && System.nanoTime() < deadline) {
+      Thread.sleep(10);
+    }
+    assertEquals(1, closed.get(), "the client closes, on a thread of its own");
     assertThrows(RuntimeException.class, () -> stub.listMcpTools(new ListMcpToolsInput("fake")));
   }
 }

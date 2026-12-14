@@ -6,10 +6,12 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.exception.AuthenticationException;
 import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
+import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.response.PartialResponse;
 import dev.langchain4j.model.chat.response.PartialResponseContext;
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
@@ -22,6 +24,7 @@ import io.temporal.langchain4j.internal.ChatCodec;
 import io.temporal.langchain4j.internal.Failures;
 import io.temporal.testing.TestActivityEnvironment;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -422,6 +425,29 @@ class StreamingChatModelActivityImplTest {
     assertFalse(caller.isAlive(), "the activity ends although cancelling the stream still blocks");
     releaseCancel.countDown();
     awaitTrue(cancelled::get, "the late stream is still cancelled");
+  }
+
+  @Test
+  void aResponseAttributeThatCantReachTheWorkflowIsRefusedWithoutRetries() {
+    ApplicationFailure cause =
+        failure(
+            register(
+                new StreamingChatModel() {
+                  @Override
+                  public void doChat(ChatRequest request, StreamingChatResponseHandler handler) {
+                    handler.onCompleteResponse(
+                        ChatResponse.builder()
+                            .aiMessage(
+                                AiMessage.builder()
+                                    .text("Hi")
+                                    .attributes(Map.of("created", Instant.EPOCH))
+                                    .build())
+                            .build());
+                  }
+                }));
+    assertEquals(ChatCodec.UNSUPPORTED_RESULT, cause.getType());
+    assertTrue(cause.isNonRetryable());
+    assertTrue(cause.getOriginalMessage().contains("'created'"), cause.getOriginalMessage());
   }
 
   private static void sleep(long millis) {

@@ -12,12 +12,16 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Runs chat requests against the chat models registered with {@code LangChain4jPlugin}. */
 public final class ChatModelActivityImpl implements ChatModelActivity {
 
   /** The failure type when a workflow names a model that the worker doesn't serve. */
   public static final String UNKNOWN_MODEL = "LangChain4jUnknownModel";
+
+  private static final Logger log = LoggerFactory.getLogger(ChatModelActivityImpl.class);
 
   private final Map<String, Supplier<ChatModel>> registrations;
   private final Map<String, ChatModel> models = new ConcurrentHashMap<>();
@@ -47,7 +51,25 @@ public final class ChatModelActivityImpl implements ChatModelActivity {
     } catch (RuntimeException e) {
       throw Failures.modelFailure(input.model(), e);
     }
-    return ChatCodec.encode(response);
+    try {
+      return ChatCodec.encode(response);
+    } catch (ChatCodec.UnsupportedValueException e) {
+      throw unsupportedResult(input.model(), e);
+    }
+  }
+
+  /**
+   * Refuses, without retries, a response holding a value that can't reach the workflow unchanged.
+   * The message names only the attribute and its type, so the response stays out of the history.
+   */
+  static ApplicationFailure unsupportedResult(String model, ChatCodec.UnsupportedValueException e) {
+    log.warn("Chat model {} returned a response that can't be sent to the workflow", model, e);
+    return ApplicationFailure.newNonRetryableFailure(
+        "Chat model "
+            + model
+            + " returned a response that can't be sent to the workflow: "
+            + e.getMessage(),
+        ChatCodec.UNSUPPORTED_RESULT);
   }
 
   private Supplier<ChatModel> registration(String name) {

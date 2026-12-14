@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.agent.tool.ToolSpecification;
+import dev.langchain4j.data.audio.Audio;
+import dev.langchain4j.data.image.Image;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ImageContent;
 import dev.langchain4j.data.message.SystemMessage;
@@ -41,6 +43,8 @@ import io.temporal.langchain4j.activity.StreamingChatOutput;
 import io.temporal.langchain4j.internal.ChatCodec;
 import io.temporal.langchain4j.internal.McpCodec;
 import io.temporal.langchain4j.model.ModelStreamEvent;
+import java.net.URI;
+import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -301,5 +305,81 @@ class PayloadRoundTripTest {
     ProviderParameters() {
       super(DefaultChatRequestParameters.builder());
     }
+  }
+
+  private static AiMessage withGeneratedMedia() {
+    return AiMessage.builder()
+        .text("Here you go")
+        .attributes(
+            Map.of(
+                AiMessage.GENERATED_IMAGES_KEY,
+                List.of(
+                    Image.builder()
+                        .base64Data("iVBORw0KGgo=")
+                        .mimeType("image/png")
+                        .revisedPrompt("a red fox")
+                        .build(),
+                    Image.builder().url(URI.create("https://example.com/fox.png")).build()),
+                AiMessage.GENERATED_AUDIO_KEY,
+                List.of(
+                    Audio.builder().base64Data("UklGRg==").mimeType("audio/wav").build(),
+                    Audio.builder().url(URI.create("https://example.com/fox.mp3")).build()),
+                "provider_note",
+                "plain JSON values pass as they are"))
+        .build();
+  }
+
+  @Test
+  void responseWithGeneratedImagesAndAudioKeepsTheirTypes() {
+    ChatResponse response = ChatResponse.builder().aiMessage(withGeneratedMedia()).build();
+
+    AiMessage message = roundTrip(response).aiMessage();
+    assertEquals(withGeneratedMedia().images(), message.images());
+    assertEquals(withGeneratedMedia().audios(), message.audios());
+    assertEquals(response, roundTrip(response));
+  }
+
+  @Test
+  void requestHistoryWithGeneratedImagesAndAudioKeepsTheirTypes() {
+    ChatRequest request =
+        ChatRequest.builder()
+            .messages(
+                UserMessage.from("Draw a fox"), withGeneratedMedia(), UserMessage.from("More"))
+            .build();
+
+    assertEquals(request, roundTrip(request));
+  }
+
+  @Test
+  void aResponseAttributeThatJsonWouldChangeIsRefused() {
+    ChatResponse response =
+        ChatResponse.builder()
+            .aiMessage(
+                AiMessage.builder()
+                    .text("Hi")
+                    .attributes(Map.of("created", Instant.parse("2026-12-14T00:00:00Z")))
+                    .build())
+            .build();
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, () -> ChatCodec.encode(response));
+    assertTrue(error.getMessage().contains("created"), error.getMessage());
+  }
+
+  @Test
+  void aRequestAttributeThatJsonWouldChangeIsRefused() {
+    ChatRequest request =
+        ChatRequest.builder()
+            .messages(
+                UserMessage.from("Hi"),
+                AiMessage.builder()
+                    .text("Hello")
+                    .attributes(Map.of("raw", new byte[] {1, 2}))
+                    .build())
+            .build();
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, () -> ChatCodec.encode("model", request));
+    assertTrue(error.getMessage().contains("raw"), error.getMessage());
   }
 }

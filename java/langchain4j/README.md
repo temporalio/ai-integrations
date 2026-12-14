@@ -410,6 +410,11 @@ Activity reports the cancellation.
   clear error: only the provider's model understands them, and it runs on the worker. Set them on
   the registered model instead. The workflow receives the provider-independent response metadata
   (id, model name, token usage and finish reason); provider-specific metadata is dropped.
+- Message attributes travel as JSON, in both directions. The images and audio a model generated
+  (`AiMessage.images()` and `audios()`) come back as `Image` and `Audio`; any other attribute must
+  be a JSON value (string, number, boolean, list or map) that reads back the same. Otherwise
+  sending the request fails in the workflow, and a response fails without retries with
+  `LangChain4jUnsupportedResult`, naming the attribute.
 - `ChatModel.chat` has no cancellation handle, so an Activity cancellation stops the heartbeats
   but not a request that is already in flight.
 - AI Services that return a `CompletableFuture` or a reactive `Flow.Publisher`, and

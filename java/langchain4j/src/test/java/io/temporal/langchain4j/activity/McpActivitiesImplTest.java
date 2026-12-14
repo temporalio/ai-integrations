@@ -130,7 +130,7 @@ class McpActivitiesImplTest {
   }
 
   @Test
-  void closesIdleClientsAndCreatesThemAgainAfterReopen() {
+  void closesIdleClientsAndCreatesThemAgainAfterReopen() throws Exception {
     McpActivitiesImpl impl = new McpActivitiesImpl(Map.of("fake", this::newClient));
     McpActivities activities = register(impl);
     assertEquals(1, activities.listMcpTools(new ListMcpToolsInput("fake")).tools().size());
@@ -138,7 +138,7 @@ class McpActivitiesImplTest {
     assertEquals(1, created.get(), "a client is created once per worker");
 
     impl.close();
-    assertEquals(1, closed.get());
+    awaitTrue(() -> closed.get() == 1, "the idle client is closed");
     // Calls during shutdown fail with a retryable error so another worker serves them.
     assertThrows(
         RuntimeException.class, () -> activities.listMcpTools(new ListMcpToolsInput("fake")));
@@ -341,6 +341,22 @@ class McpActivitiesImplTest {
     assertFalse(
         failure.getCause() instanceof ApplicationFailure,
         "the cancellation is reported as such, not as an MCP failure: " + failure.getCause());
+  }
+
+  @Test
+  void closingAnIdleClientDoesNotBlockTheShutdown() throws Exception {
+    blockClose = true;
+    McpActivitiesImpl impl = new McpActivitiesImpl(Map.of("fake", this::newClient));
+    McpActivities activities = register(impl);
+    activities.listMcpTools(new ListMcpToolsInput("fake"));
+
+    Thread shutdown = new Thread(impl::close);
+    shutdown.start();
+    shutdown.join(5_000);
+    assertFalse(
+        shutdown.isAlive(), "the shutdown returns although closing the client still blocks");
+    releaseClose.countDown();
+    awaitTrue(() -> closed.get() == 1, "the client is still closed");
   }
 
   private static void sleep(long millis) {

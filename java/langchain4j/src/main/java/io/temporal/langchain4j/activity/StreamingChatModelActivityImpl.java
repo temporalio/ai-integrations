@@ -75,10 +75,12 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
         }
         model.chat(ChatCodec.decode(input.request()), collector);
         ChatResponse response = collector.await();
+        // Encoded before the stream is marked complete, as a response that can't be sent fails.
+        ChatOutput encoded = ChatCodec.encode(response);
         if (publisher != null) {
           publisher.terminal(ModelStreamEvent.Kind.COMPLETE);
         }
-        return new StreamingChatOutput(ChatCodec.encode(response), collector.parts());
+        return new StreamingChatOutput(encoded, collector.parts());
       } catch (CancellationException e) {
         ActivityCompletionException completion = heartbeats.completion();
         RuntimeException failure = completion != null ? completion : e;
@@ -86,6 +88,11 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
           publisher.failed(ModelStreamEvent.Kind.CANCELED, failure);
         }
         throw failure;
+      } catch (ChatCodec.UnsupportedValueException e) {
+        if (publisher != null) {
+          publisher.failed(ModelStreamEvent.Kind.FAILED, e);
+        }
+        throw ChatModelActivityImpl.unsupportedResult(name, e);
       } catch (RuntimeException | Error e) {
         if (publisher != null) {
           publisher.failed(ModelStreamEvent.Kind.FAILED, e);

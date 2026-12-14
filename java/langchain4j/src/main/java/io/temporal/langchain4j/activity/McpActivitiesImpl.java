@@ -260,8 +260,8 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
   }
 
   /**
-   * Marks the clients closed. Each is closed now if it has no call in flight, otherwise when its
-   * last call completes.
+   * Marks the clients closed. Each is closed, on a thread of its own, now if it has no call in
+   * flight, otherwise when its last call completes.
    */
   @Override
   public void close() {
@@ -276,7 +276,8 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
         }
       }
     }
-    idle.forEach(McpActivitiesImpl::release);
+    // Closing can wait on the server or a subprocess; a worker's shutdown doesn't wait for it.
+    idle.forEach(client -> Cancellations.dispatch(() -> release(client)));
   }
 
   /**
