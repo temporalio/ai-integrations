@@ -27,9 +27,6 @@ RESERVE_PRIVATE_TASK_QUEUE: Final = "claude-agent-sdk-reserve-private-task-queue
 MAX_WORKER_CONNECT_ATTEMPTS: Final = 3
 """How many times ``TemporalTransport.connect()`` tries to start Claude Code, 30 seconds apart."""
 
-MAX_RECONNECTS_PER_TURN: Final = 3
-"""How many times ``TemporalClaudeSDKClient`` reconnects within one turn before the failure reaches the caller."""
-
 DEFAULT_MAX_CONNECTIONS: Final = 10
 """The most Claude Code connections one private Worker Entity runs at once, unless the plugin
 sets it."""

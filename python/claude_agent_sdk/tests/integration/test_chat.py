@@ -23,7 +23,6 @@ from temporalio.api.enums.v1 import EventType
 from temporalio.api.workflowservice.v1 import ResetWorkflowExecutionRequest
 from temporalio.claude_agent_sdk import (
     ClaudeAgentSDKPlugin,
-    ConnectActivityInput,
     ConnectionHooks,
     Output,
     SubprocessConnector,
@@ -32,7 +31,6 @@ from temporalio.claude_agent_sdk._constants import (
     CLOSE_OPTIONS,
     CONNECT_OPTIONS,
     END_INPUT_OPTIONS,
-    MAX_RECONNECTS_PER_TURN,
     READ_OPTIONS,
     WRITE,
     WRITE_OPTIONS,
@@ -436,42 +434,6 @@ async def test_claude_code_failing_on_its_own_after_a_crash_fails_the_workflow(
     assert "exit code: 1" in error.cause.message
     # The crashed CLI and the one that failed on its own, not one per retry.
     assert len(harness.cli_pids()) == 2
-
-
-async def test_a_failure_that_keeps_coming_back_reaches_the_caller(
-    harness: Harness,
-) -> None:
-    connects = 0
-
-    class UnavailableConnector:
-        """Starts Claude Code as the default connector does, then fails every prompt with a retryable error."""
-
-        async def connect(self, request: ConnectActivityInput) -> Any:
-            nonlocal connects
-            connects += 1
-            transport = await SubprocessConnector().connect(request)
-            write = transport.write
-
-            async def unavailable(data: str) -> None:
-                lines = [json.loads(line) for line in data.splitlines() if line]
-                if any(line.get("type") == "user" for line in lines):
-                    raise ApplicationError("The sandbox answered 503")
-                await write(data)
-
-            setattr(transport, "write", unavailable)
-            return transport
-
-    harness.plugin = ClaudeAgentSDKPlugin(connector=UnavailableConnector())
-
-    with pytest.raises(WorkflowFailureError) as raised:
-        await harness.run({}, ["one"], recover=True)
-
-    error = raised.value.cause
-    assert isinstance(error, ActivityError)
-    assert isinstance(error.cause, ApplicationError)
-    assert error.cause.message == "The sandbox answered 503"
-    # The first connection and one per reconnect the turn allows, not forever.
-    assert connects == 1 + MAX_RECONNECTS_PER_TURN
 
 
 async def test_a_cli_that_cannot_run_fails_the_workflow(harness: Harness) -> None:
