@@ -48,6 +48,11 @@ definitions and execute only in the workflow. Retry, per-model Activity options,
 response metadata, and media-size guards retain their behavior. Optional vector-store,
 embedding, and MCP modules are detected through Spring auto-configuration.
 
+Response usage keeps the prompt, completion, and total tokens and the cache read
+and write input tokens that the provider reports. `Usage.getNativeUsage()` returns
+`null` in workflow code: the provider's own usage object does not cross the Activity
+boundary.
+
 ## Ordered chat content
 
 With Spring AI 2.1, the chat Activity preserves the order of message parts and

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Enforce the dependency cooldown on a .NET plugin's committed packages.lock.json files.
 
-NuGet ships no client-side cooldown yet (NuGet/Home#14983 is accepted, update-time only and
-unreleased), so this script enforces the policy the plugin's nuget.config declares in that spec's
-syntax: `minPublishAgeHours` on the nuget.org source and `<minPublishAgeExceptions>` patterns.
+NuGet applies the cooldown to package updates. This script checks committed locks against the
+plugin's `nuget.config`: `minPublishAgeHours` on the nuget.org source and
+`<minPublishAgeExceptions>` patterns.
 
 For every `resolved` version in every committed lock, the registration leaf on nuget.org must say
 the version is listed and was published at least `minPublishAgeHours` ago. Exempt patterns skip

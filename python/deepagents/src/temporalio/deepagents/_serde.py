@@ -66,20 +66,14 @@ class Settings:
 
     model_activity_options: Any = None
     """``ActivityConfig`` or ``Mapping[model_name, ActivityConfig]``."""
-    streaming_topic: str | None = None
 
 
 _settings = Settings()
 
 
-def set_settings(
-    *,
-    model_activity_options: Any = None,
-    streaming_topic: str | None = None,
-) -> None:
+def set_settings(*, model_activity_options: Any = None) -> None:
     """Install the worker-wide model dispatch defaults (called by the plugin)."""
     _settings.model_activity_options = model_activity_options
-    _settings.streaming_topic = streaming_topic
 
 
 def get_settings() -> Settings:

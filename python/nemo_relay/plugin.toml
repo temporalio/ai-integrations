@@ -1,0 +1,17 @@
+# Schema: ../../AGENTS.md#repository-invariants
+
+[plugin]
+name = "nemo_relay"
+language = "python"
+coordinate = "temporalio-nemo-relay"
+registry = "pypi"
+root-api = "temporalio.nemo_relay"
+maturity = "pre-release"
+docs = "https://docs.temporal.io/develop/python/integrations/nemo-relay"
+
+[ci]
+runtime-versions = ["3.11", "3.15"]
+
+[smoke]
+# temporalio.nemo_relay.workflow needs the openai-agents extra, which the smoke install lacks.
+imports = ["temporalio.nemo_relay._plugin", "temporalio.nemo_relay._interceptor", "temporalio.nemo_relay._transport"]

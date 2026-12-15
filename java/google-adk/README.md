@@ -437,6 +437,7 @@ examples.
 ```
 
 The build uses Google Java Format through Spotless, strict dependency locking, and JUnit 5 with
-Temporal's test environment; no network access or provider credentials are needed.
+Temporal's in-process test environment. Tests need no provider credentials. For offline checks, run
+`./gradlew resolveDependencies` with network access before passing `--offline` to Gradle.
 
 This integration is licensed under the MIT license; see the `LICENSE` file.

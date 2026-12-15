@@ -389,7 +389,13 @@ public class ActivityChatModel implements ChatModel {
     if (u == null) {
       return null;
     }
-    return new DefaultUsage(u.promptTokens(), u.completionTokens(), u.totalTokens());
+    return new DefaultUsage(
+        u.promptTokens(),
+        u.completionTokens(),
+        u.totalTokens(),
+        null,
+        u.cacheReadInputTokens(),
+        u.cacheWriteInputTokens());
   }
 
   private RateLimit toRateLimit(

@@ -319,10 +319,12 @@ async def test_connect_heartbeats_without_owner_details() -> None:
 
     from tests.helpers.protocol import ProtocolProcess
 
+    three_heartbeats = asyncio.Event()
+
     class DelayedConnector:
         async def connect(self, request: ConnectActivityInput) -> ProtocolProcess:
             del request
-            await asyncio.sleep(0.03)
+            await asyncio.wait_for(three_heartbeats.wait(), timeout=5)
             return ProtocolProcess()
 
     environment = ActivityEnvironment()
@@ -330,7 +332,13 @@ async def test_connect_heartbeats_without_owner_details() -> None:
         environment.info, heartbeat_timeout=timedelta(milliseconds=10)
     )
     beats: list[tuple[Any, ...]] = []
-    environment.on_heartbeat = lambda *args: beats.append(args)
+
+    def record_heartbeat(*details: Any) -> None:
+        beats.append(details)
+        if len(beats) == 3:
+            three_heartbeats.set()
+
+    environment.on_heartbeat = record_heartbeat
     activities = ConnectionActivities(DelayedConnector(), "private")
     await environment.run(activities.connect, ConnectActivityInput())
     assert len(beats) >= 3 and all(beat == () for beat in beats)

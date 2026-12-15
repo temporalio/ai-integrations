@@ -10,9 +10,9 @@ dependencies, `global.json` pins the .NET SDK channel, and `plugin.toml` records
 metadata. Package IDs are `Temporalio.Extensions.<Name>` (the SDK's pattern for libraries that build
 on `Temporalio`) and the root namespace is the package ID.
 
-Install the .NET 10 SDK, the .NET 8 runtime (the test suite runs on both; `make test
-TEST_FRAMEWORK=net10.0` runs one) and GNU make, then run the shared make targets from the plugin
-directory:
+Install GNU make and the SDK channel pinned in the plugin's `global.json`. Install any additional
+runtimes listed under `[ci] runtime-versions` in `plugin.toml` to run the full suite. For Microsoft
+Agent Framework, install the .NET 11 SDK and the .NET 10 runtime. From the plugin directory, run:
 
 ```bash
 cd dotnet/<name>
@@ -28,7 +28,8 @@ mode too, so after a csproj edit without `make lock`, `make build` and `make tes
 and `make lint` fails to restore. `make lint` runs
 `dotnet format --verify-no-changes` against the solution; analyzers run as part of the build with
 warnings as errors. `make test` builds in Release and runs the suite under Microsoft.Testing.Platform
-(`TestResults/*.trx`). `make build` packs the tested build into `dist/` (`.nupkg` and `.snupkg`).
+(`TestResults/*.trx`). Use `make test TEST_FRAMEWORK=net10.0` to select one target. `make build`
+packs the tested build into `dist/` (`.nupkg` and `.snupkg`).
 
 CI reads the runtimes from `plugin.toml` `[ci] runtime-versions` (oldest first; the last is the SDK
 channel `global.json` pins) and tests the oldest on Ubuntu and the newest on Ubuntu, macOS and

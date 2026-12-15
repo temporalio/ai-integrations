@@ -62,10 +62,12 @@ class LocalCli:
         """Each CLI started so far that is still running."""
         return [pid for pid in self.cli_pids() if _running(pid)]
 
-    def kill_processes(self) -> None:
-        """Kill each CLI started so far."""
+    def kill_processes(self, sig: int | None = None) -> None:
+        """Send ``sig``, by default SIGKILL, to each CLI started so far."""
         # Windows has no SIGKILL. No test runs there, but the type checkers do.
-        kill_signal = getattr(signal, "SIGKILL", signal.SIGTERM)
+        kill_signal = (
+            sig if sig is not None else getattr(signal, "SIGKILL", signal.SIGTERM)
+        )
         for pid in self.running():
             os.kill(pid, kill_signal)
 
@@ -155,6 +157,7 @@ class Harness(LocalCli):
         self.pending: list[str] = []
         self.hook_inputs: list[dict[str, Any]] = []
         self.interceptors: list[Interceptor] = []
+        self.plugin: ClaudeAgentSDKPlugin | None = None
         self.api = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         threading.Thread(target=self.api.serve_forever, daemon=True).start()
         self.workspace = root / "workspace"
@@ -222,6 +225,7 @@ class Harness(LocalCli):
             workflow_type,
             *args,
             interceptors=self.interceptors,
+            plugin=self.plugin,
         ) as handle:
             yield handle
 

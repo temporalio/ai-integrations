@@ -85,14 +85,11 @@ def write_bundle(bundle: Path, contents: dict[str, bytes]) -> None:
 
 @contextmanager
 def signing_home():
+    """Isolate signing state in a home that GnuPG watches for deletion."""
     with tempfile.TemporaryDirectory(prefix="maven-signing-") as directory:
         home = Path(directory)
         home.chmod(0o700)
-        try:
-            yield home
-        finally:
-            subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "gpg-agent"],
-                           check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        yield home
 
 
 def run_gpg(base: list[str], arguments: list[str], operation: str, **kwargs) -> subprocess.CompletedProcess:

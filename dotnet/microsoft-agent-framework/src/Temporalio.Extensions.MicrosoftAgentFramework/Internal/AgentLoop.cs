@@ -125,9 +125,14 @@ internal sealed class AgentLoop
             var callOptions = chatOptions;
             if (iteration >= options.MaximumIterationsPerRun)
             {
-                Workflow.Logger.LogWarning(
-                    "TemporalAgent reached MaximumIterationsPerRun ({Maximum}); making one more model call without function tools.",
-                    options.MaximumIterationsPerRun);
+                var logger = Workflow.Logger;
+                if (logger.IsEnabled(LogLevel.Warning))
+                {
+                    logger.LogWarning(
+                        "TemporalAgent reached MaximumIterationsPerRun ({Maximum}); making one more model call without function tools.",
+                        options.MaximumIterationsPerRun);
+                }
+
                 callOptions = WithoutFunctionTools(chatOptions);
             }
 
@@ -346,7 +351,12 @@ internal sealed class AgentLoop
         var tool = FindTool(call.Name, tools);
         if (tool is not AIFunction function)
         {
-            Workflow.Logger.LogWarning("The model requested tool '{Tool}', which is not in ChatOptions.Tools.", call.Name);
+            var logger = Workflow.Logger;
+            if (logger.IsEnabled(LogLevel.Warning))
+            {
+                logger.LogWarning("The model requested tool '{Tool}', which is not in ChatOptions.Tools.", call.Name);
+            }
+
             return new FunctionResultContent(call.CallId, $"Error: Requested function \"{call.Name}\" not found.");
         }
 
@@ -367,7 +377,12 @@ internal sealed class AgentLoop
         catch (Exception exception) when (!IsCancellation(exception) && exception is not ContinueAsNewException)
 #pragma warning restore CA1031
         {
-            Workflow.Logger.LogWarning(exception, "Tool '{Tool}' failed.", call.Name);
+            var logger = Workflow.Logger;
+            if (logger.IsEnabled(LogLevel.Warning))
+            {
+                logger.LogWarning(exception, "Tool '{Tool}' failed.", call.Name);
+            }
+
             return new FunctionResultContent(call.CallId, ToolFailedText) { Exception = exception };
         }
     }
@@ -529,7 +544,11 @@ internal sealed class AgentLoop
             var stillPlain = name is not null && FindTool(name, tools) is AIFunction && !approvalNames.Contains(name);
             if (!stillPlain)
             {
-                Workflow.Logger.LogWarning("A call to '{Tool}' was held back on the previous run; the tool now needs approval or is gone, so it is rejected instead of run.", name);
+                var logger = Workflow.Logger;
+                if (logger.IsEnabled(LogLevel.Warning))
+                {
+                    logger.LogWarning("A call to '{Tool}' was held back on the previous run; the tool now needs approval or is gone, so it is rejected instead of run.", name);
+                }
             }
 
             held.Add(new HeldApproval(request, stillPlain));

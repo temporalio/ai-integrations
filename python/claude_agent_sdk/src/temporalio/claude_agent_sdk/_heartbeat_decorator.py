@@ -13,6 +13,9 @@ def auto_heartbeater(fn: F) -> F:
 
     @wraps(fn)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        if not activity.in_activity():
+            return await fn(*args, **kwargs)
+
         heartbeat_timeout = activity.info().heartbeat_timeout
         heartbeat_task = None
         if heartbeat_timeout:
@@ -24,13 +27,15 @@ def auto_heartbeater(fn: F) -> F:
         finally:
             if heartbeat_task:
                 heartbeat_task.cancel()
-                # Let the cancellation land so the task doesn't outlive the activity.
-                await asyncio.wait([heartbeat_task])
+                try:
+                    await heartbeat_task
+                except asyncio.CancelledError:
+                    pass
 
     return cast(F, wrapper)
 
 
 async def _heartbeat_every(delay: float) -> None:
     while True:
-        activity.heartbeat()
         await asyncio.sleep(delay)
+        activity.heartbeat()

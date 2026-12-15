@@ -119,7 +119,8 @@
     "eslint-config-prettier": "^9.1.0",
     "@temporalio/envconfig": "^1.24.0",
     "@types/stack-utils": "^2.0.3",
-    "stack-utils": "^2.0.6"
+    "stack-utils": "^2.0.6",
+    "zod": "^4.6.5"
   },
   "engines": {
     "node": ">=22.12.0"

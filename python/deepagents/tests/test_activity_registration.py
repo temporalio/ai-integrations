@@ -239,7 +239,6 @@ _BUILTIN_NAMES = [
     "deepagents.backend_op",
     "deepagents.get_model_profile",
     "deepagents.invoke_model",
-    "deepagents.invoke_model_streaming",
     "deepagents.invoke_tool",
 ]
 

@@ -27,19 +27,23 @@ import asyncio
 import dataclasses
 import importlib
 import inspect
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from functools import wraps
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from temporalio import activity
 from temporalio.deepagents import _serde
 from temporalio.exceptions import ApplicationError
 
+if TYPE_CHECKING:
+    from langchain_core.runnables import Runnable, RunnableConfig
+
+    from temporalio.deepagents._callbacks import CallbackFactory
+
 # Activity type names. The workflow dispatches by these strings, so the
 # in-workflow model / tool stubs never import the activity class itself.
 INVOKE_MODEL = "deepagents.invoke_model"
-INVOKE_MODEL_STREAMING = "deepagents.invoke_model_streaming"
 INVOKE_TOOL = "deepagents.invoke_tool"
 BACKEND_OP = "deepagents.backend_op"
 GET_MODEL_PROFILE = "deepagents.get_model_profile"
@@ -69,7 +73,6 @@ class ModelActivityInput:
     bind_kwargs: dict[str, Any] = dataclasses.field(default_factory=dict)
     config: dict[str, Any] = dataclasses.field(default_factory=dict)
     """A stripped ``RunnableConfig`` (see :func:`_serde.strip_runnable_config`)."""
-    streaming_topic: str | None = None
 
 
 @dataclasses.dataclass
@@ -348,6 +351,7 @@ class DeepAgentActivities:
         *,
         model_provider: Callable[[str], Any] | None = None,
         backends: Mapping[str, Callable[..., Any]] | None = None,
+        callbacks: Sequence[CallbackFactory] = (),
         streaming_batch_interval: timedelta = timedelta(milliseconds=100),
     ) -> None:
         """Store worker-side model and backend factories and streaming settings."""
@@ -357,6 +361,7 @@ class DeepAgentActivities:
             for name, factory in (backends or {}).items()
         }
         self._streaming_batch_interval = streaming_batch_interval
+        self._callbacks = tuple(callbacks)
 
     def _build_bound_model(self, input: ModelActivityInput) -> Any:
         model = self._model_provider(input.model_name)
@@ -369,6 +374,23 @@ class DeepAgentActivities:
         if bind_kwargs:
             model = model.bind(**bind_kwargs)
         return model
+
+    async def _invoke_with_events(
+        self, runnable: Runnable[Any, Any], value: Any, config: RunnableConfig
+    ) -> Any:
+        if not self._callbacks:
+            return await runnable.ainvoke(value, config=config)
+
+        from langchain_core.runnables.config import merge_configs
+
+        from temporalio.deepagents._callbacks import activity_callbacks
+
+        async with activity_callbacks(
+            self._callbacks, self._streaming_batch_interval
+        ) as (_, handlers):
+            return await runnable.ainvoke(
+                value, config=merge_configs(config, {"callbacks": handlers})
+            )
 
     @activity.defn(name=GET_MODEL_PROFILE)
     async def get_model_profile(self, model_name: str) -> dict[str, Any] | None:
@@ -384,7 +406,7 @@ class DeepAgentActivities:
         config = _serde.rebuild_runnable_config(input.config)
         model = self._build_bound_model(input)
         try:
-            message = await model.ainvoke(messages, config=config)
+            message = await self._invoke_with_events(model, messages, config)
         except Exception as exc:
             overflow = _context_overflow_error(exc)
             if overflow is not None:
@@ -397,52 +419,6 @@ class DeepAgentActivities:
                 raise translated from exc
             raise
         return ModelActivityOutput(message=_serde.dump_object(message))
-
-    @activity.defn(name=INVOKE_MODEL_STREAMING)
-    @_auto_heartbeater
-    async def invoke_model_streaming(
-        self, input: ModelActivityInput
-    ) -> ModelActivityOutput:
-        """Stream one LLM call, publishing chunk batches to ``streaming_topic``.
-
-        Token-level deltas are coalesced at ``streaming_batch_interval`` and
-        pushed to external subscribers via the shared workflow-streams topic; the
-        aggregated final ``AIMessage`` is returned to the workflow so the
-        durable result is identical to the non-streaming path.
-        """
-        from temporalio.contrib.workflow_streams import WorkflowStreamClient
-
-        messages = _serde.load_messages(input.messages)
-        config = _serde.rebuild_runnable_config(input.config)
-        model = self._build_bound_model(input)
-
-        final: Any = None
-        try:
-            async with WorkflowStreamClient.from_within_activity(
-                batch_interval=self._streaming_batch_interval
-            ) as client:
-                topic = (
-                    client.topic(input.streaming_topic)
-                    if input.streaming_topic
-                    else None
-                )
-                async for chunk in model.astream(messages, config=config):
-                    if topic is not None:
-                        topic.publish(_serde.dump_object(chunk))
-                    final = chunk if final is None else final + chunk
-        except Exception as exc:
-            overflow = _context_overflow_error(exc)
-            if overflow is not None:
-                raise overflow from exc
-            translated = _translate_api_error(exc)
-            if translated is not None:
-                activity.logger.warning(
-                    "Streaming model call failed with an HTTP status error",
-                    exc_info=True,
-                )
-                raise translated from exc
-            raise
-        return ModelActivityOutput(message=_serde.dump_object(final))
 
     @activity.defn(name=INVOKE_TOOL)
     @_auto_heartbeater
@@ -466,7 +442,7 @@ class DeepAgentActivities:
             "id": input.tool_call_id,
             "type": "tool_call",
         }
-        message = await tool.ainvoke(tool_call, config=config)
+        message = await self._invoke_with_events(tool, tool_call, config)
         return ToolActivityOutput(message=_serde.dump_object(message))
 
     @activity.defn(name=BACKEND_OP)

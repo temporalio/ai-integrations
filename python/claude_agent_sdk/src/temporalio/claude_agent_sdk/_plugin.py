@@ -4,20 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import importlib
 import importlib.metadata
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from types import MethodType
+from typing import Any
 
 from claude_agent_sdk import ClaudeSDKError
 
+from temporalio.claude_agent_sdk._activities import TemporalTransportActivities
+from temporalio.claude_agent_sdk._constants import DEFAULT_MAX_CONNECTIONS
+from temporalio.claude_agent_sdk._subprocess import SubprocessConnector
+from temporalio.claude_agent_sdk._types import ConnectionHooks, Connector
 from temporalio.plugin import SimplePlugin
 from temporalio.worker import Worker, WorkerConfig, WorkflowRunner
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
-
-from ._activities import ConnectionActivities
-from ._subprocess import SubprocessConnector
-from ._types import Connector
 
 
 class ClaudeAgentSDKPlugin(SimplePlugin):
@@ -26,23 +27,47 @@ class ClaudeAgentSDKPlugin(SimplePlugin):
     In the Workflow, pass the Claude Agent SDK a :class:`TemporalTransport` as
     its ``transport``. This plugin runs the transport's Activities, which reach
     Claude Code through ``connector``.
+
+    Each application Worker Entity has its own private Worker Entity and task
+    queue for its Claude Code connections. The plugin instance can be shared.
     """
 
-    def __init__(self, *, connector: Connector | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        connector: Connector | None = None,
+        hook_activities: Sequence[Callable[..., Any]] = (),
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
+        connection_hooks: type[ConnectionHooks] | None = None,
+    ) -> None:
         """Create the plugin.
 
         Args:
             connector: Starts Claude Code and reaches it. Defaults to
                 :class:`SubprocessConnector`, which runs it in a subprocess of
-                the Worker, as the Claude Agent SDK does.
+                the Worker Process, as the Claude Agent SDK does.
+            hook_activities: Activities the transport's hooks run on the
+                reserved private Task Queue, such as downloading files
+                before Claude Code starts.
+            max_connections: The most Claude Code connections each private
+                Worker Entity runs at once. A Workflow that finds one full tries
+                another one.
+            connection_hooks: The connection hooks class. Each Claude Code connection
+                gets its own instance, which its Activities call. By default, the
+                hooks do nothing.
         """
-        self._connector = connector or SubprocessConnector()
+        if max_connections < 1:
+            raise ValueError("max_connections must be at least 1.")
 
-        # Each Worker's Activities, by its task queue.
-        self._workers: dict[str, ConnectionActivities] = {}
+        self._hook_activities = hook_activities
+        self._connector = connector if connector is not None else SubprocessConnector()
+        self._max_connections = max_connections
+        self._connection_hooks: type[ConnectionHooks] = (
+            connection_hooks or ConnectionHooks
+        )
 
         def workflow_runner(runner: WorkflowRunner | None) -> WorkflowRunner:
-            if not runner:
+            if runner is None:
                 raise ValueError("No WorkflowRunner provided to ClaudeAgentSDKPlugin.")
 
             if isinstance(runner, SandboxedWorkflowRunner):
@@ -66,9 +91,6 @@ class ClaudeAgentSDKPlugin(SimplePlugin):
         super().__init__(
             name="ClaudeAgentSDKPlugin",
             workflow_runner=workflow_runner,
-            # Fail the Workflow on a Claude Agent SDK error such as ProcessError,
-            # as it would end a program. Otherwise Temporal retries the Workflow
-            # Task forever.
             workflow_failure_exception_types=[ClaudeSDKError],
         )
 
@@ -80,46 +102,61 @@ class ClaudeAgentSDKPlugin(SimplePlugin):
             return ""
 
     def configure_worker(self, config: WorkerConfig) -> WorkerConfig:
-        """Configure the Worker, except the one :meth:`run_worker` starts.
+        """Register the task queue reservation Activity on the application Worker Entity."""
+        if _get_private_worker_entity_activities(config) is None:
+            activities = TemporalTransportActivities(
+                self._connector,
+                f"claude-agent-sdk-{uuid.uuid4()}",
+                self._max_connections,
+                self._connection_hooks,
+            )
+            config["activities"] = [
+                *config.get("activities", []),
+                activities.reserve_private_task_queue,
+            ]
 
-        That Worker gets this plugin from the Client, if the plugin is
-        registered there. It needs nothing beyond what :meth:`run_worker` gives it.
-        """
-        task_queue = config.get("task_queue", "")
-        if task_queue in self._connector_queues():
-            return config
-
-        # Only this process polls the connector queue, so the Activities that
-        # reach the Claude Code this Worker started run here.
-        activities = ConnectionActivities(
-            self._connector, f"claude-agent-sdk-{uuid.uuid4()}"
-        )
-        self._workers[task_queue] = activities
-        config["activities"] = [*config.get("activities", []), activities.connect]
         return super().configure_worker(config)
 
     async def run_worker(
         self, worker: Worker, next: Callable[[Worker], Awaitable[None]]
     ) -> None:
-        """Run the Worker, and beside it a Worker for the Activities that only this process can run."""
-        if worker.task_queue in self._connector_queues():
+        """Run the private Worker Entity alongside the application Worker Entity, with its interceptors."""
+        config = worker.config(active_config=True)
+        activities = _get_private_worker_entity_activities(config)
+        assert activities is not None
+
+        if worker.task_queue == activities.private_task_queue:
             await next(worker)
             return
 
-        activities = self._workers[worker.task_queue]
-        connector_worker = Worker(
-            worker.client,
-            task_queue=activities.connector_queue,
-            activities=activities.connected_activities(),
-            interceptors=worker.config().get("interceptors", []),
-        )
+        transport_activities = [
+            activities.connect,
+            activities.write,
+            activities.read,
+            activities.end_input,
+            activities.close,
+        ]
 
         try:
-            async with connector_worker:
+            async with Worker(
+                worker.client,
+                task_queue=activities.private_task_queue,
+                max_concurrent_activities=activities.max_connections
+                * len(transport_activities),
+                activities=[*transport_activities, *self._hook_activities],  # type: ignore[list-item]
+                interceptors=config.get("interceptors", []),
+            ):
                 await super().run_worker(worker, next)
         finally:
-            # Make sure this Worker's Claude Codes are stopped, even if this plugin is cancelled.
-            await asyncio.shield(activities.shut_down())
+            await asyncio.shield(activities.close_all())
 
-    def _connector_queues(self) -> set[str]:
-        return {activities.connector_queue for activities in self._workers.values()}
+
+def _get_private_worker_entity_activities(
+    config: WorkerConfig,
+) -> TemporalTransportActivities | None:
+    for activity in config.get("activities", ()):
+        if isinstance(activity, MethodType) and isinstance(
+            activity.__self__, TemporalTransportActivities
+        ):
+            return activity.__self__
+    return None

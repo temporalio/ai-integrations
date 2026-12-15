@@ -81,16 +81,19 @@ jobs:
           uv run --project scripts --locked python scripts/ci/resolve_java_dependencies.py \
             --plugin-dir "$PLUGIN_DIR" --dependency-mode "$DEPS" \
             --spring-boot-version "$SPRING_BOOT_VERSION" --version "$RELEASE_VERSION"
-      - name: Lint and test
+      - name: Lint, test, and stage distributions
+        env:
+          STAGE_DIST: ${{ matrix.dist }}
         run: |
           cd "$PLUGIN_DIR"
-          ./gradlew --no-daemon --offline "-PreleaseVersion=$RELEASE_VERSION" "-PspringBootVersion=$SPRING_BOOT_VERSION" "-PdependencyMode=$DEPS" spotlessCheck test
-      - name: Build and verify tested distributions
+          tasks=(spotlessCheck test)
+          if [[ "$STAGE_DIST" == "true" ]]; then
+            tasks+=(stageDist)
+          fi
+          ./gradlew --no-daemon --offline "-PreleaseVersion=$RELEASE_VERSION" "-PspringBootVersion=$SPRING_BOOT_VERSION" "-PdependencyMode=$DEPS" "${tasks[@]}"
+      - name: Verify tested distributions
         if: matrix.dist
         run: |
-          cd "$PLUGIN_DIR"
-          ./gradlew --no-daemon --offline "-PreleaseVersion=$RELEASE_VERSION" "-PspringBootVersion=$SPRING_BOOT_VERSION" "-PdependencyMode=$DEPS" stageDist
-          cd ../..
           uv run --project scripts --locked python scripts/ci/check_java_dist.py --plugin-dir "$PLUGIN_DIR" --version "$RELEASE_VERSION"
           uv run --project scripts --locked python scripts/ci/smoke_java.py --plugin-dir "$PLUGIN_DIR" --version "$RELEASE_VERSION"
       - name: Save Gradle cache

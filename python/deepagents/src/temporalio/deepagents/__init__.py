@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 __all__ = [
     "DeepAgentsPlugin",
+    "TopicPublisher",
     "TemporalModel",
     "TemporalBackend",
     "activity_as_tool",
@@ -32,6 +33,7 @@ __all__ = [
 ]
 
 if TYPE_CHECKING:
+    from temporalio.deepagents._callbacks import TopicPublisher
     from temporalio.deepagents._model import TemporalModel
     from temporalio.deepagents._plugin import DeepAgentsPlugin
     from temporalio.deepagents._tools import (
@@ -53,6 +55,10 @@ def __getattr__(name: str) -> object:
         from temporalio.deepagents._plugin import DeepAgentsPlugin
 
         return DeepAgentsPlugin
+    if name == "TopicPublisher":
+        from temporalio.deepagents._callbacks import TopicPublisher
+
+        return TopicPublisher
     if name == "TemporalModel":
         from temporalio.deepagents._model import TemporalModel
 
