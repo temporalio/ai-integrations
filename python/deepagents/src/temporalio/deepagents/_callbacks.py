@@ -40,7 +40,6 @@ class _TopicHandler(BaseCallbackHandler):
         self._loop = asyncio.get_running_loop()
         self._thread = get_ident()
         self._names: dict[UUID, str] = {}
-        self._active = True
 
     def tap_output_aiter(
         self, _run_id: UUID, output: AsyncIterator[_T]
@@ -52,20 +51,11 @@ class _TopicHandler(BaseCallbackHandler):
         return output
 
     def _publish(self, event: str, name: str, **fields: Any) -> None:
-        if not self._active:
-            return
         item = {"event": event, "name": name, **fields}
         if get_ident() == self._thread:
-            self._publish_if_active(item)
-        else:
-            self._loop.call_soon_threadsafe(self._publish_if_active, item)
-
-    def _publish_if_active(self, item: dict[str, Any]) -> None:
-        if self._active:
             self._topic.publish(item)
-
-    def close(self) -> None:
-        self._active = False
+        else:
+            self._loop.call_soon_threadsafe(self._topic.publish, item)
 
     def on_chat_model_start(
         self,
@@ -133,11 +123,4 @@ async def activity_callbacks(
         batch_interval=batch_interval
     ) as stream:
         handlers = [factory(stream) for factory in factories]
-        try:
-            yield stream, handlers
-        finally:
-            # Cancellation can leave a synchronous call running while the SDK
-            # drains its final batches. Stop accepting built-in events first.
-            for handler in handlers:
-                if isinstance(handler, _TopicHandler):
-                    handler.close()
+        yield stream, handlers

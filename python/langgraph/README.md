@@ -487,7 +487,8 @@ Events are `model_start`, `token`, `model_end`, `model_error`, `tool_start`,
 `tool_end`, and `tool_error`. Token events include `text` when the model
 streams. Model inputs, tool inputs and outputs, and exception details are
 omitted. Token text is recorded in Workflow History through stream Signals,
-so enable publishing only when that text is safe to record.
+so enable publishing only when that text is safe to record. A synchronous
+node can continue emitting events while a cancelled Activity's stream drains.
 
 To customize event handling, pass factories that take the Activity's
 `WorkflowStreamClient` and return LangChain callback handlers. Keep using

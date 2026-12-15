@@ -551,15 +551,13 @@ async def print_tokens(client: Client, workflow_id: str) -> None:
             print(item.data["text"], end="", flush=True)
 ```
 
-Use `streaming_batch_interval` to control how frequently Activities send
-batches. Events go into Workflow History and can be duplicated when an
-Activity retries. The publisher omits model and tool inputs, tool outputs,
-and exception details. Enable token publishing only when the model output
-is safe to record in History.
-
-To customize event handling, supply a callable that takes the Activity's
-`WorkflowStreamClient` and returns a LangChain callback handler. The callable
-and handler live on the Worker.
+Use `streaming_batch_interval` to control how often Activities send batches.
+Events are recorded in Workflow History, including duplicates and partial
+model output from retried attempts. `TopicPublisher` publishes only event and
+runnable names plus model output text, so add it only when that text is safe
+to record. To publish other fields, pass your own factory, as in
+`DeepAgentsPlugin(callbacks=[my_factory])`, where `my_factory(stream)` returns
+a LangChain callback handler.
 
 **Breaking change for users of `streaming_topic`:** replace that option with
 `callbacks=[TopicPublisher(...)]`, and update subscribers to read event

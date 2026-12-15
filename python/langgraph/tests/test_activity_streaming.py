@@ -194,14 +194,14 @@ async def test_event_streaming_preserves_cancelled_and_none_results(
         def publish(self, value: Any) -> None:
             pytest.fail(f"Unexpected model or tool event: {value!r}")
 
-    class Client:
+    class FakeStreamClient:
         def topic(self, name: str) -> Topic:
             assert name == "events"
             return Topic()
 
     @asynccontextmanager
-    async def open_stream(**_: Any) -> AsyncGenerator[Client, None]:
-        yield Client()
+    async def open_stream(**_: Any) -> AsyncGenerator[FakeStreamClient, None]:
+        yield FakeStreamClient()
 
     monkeypatch.setattr(WorkflowStreamClient, "from_within_activity", open_stream)
 
@@ -227,7 +227,6 @@ async def test_callback_factory_attaches_to_sync_node_config(
     events: list[dict[str, Any]] = []
     started, finished = asyncio.Event(), asyncio.Event()
     release_model = Event()
-    draining, release_drain = asyncio.Event(), asyncio.Event()
 
     class BlockingModel(FakeListChatModel):
         def _stream(self, *args: Any, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
@@ -241,9 +240,6 @@ async def test_callback_factory_attaches_to_sync_node_config(
         for entry in batch.items:
             payload = Payload.FromString(b64decode(entry.data))
             events.append(PayloadConverter.default.from_payload(payload))
-        if cancelled:
-            draining.set()
-            await release_drain.wait()
 
     handle = Mock(id="sync-model")
     handle.signal = signal
@@ -277,14 +273,11 @@ async def test_callback_factory_attaches_to_sync_node_config(
         try:
             await asyncio.wait_for(started.wait(), 5)
             task.cancel()
-            await asyncio.wait_for(draining.wait(), 5)
-            release_model.set()
-            await asyncio.wait_for(finished.wait(), 5)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
         finally:
             release_model.set()
-            release_drain.set()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+        await asyncio.wait_for(finished.wait(), 5)
         assert [item["event"] for item in events] == ["model_start"]
         return
 
