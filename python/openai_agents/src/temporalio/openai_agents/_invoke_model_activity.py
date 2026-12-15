@@ -10,7 +10,7 @@ import time
 from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 
 from agents import (
     AgentOutputSchemaBase,
@@ -21,11 +21,13 @@ from agents import (
     HostedMCPTool,
     ImageGenerationTool,
     Model,
+    ModelBehaviorError,
     ModelProvider,
     ModelResponse,
     ModelSettings,
     ModelTracing,
     OpenAIProvider,
+    OpenAIResponsesModel,
     RunContextWrapper,
     Tool,
     ToolCaller,
@@ -59,7 +61,13 @@ from typing_extensions import Required, TypedDict
 
 from temporalio import activity
 from temporalio.contrib.workflow_streams import WorkflowStreamClient
-from temporalio.exceptions import ApplicationError
+from temporalio.exceptions import ApplicationError, ApplicationErrorCategory
+from temporalio.openai_agents._background_responses import (
+    CANCELLED_ERROR_TYPE,
+    RUNNING_ERROR_TYPE,
+    ReadingClient,
+    refused_code,
+)
 from temporalio.openai_agents._heartbeat_decorator import (
     auto_heartbeater,
     heartbeating,
@@ -239,6 +247,23 @@ class StreamingActivityModelInput(ActivityModelInput, total=False):
 
     streaming_topic: Required[str]
     streaming_batch_interval: timedelta
+
+
+class BackgroundResponseInput(ActivityModelInput, total=False):
+    """Input for the retrieve_background_response activity.
+
+    Holds the model call's input again, so that the Agents SDK can build the model's reply
+    from the response as it does for a call without background mode.
+    """
+
+    response_id: Required[str]
+
+
+class CancelBackgroundResponseInput(TypedDict):
+    """Input for the cancel_background_response activity."""
+
+    response_id: str
+    model_settings: ModelSettings
 
 
 async def _empty_on_invoke_tool(_ctx: RunContextWrapper[Any], _input: str) -> str:
@@ -472,6 +497,41 @@ def _default_openai_client() -> AsyncOpenAI:
     return AsyncOpenAI(api_key=_openai_shared.get_default_openai_key(), max_retries=0)
 
 
+async def _get_response(
+    model: Model, input: ActivityModelInput, env_refs: _WorkerEnvRefResolver
+) -> ModelResponse:
+    """Run ``model.get_response()`` on the activity's input, and classify OpenAI's errors."""
+    model_settings = _align_implicit_model_settings(input, model)
+    tools, handoffs = _build_tools_and_handoffs(input, env_refs)
+    try:
+        return await model.get_response(
+            system_instructions=input.get("system_instructions"),
+            input=input["input"],
+            model_settings=model_settings,
+            tools=tools,
+            output_schema=input.get("output_schema"),
+            handoffs=handoffs,
+            tracing=ModelTracing(input["tracing"]),
+            previous_response_id=input.get("previous_response_id"),
+            conversation_id=input.get("conversation_id"),
+            prompt=input.get("prompt"),
+        )
+    except APIStatusError as e:
+        _raise_for_openai_status(e)
+    except (APIError, ResponsesWebSocketError) as e:
+        _raise_for_openai_code(e)
+
+
+def _background_model(client: AsyncOpenAI, model_name: str | None) -> Model:
+    """The model of a call in background mode: the default provider's, over HTTP, on ``client``.
+
+    The websocket transport, if set, would wait for the whole response.
+    """
+    return OpenAIProvider(
+        openai_client=client, use_responses=True, use_responses_websocket=False
+    ).get_model(model_name)
+
+
 class ModelActivity:
     """Class wrapper for model invocation activities to allow model customization. By default, we use an OpenAIProvider with retries disabled.
     Disabling retries in your model of choice is recommended to allow activity retries to define the retry model.
@@ -483,9 +543,13 @@ class ModelActivity:
         resolvable_worker_env_vars: Collection[str] | AllowAllWorkerEnvVars = (),
     ):
         """Initialize the activity with a model provider."""
-        self._model_provider = model_provider or OpenAIProvider(
-            openai_client=_default_openai_client()
-        )
+        # The default provider's client, which also reads and cancels background
+        # responses. A custom provider's client is out of reach.
+        self._default_client: AsyncOpenAI | None = None
+        if model_provider is None:
+            self._default_client = _default_openai_client()
+            model_provider = OpenAIProvider(openai_client=self._default_client)
+        self._model_provider = model_provider
         self._env_refs = _WorkerEnvRefResolver(resolvable_worker_env_vars)
 
     @activity.defn
@@ -493,26 +557,112 @@ class ModelActivity:
     async def invoke_model_activity(self, input: ActivityModelInput) -> ModelResponse:
         """Activity that invokes a model with the given input."""
         model = self._model_provider.get_model(input.get("model_name"))
-        model_settings = _align_implicit_model_settings(input, model)
-        tools, handoffs = _build_tools_and_handoffs(input, self._env_refs)
+        return await _get_response(model, input, self._env_refs)
 
+    @activity.defn
+    @auto_heartbeater
+    async def submit_background_response(self, input: ActivityModelInput) -> str | None:
+        """Start a model call in OpenAI's background mode, and return the response's ID.
+
+        Returns ``None`` without sending anything when the plugin couldn't read the
+        response: when a custom model provider is set, whose client the plugin can't reach,
+        or when the default provider uses Chat Completions. The workflow then runs the call
+        with ``invoke_model_activity``, as without background mode.
+        """
+        model_name = input.get("model_name")
+        if self._default_client is None or not isinstance(
+            self._model_provider.get_model(model_name), OpenAIResponsesModel
+        ):
+            return None
+        model = _background_model(self._default_client, model_name)
+        response = await _get_response(model, input, self._env_refs)
+        # None would make the workflow run the call with invoke_model_activity, which
+        # starts a second response and returns it unfinished.
+        if response.response_id is None:
+            raise ApplicationError(
+                "OpenAI answered a request in background mode without a response ID",
+                type=UserError.__name__,
+                non_retryable=True,
+            )
+        return response.response_id
+
+    @activity.defn
+    @auto_heartbeater
+    async def retrieve_background_response(
+        self, input: BackgroundResponseInput
+    ) -> ModelResponse:
+        """Check a background response once, and return the model's reply when it has ended.
+
+        While OpenAI still runs the response, fails with a retryable error, so that Temporal
+        checks again after the delay in retrieval's retry policy, without holding an activity
+        slot meanwhile.
+        """
+        client = self._background_client()
+        response_id = input["response_id"]
+        settings = input["model_settings"]
+        # Checked here rather than in get_response(): an error raised in there makes the
+        # Agents SDK log it and mark the response's tracing span failed, on every check.
         try:
-            return await model.get_response(
-                system_instructions=input.get("system_instructions"),
-                input=input["input"],
-                model_settings=model_settings,
-                tools=tools,
-                output_schema=input.get("output_schema"),
-                handoffs=handoffs,
-                tracing=ModelTracing(input["tracing"]),
-                previous_response_id=input.get("previous_response_id"),
-                conversation_id=input.get("conversation_id"),
-                prompt=input.get("prompt"),
+            response = await client.responses.retrieve(
+                response_id,
+                extra_headers=settings.extra_headers,
+                extra_query=settings.extra_query,
             )
         except APIStatusError as e:
             _raise_for_openai_status(e)
-        except (APIError, ResponsesWebSocketError) as e:
-            _raise_for_openai_code(e)
+        if response.status in ("queued", "in_progress"):
+            raise ApplicationError(
+                f"OpenAI background response {response_id} is {response.status}",
+                type=RUNNING_ERROR_TYPE,
+                category=ApplicationErrorCategory.BENIGN,
+            )
+        if response.status == "cancelled":
+            # The Agents SDK would take the unfinished response for the model's reply.
+            raise ApplicationError(
+                f"OpenAI background response {response_id} was cancelled before it ended",
+                type=CANCELLED_ERROR_TYPE,
+            )
+        reader = cast(AsyncOpenAI, cast(object, ReadingClient(client, response_id)))
+        model = _background_model(reader, input.get("model_name"))
+        try:
+            return await _get_response(model, input, self._env_refs)
+        except ModelBehaviorError as e:
+            code = refused_code(response)
+            if code is None:
+                raise
+            raise ApplicationError(
+                f"Non retryable OpenAI error code: {code}",
+                type=type(e).__name__,
+                non_retryable=True,
+            ) from e
+
+    @activity.defn
+    @auto_heartbeater
+    async def cancel_background_response(
+        self, input: CancelBackgroundResponseInput
+    ) -> None:
+        """Cancel a background response at OpenAI."""
+        settings = input["model_settings"]
+        try:
+            await self._background_client().responses.cancel(
+                input["response_id"],
+                extra_headers=settings.extra_headers,
+                extra_query=settings.extra_query,
+            )
+        except APIStatusError as e:
+            _raise_for_openai_status(e)
+
+    def _background_client(self) -> AsyncOpenAI:
+        if self._default_client is None:
+            # The workflow submitted the response on a Worker with the default provider.
+            raise ApplicationError(
+                "This Worker can't read OpenAI background responses, because it has a "
+                "custom model_provider. Give every Worker that runs model activities "
+                "the same provider.",
+                type=UserError.__name__,
+                non_retryable=True,
+            )
+        return self._default_client
 
     @activity.defn
     async def invoke_model_activity_streaming(

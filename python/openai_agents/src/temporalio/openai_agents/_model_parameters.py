@@ -1,7 +1,7 @@
 """Parameters for configuring Temporal activity execution for model calls."""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
@@ -101,4 +101,28 @@ class ModelActivityParameters:
 
     .. warning::
         Streaming support is experimental and may change in future
+        versions."""
+
+    background_retrieval_timeout: timedelta | None = timedelta(minutes=30)
+    """How long a model call in OpenAI's background mode waits for its
+    response. It is the ``schedule_to_close_timeout`` of the activity that
+    checks the response. When it expires, the plugin cancels the response and
+    the model call fails. ``None`` waits without limit.
+
+    .. warning::
+        Background mode support is experimental and may change in future
+        versions."""
+
+    background_retrieval_retry_policy: RetryPolicy | None = field(
+        default_factory=lambda: RetryPolicy(maximum_interval=timedelta(minutes=2))
+    )
+    """When a model call in OpenAI's background mode checks its response
+    again. Each check is an attempt of the activity that checks the response,
+    so ``maximum_attempts`` counts checks. By default the first check comes
+    at once, the next after 1 second, and the wait doubles up to 2 minutes.
+    ``None`` uses Temporal's default policy, whose wait doubles up to 100
+    seconds.
+
+    .. warning::
+        Background mode support is experimental and may change in future
         versions."""

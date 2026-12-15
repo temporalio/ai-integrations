@@ -1142,6 +1142,133 @@ the same topic, the event can land among those events. Set
 to make the run raise only after the activity has published it, which
 keeps the event ahead of the next model call's events.
 
+## Model Calls in Background Mode
+
+⚠️ **Experimental** - This functionality is subject to change prior to General Availability.
+
+Temporal retries a model call that is interrupted by a worker crash/shutdown, a retryable error,
+or an attempt timeout. By default, the retry sends the same request again and starts a new
+response. This gets expensive at scale, especially for long-running or high-effort reasoning
+calls. To have the retry continue the original response instead, set OpenAI's
+[background mode](https://developers.openai.com/api/docs/guides/background) with
+`"background": True` in `ModelSettings.extra_args` or `extra_body`.
+
+Background mode also allows OpenAI's discounted `2h` and `8h` completion windows, through
+`"background_options": {"completion_window": "2h"}` in `extra_body`.
+
+```python
+from agents import Agent, ModelSettings
+
+agent = Agent(
+    name="Reviewer",
+    instructions="Review the findings and reach a conclusion.",
+    model_settings=ModelSettings(
+        # Or extra_body={"background": True}
+        extra_args={"background": True},
+        store=True,
+    ),
+)
+```
+
+Without an explicit `store=True`, OpenAI can
+[delete a background response after about 10 minutes](https://developers.openai.com/api/docs/guides/your-data#v1responses).
+Any call waiting or referring to it in `previous_response_id` then fails. Note: OpenAI ignores
+`store=True` under Zero Data Retention, so this deletion always applies.
+
+**Upgrading:** Earlier versions of the plugin don't have the activities that background mode needs.
+Upgrade every Worker that runs model activities before you set `background`.
+
+
+**Important:** The plugin applies the model call's `retry_policy` and `schedule_to_close_timeout`
+in workflow code. Changing either can cause a non-determinism error in open workflows with a
+background call. Keep runs that started before the change on the earlier version with Worker
+Versioning, or let them run to completion.
+
+### How It Works
+
+Instead of a single `invoke_model_activity` that waits for the whole response, a background mode
+call is split into two activities:
+
+1. `submit_background_response` sends the request and returns the response's ID. Temporal records
+   the ID in the workflow history.
+2. `retrieve_background_response` checks the response by that ID. While the response is `queued`
+   or `in_progress`, each check fails with a benign error and Temporal retries it after a delay.
+   When the response finishes, the Agents SDK builds the model's reply from it as for any call.
+
+Both activities need the model call's input, once to send the request and again to build the
+reply. Thus, the workflow history records the input twice and a trace shows two response spans
+per call.
+
+Each activity runs with the model call's `ModelActivityParameters`. Three pairs of them apply to
+different parts of the call:
+
+- `start_to_close_timeout` and `heartbeat_timeout` apply to each submission and each check. So
+  `start_to_close_timeout` no longer limits how long an entire response may take.
+- `background_retrieval_timeout` and `background_retrieval_retry_policy` apply to waiting for one
+  response ([Waiting for the Response](#waiting-for-the-response)).
+- The model call's `retry_policy` and `schedule_to_close_timeout` apply to the whole call, across
+  its responses ([Failed Responses](#failed-responses)).
+
+The sections below describe what else differs from a call without background mode. Everything they
+don't mention works the same.
+
+### Waiting for the Response
+
+Both retrieval settings apply to every background call on the Worker, so choose them from your
+workload's response times:
+
+- `background_retrieval_timeout` (30 minutes by default) caps how long the call waits for a
+  response, queue time included. When it expires, the call fails and the plugin cancels the
+  response. For the `2h` and `8h` windows, raise it above the window you use.
+- The `maximum_interval` of `background_retrieval_retry_policy` (2 minutes by default) caps the
+  exponential backoff between checks.
+
+With `use_local_activity=True`, each check also adds a timer and a workflow task to the workflow
+history.
+
+### Cancellation
+
+When the workflow cancels the model call or when a check fails with a non-retryable error, the
+plugin cancels the response at OpenAI with `cancel_background_response`. The
+response is not cancelled and runs to the end unread in situations where the plugin can't cancel
+it:
+- The workflow is terminated or times out. No workflow code runs to cancel the response. Cancel
+  the workflow instead of terminating it, and set deadlines with `asyncio.wait_for()` in workflow
+  code instead of a workflow timeout.
+- The workflow returns, fails or continues as new while the call runs in a task it didn't cancel.
+  For example, `asyncio.gather()` raises for one call and leaves the other running. Cancel that
+  task before the workflow ends.
+- The workflow is reset to a point before Temporal records the ID. Cancel the workflow before
+  resetting it.
+- A Worker crash or a cancel interrupts the submission before Temporal records the ID.
+
+### Failed Responses
+
+The plugin may submit a new response when a response ends without an answer (`failed`,
+`incomplete`, or `cancelled` by another client). As with ordinary activity retries, the model
+call's `retry_policy` and `schedule_to_close_timeout` decide whether and when a new response
+starts.
+
+**Warning:** With the default `retry_policy` and no `schedule_to_close_timeout`, Temporal can
+terminate a workflow due to a call whose responses keep failing. Unlike a retry without background
+mode, each new response records the model call's input twice more in the workflow history, which
+grows until it reaches Temporal's size limit. To bound new responses, set `maximum_attempts` in
+`retry_policy` or set `schedule_to_close_timeout`.
+
+### Supported Calls
+
+Only non-streaming calls through the plugin's [default model provider](#model-providers) with the
+Responses API run in two activities. They go over HTTP even when the websocket transport is set.
+
+Don't set `background` on streamed calls. A streamed call with `background` can pay for responses
+that nobody reads. When the call is cancelled or its stream from OpenAI breaks, the response keeps
+running at OpenAI, and a retry starts a second one.
+
+Chat Completions and a custom `model_provider` run as they do without Temporal: the plugin passes
+`background` through unchanged. A `MultiProvider` counts as a custom provider, even for its OpenAI
+models. A custom provider's Responses model then returns the unfinished response, so the agent
+gets an empty reply.
+
 ## Feature Support
 
 This integration is presently subject to certain limitations.
