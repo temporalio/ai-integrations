@@ -22,6 +22,7 @@ from temporalio.client import Client
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 from tests.helpers.harness import CLAUDE, LocalCli
+from tests.helpers.workflows import until
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32" or not CLAUDE.is_file(),
@@ -190,3 +191,34 @@ async def test_a_connect_that_cannot_start_claude_code_raises_why(
 
     with pytest.raises(error, match=reason):
         await run(connection.connect, "a", launch)
+
+
+async def test_a_write_that_sees_claude_code_fail_on_its_own_is_not_retried(
+    cli: LocalCli,
+) -> None:
+    """Claude Code's own exit isn't retried, even when the write sees it before the read does."""
+    run = ActivityEnvironment().run
+    connection = activities()
+    await run(connection.reserve_private_task_queue, "a")
+    await run(connection.connect, "a", request(cli, "exit 1"))
+    await until(lambda: cli.cli_pids() and not cli.running())
+
+    with pytest.raises(ApplicationError) as raised:
+        await run(connection.write, "a", WriteActivityInput('{"n": 1}\n'))
+
+    assert raised.value.non_retryable
+    assert raised.value.type == "ProcessError"
+    assert "exit code: 1" in raised.value.message
+
+
+async def test_a_write_that_sees_claude_code_killed_can_be_retried(
+    cli: LocalCli,
+) -> None:
+    run = ActivityEnvironment().run
+    connection = activities()
+    await run(connection.reserve_private_task_queue, "a")
+    await run(connection.connect, "a", request(cli, "kill -KILL $$"))
+    await until(lambda: cli.cli_pids() and not cli.running())
+
+    with pytest.raises(CLIConnectionError):
+        await run(connection.write, "a", WriteActivityInput('{"n": 1}\n'))
