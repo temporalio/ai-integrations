@@ -223,9 +223,10 @@ Each publish Signal waits at most five seconds. A publishing failure fails the a
 `LangChain4jStreamError`. A batch the server refuses as invalid or too large fails without
 retrying the model; other transport failures, such as rate limiting and outages, follow the
 Activity's retry policy. A missing or mismatched `temporal-workflowstreams` artifact fails without
-retries. Continue-As-New before reaching the server's Signal limit, and check Run IDs across
-Continue-As-New: publication targets the current Run of the Workflow ID. This follows the Google
-ADK integration's live output.
+retries. Continue-As-New before reaching the server's Signal limit. Publication targets the
+Activity's own Workflow Run, so late output of a reset, terminated or continued run is refused
+rather than recorded in the run that replaces it; a subscriber that follows the Workflow ID reads
+the new run's stream from its start. This follows the Google ADK integration's live output.
 
 ### MCP tools
 

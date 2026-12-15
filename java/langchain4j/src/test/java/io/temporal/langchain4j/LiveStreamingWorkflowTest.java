@@ -98,7 +98,8 @@ class LiveStreamingWorkflowTest {
                         .build())
                 .build());
     Worker worker = environment.newWorker(queue);
-    worker.registerWorkflowImplementationTypes(LiveWorkflowImpl.class);
+    worker.registerWorkflowImplementationTypes(
+        LiveWorkflowImpl.class, ReplacementWorkflowImpl.class);
     environment.start();
     client = environment.getWorkflowClient();
     workflow =
@@ -203,6 +204,45 @@ class LiveStreamingWorkflowTest {
         () ->
             WorkflowReplayer.replayWorkflowExecution(
                 client.fetchHistory(id), LiveWorkflowImpl.class));
+  }
+
+  /** Holds a Workflow Stream under the Workflow ID of a terminated run. */
+  @WorkflowInterface
+  public interface ReplacementWorkflow {
+    @WorkflowMethod
+    void run();
+  }
+
+  public static final class ReplacementWorkflowImpl implements ReplacementWorkflow {
+    private final WorkflowStream output = WorkflowStream.newInstance();
+
+    @Override
+    public void run() {
+      Workflow.await(Duration.ofSeconds(20), () -> false);
+    }
+  }
+
+  @Test
+  void lateOutputOfATerminatedRunDoesNotReachTheRunThatReplacesIt() throws Exception {
+    WorkflowClient.start(workflow::run, "Say hello");
+    String terminatedRun;
+    try (Subscriber subscriber = new Subscriber()) {
+      terminatedRun = subscriber.next().runId();
+    }
+    WorkflowStub.fromTyped(workflow).terminate("replaced");
+    ReplacementWorkflow replacement =
+        client.newWorkflowStub(
+            ReplacementWorkflow.class,
+            WorkflowOptions.newBuilder().setTaskQueue(queue).setWorkflowId(id).build());
+    String replacementRun = WorkflowClient.start(replacement::run).getRunId();
+    assertFalse(replacementRun.equals(terminatedRun));
+    try (Subscriber subscriber = new Subscriber()) {
+      // The terminated run's provider call goes on and emits its remaining output.
+      release.countDown();
+      ModelStreamEvent late = subscriber.items.poll(3, TimeUnit.SECONDS);
+      assertNull(subscriber.error.get(), () -> "subscription failed: " + subscriber.error.get());
+      assertNull(late, () -> "output of run " + terminatedRun + " reached its replacement");
+    }
   }
 
   @Test

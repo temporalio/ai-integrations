@@ -71,7 +71,7 @@ public final class ModelStreamPublisher implements AutoCloseable {
             .build();
     this.client =
         WorkflowStreamClient.newInstance(
-            boundedClient(context.getWorkflowClient(), publishTimeout),
+            boundedClient(context.getWorkflowClient(), info.getWorkflowRunId(), publishTimeout),
             info.getWorkflowId(),
             options);
     this.topic = client.topic(topic);
@@ -81,9 +81,11 @@ public final class ModelStreamPublisher implements AutoCloseable {
    * Clones the Worker's client with a gRPC deadline on every publish Signal. The SDK retries a
    * Signal for up to a minute unless the calling context carries a deadline, and it applies a
    * service stub's plugins again to any client built from it, so the clone borrows the stubs
-   * without their plugins.
+   * without their plugins. Each Signal is bound to the Activity's own Workflow Run: the stream
+   * client addresses the Workflow by ID only, which would route late output of a reset or
+   * terminated run into its replacement; a Signal to a closed run is rejected instead.
    */
-  private WorkflowClient boundedClient(WorkflowClient source, Duration timeout) {
+  private WorkflowClient boundedClient(WorkflowClient source, String runId, Duration timeout) {
     Objects.requireNonNull(
         source.getWorkflowServiceStubs().getRawChannel(), "Workflow Service channel");
     WorkflowClientInterceptor[] interceptors = source.getOptions().getInterceptors();
@@ -95,7 +97,13 @@ public final class ModelStreamPublisher implements AutoCloseable {
               WorkflowClientCallsInterceptor next) {
             return new WorkflowClientCallsInterceptorBase(next) {
               @Override
-              public WorkflowSignalOutput signal(WorkflowSignalInput input) {
+              public WorkflowSignalOutput signal(WorkflowSignalInput unbound) {
+                WorkflowSignalInput input =
+                    new WorkflowSignalInput(
+                        unbound.getWorkflowExecution().toBuilder().setRunId(runId).build(),
+                        unbound.getSignalName(),
+                        unbound.getHeader(),
+                        unbound.getArguments());
                 PublishInput batch = (PublishInput) input.getArguments()[0];
                 try (Context.CancellableContext deadline =
                     Context.current()
