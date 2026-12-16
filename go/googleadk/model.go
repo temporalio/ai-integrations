@@ -1,7 +1,9 @@
 package googleadk
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -439,6 +441,78 @@ type invokeModelInput struct {
 	// StreamingBatchInterval coalesces published chunks. Zero uses the library
 	// default.
 	StreamingBatchInterval time.Duration
+}
+
+// UnmarshalJSON preserves request-body numbers without changing the Activity
+// payload layout or the decoding of other ADK fields.
+func (in *invokeModelInput) UnmarshalJSON(data []byte) error {
+	type input invokeModelInput
+	var wire struct {
+		*input
+		Request *struct {
+			model.LLMRequest
+			Config *struct {
+				genai.GenerateContentConfig
+				HTTPOptions *struct {
+					genai.HTTPOptions
+					ExtraBody modelExtraBody `json:"extraBody"`
+				} `json:"httpOptions"`
+			}
+		}
+	}
+	wire.input = (*input)(in)
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	in.Request = nil
+	if req := wire.Request; req != nil {
+		in.Request = &req.LLMRequest
+		if cfg := req.Config; cfg != nil {
+			in.Request.Config = &cfg.GenerateContentConfig
+			if opts := cfg.HTTPOptions; opts != nil {
+				in.Request.Config.HTTPOptions = &opts.HTTPOptions
+				opts.HTTPOptions.ExtraBody = opts.ExtraBody
+			}
+		}
+	}
+	return nil
+}
+
+type modelExtraBody map[string]any
+
+func (body *modelExtraBody) UnmarshalJSON(data []byte) error {
+	var decoded map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	restoreExactFloat64(decoded)
+	*body = decoded
+	return nil
+}
+
+// Keep the default converter's float64 type where it preserves the JSON
+// number. json.Number keeps the original encoding for all other numbers.
+func restoreExactFloat64(value any) any {
+	switch v := value.(type) {
+	case json.Number:
+		if f, err := v.Float64(); err == nil {
+			encoded, _ := json.Marshal(f)
+			if string(encoded) == v.String() {
+				return f
+			}
+		}
+	case map[string]any:
+		for key, nested := range v {
+			v[key] = restoreExactFloat64(nested)
+		}
+	case []any:
+		for i, nested := range v {
+			v[i] = restoreExactFloat64(nested)
+		}
+	}
+	return value
 }
 
 // modelName is the name that selects the worker-side model: the

@@ -3,6 +3,7 @@ package googleadk_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -101,6 +102,11 @@ func geminiWeatherWorkflow(ctx workflow.Context) (runResult, error) {
 		modelName:   "gemini-2.5-flash",
 		userMessage: "What is the weather in Paris?",
 		tools:       []tool.Tool{geminiWeatherTool},
+		modelConfig: &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{
+			ExtraBody: map[string]any{"gatewayRouting": map[string]any{
+				"ids": []any{int64(9007199254740993), uint64(18446744073709551615), json.Number("1.234567890123456789")},
+			}},
+		}},
 	})
 }
 
@@ -159,6 +165,11 @@ func TestGeminiModelEndToEnd(t *testing.T) {
 		assert.Equal(t, "worker-gemini.invalid", req.host)
 		assert.Equal(t, "Bearer worker-token", req.header.Get("Authorization"))
 		assert.Equal(t, "stub-key", req.header.Get("X-Goog-Api-Key"))
+		var body struct {
+			GatewayRouting struct{ IDs []json.Number }
+		}
+		require.NoError(t, json.Unmarshal(req.body, &body))
+		assert.Equal(t, []json.Number{"9007199254740993", "18446744073709551615", "1.234567890123456789"}, body.GatewayRouting.IDs)
 	}
 	assert.Contains(t, string(stub.requests[0].body), "get_weather", "tool declaration should reach the model request")
 	assert.Contains(t, string(stub.requests[1].body), "functionResponse", "tool result should be sent back to the model")

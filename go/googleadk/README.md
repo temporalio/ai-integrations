@@ -218,8 +218,10 @@ with `WithAllowedRequestHeaders("X-Trace-ID")`. Header names match regardless
 of case, and the approved values are stored in Workflow History. Durable model
 calls reject unapproved headers, `Authorization`, `X-Goog-Api-Key`, `X-API-Key`,
 `Proxy-Authorization`, `Cookie`, and request-level `HTTPOptions.BaseURL`.
-Set static, non-secret request fields with `HTTPOptions.ExtraBody` and apply
-dynamic request-body customization inside the Worker model. A request with
+Set static, non-secret request fields with `HTTPOptions.ExtraBody`. The default
+payload converter preserves its JSON numbers, and Worker models receive
+`json.Number` for values whose JSON encoding would change as `float64`.
+Apply dynamic request-body customization inside the Worker model. A request with
 `HTTPOptions.ExtrasRequestProvider` fails before scheduling because the
 callback cannot cross the Activity boundary.
 

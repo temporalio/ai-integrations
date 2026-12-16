@@ -2,6 +2,7 @@ package googleadk_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"reflect"
 	"sync"
@@ -298,7 +299,11 @@ func TestDurableModelFiltersRunOptions(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runHTTP := &genai.HTTPOptions{Headers: http.Header{"X-Trace": {"run-trace"}}, RetryOptions: tc.retry}
+			runHTTP := &genai.HTTPOptions{
+				Headers:      http.Header{"X-Trace": {"run-trace"}},
+				RetryOptions: tc.retry,
+				ExtraBody:    map[string]any{"gatewayID": int64(9007199254740993), "weight": 0.5},
+			}
 			var runCfg agent.RunConfig
 			// These fields are unavailable when this test package builds with older ADK.
 			config := reflect.ValueOf(&runCfg).Elem()
@@ -314,9 +319,11 @@ func TestDurableModelFiltersRunOptions(t *testing.T) {
 					assert.Equal(t, "agent", req.Config.Labels["local"])
 					if tc.filter {
 						assert.Nil(t, httpOpts.RetryOptions)
+						assert.Nil(t, httpOpts.ExtraBody)
 						assert.NotContains(t, req.Config.Labels, "billing")
 					} else {
 						assert.Equal(t, runHTTP.RetryOptions, httpOpts.RetryOptions)
+						assert.Equal(t, map[string]any{"gatewayID": json.Number("9007199254740993"), "weight": 0.5}, httpOpts.ExtraBody)
 						assert.Equal(t, "gemini", req.Config.Labels["billing"])
 					}
 				}
