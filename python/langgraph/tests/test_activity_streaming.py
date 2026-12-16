@@ -272,6 +272,9 @@ async def test_callback_factory_attaches_to_sync_node_config(
         task = asyncio.ensure_future(wrapped(input))
         try:
             await asyncio.wait_for(started.wait(), 5)
+            # model_start was queued on the loop before started.set. Send it
+            # now: temporalio>=1.38 skips the exit flush when cancelled.
+            await factories_called[0].flush()
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, 5)
