@@ -154,6 +154,23 @@ func (m *TemporalModel) GenerateContent(ctx context.Context, req *model.LLMReque
 			yield(nil, err)
 			return
 		}
+		in := invokeModelInput{
+			Model:                  &m.name,
+			Request:                req,
+			Stream:                 m.streamingTopic != "",
+			StreamingTopic:         m.streamingTopic,
+			StreamingBatchInterval: m.streamingBatchInterval,
+		}
+		if hasWorkerHTTPOverrides(req) {
+			if workflow.GetVersion(wfCtx, "googleadk-worker-model-http-config", workflow.DefaultVersion, 1) != workflow.DefaultVersion {
+				yield(nil, workerModelHTTPConfigError())
+				return
+			}
+			// Keep the Activity command for replay. New Activity commands on
+			// this path carry only the reason for rejection.
+			in.Request = nil
+			in.RejectedHTTPOptions = true
+		}
 		// ADK has just drawn one ID for each tool and toolset it prepared. Start
 		// a new ID generator so the IDs it draws for this response do not depend
 		// on the tool list.
@@ -163,16 +180,9 @@ func (m *TemporalModel) GenerateContent(ctx context.Context, req *model.LLMReque
 			ao.StartToCloseTimeout = defaultModelTimeout
 		}
 		ao = resolveHeartbeatTimeout(ao)
-		ao.Summary = m.modelSummary(req)
+		ao.Summary = m.modelSummary(in.Request)
 		actx := workflow.WithActivityOptions(wfCtx, ao)
 
-		in := invokeModelInput{
-			Model:                  &m.name,
-			Request:                req,
-			Stream:                 m.streamingTopic != "",
-			StreamingTopic:         m.streamingTopic,
-			StreamingBatchInterval: m.streamingBatchInterval,
-		}
 		var resp model.LLMResponse
 		if err := workflow.ExecuteActivity(actx, InvokeModelActivityName, in).Get(wfCtx, &resp); err != nil {
 			yield(nil, err)
@@ -191,6 +201,30 @@ func rejectContextCache(req *model.LLMRequest) error {
 			"InvokeModel: explicit context caching is unsupported for durable model calls; leave runner.Config.ContextCache unset")
 	}
 	return nil
+}
+
+// A model request becomes an Activity payload. Keep credentials out of that
+// payload, and keep the endpoint that receives the Worker's credentials under
+// Worker control.
+func hasWorkerHTTPOverrides(req *model.LLMRequest) bool {
+	if req == nil || req.Config == nil || req.Config.HTTPOptions == nil {
+		return false
+	}
+	opts := req.Config.HTTPOptions
+	if opts.BaseURL != "" {
+		return true
+	}
+	for name := range opts.Headers {
+		if strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "X-Goog-Api-Key") {
+			return true
+		}
+	}
+	return false
+}
+
+func workerModelHTTPConfigError() error {
+	return newApplicationError(ErrorTypeModel, false, nil,
+		"InvokeModel: configure Authorization and X-Goog-Api-Key headers and HTTPOptions.BaseURL in the Worker ModelFactory")
 }
 
 // rejectRemoteAgents returns an error when an agent below the agent making
@@ -316,7 +350,7 @@ func isMethodValue(v reflect.Value, fn any) bool {
 }
 
 func (m *TemporalModel) modelSummary(req *model.LLMRequest) string {
-	if m.summaryFn != nil {
+	if m.summaryFn != nil && req != nil {
 		return m.summaryFn(req)
 	}
 	return "InvokeModel: " + m.name
@@ -334,6 +368,9 @@ type invokeModelInput struct {
 	// Request is the ADK LLM request, passed to the worker-side model as is.
 	// Request.Config carries the tool declarations the model needs.
 	Request *model.LLMRequest
+	// RejectedHTTPOptions replaces the request when an older Workflow still
+	// needs its Activity command for replay.
+	RejectedHTTPOptions bool `json:",omitempty"`
 	// Stream selects streaming mode (model called with stream=true, chunks
 	// published to StreamingTopic). The aggregated final response is still
 	// returned so replay stays deterministic.
@@ -381,6 +418,9 @@ func requestForModel(req *model.LLMRequest, llm model.LLM, name string) *model.L
 // retryable ApplicationErrors.
 func (a *Activities) InvokeModel(ctx context.Context, in invokeModelInput) (*model.LLMResponse, error) {
 	log := activity.GetLogger(ctx)
+	if in.RejectedHTTPOptions || hasWorkerHTTPOverrides(in.Request) {
+		return nil, workerModelHTTPConfigError()
+	}
 	if in.Request == nil {
 		return nil, newApplicationError(ErrorTypeModel, false, nil, "InvokeModel: nil request")
 	}

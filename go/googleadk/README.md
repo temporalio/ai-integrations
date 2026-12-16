@@ -206,7 +206,18 @@ each model request. For example, a run-level label meant for Gemini can be
 dropped for an Anthropic model by returning `nil` from its labels filter.
 Agent-level generation settings still go through ADK's normal merge. Filters
 run in the Workflow, so keep them deterministic and stable for in-flight
-runs. Put credential headers in the Worker model's configuration.
+runs.
+
+Configure the endpoint and credentials together in the Worker `ModelFactory`.
+For Gemini, pass a `genai.ClientConfig` with `HTTPOptions.BaseURL` and
+`HTTPOptions.Headers` to `gemini.NewModel`. Set `ClientConfig.APIKey` for a
+Gemini API key. To select among configured endpoints, register them under
+distinct names in `Config.Models` and pass the chosen name to
+`NewModelWithCapabilities` in the Workflow. Durable model calls reject
+`Authorization` and `X-Goog-Api-Key` headers and `HTTPOptions.BaseURL` supplied
+on the request. Non-credential headers such as trace IDs can still come from
+the Workflow. Completed calls with these settings replay, and a pending call
+with any of these settings fails when an updated Worker executes it.
 
 ## What you get
 

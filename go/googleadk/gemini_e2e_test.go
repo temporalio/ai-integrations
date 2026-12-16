@@ -27,14 +27,20 @@ import (
 // generateContent endpoint. It returns canned responses in the real wire format,
 // so a genuine ADK gemini model (real genai client, real request/response
 // serialization) can be driven entirely offline — the same technique adk-go's own
-// gemini tests use to inject an httprr transport. It records each request body so
+// gemini tests use to inject an httprr transport. It records each request so
 // the test can assert what the genai client actually sent.
 //
 // Turn 1 (no functionResponse in the request yet) -> a functionCall to get_weather.
 // Turn 2 (after the tool result is sent back)      -> a final text answer.
 type stubGeminiAPI struct {
 	mu       sync.Mutex
-	requests [][]byte
+	requests []geminiRequest
+}
+
+type geminiRequest struct {
+	body   []byte
+	host   string
+	header http.Header
 }
 
 func (s *stubGeminiAPI) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -44,7 +50,7 @@ func (s *stubGeminiAPI) RoundTrip(req *http.Request) (*http.Response, error) {
 		_ = req.Body.Close()
 	}
 	s.mu.Lock()
-	s.requests = append(s.requests, body)
+	s.requests = append(s.requests, geminiRequest{body: body, host: req.URL.Host, header: req.Header.Clone()})
 	s.mu.Unlock()
 
 	payload := geminiFunctionCallResponse
@@ -111,8 +117,13 @@ func TestGeminiModelEndToEnd(t *testing.T) {
 	stub := &stubGeminiAPI{}
 	geminiFactory := func(ctx context.Context, name string) (model.LLM, error) {
 		return gemini.NewModel(ctx, name, &genai.ClientConfig{
+			Backend:    genai.BackendGeminiAPI,
 			APIKey:     "stub-key",
 			HTTPClient: &http.Client{Transport: stub},
+			HTTPOptions: genai.HTTPOptions{
+				BaseURL: "https://worker-gemini.invalid",
+				Headers: http.Header{"Authorization": {"Bearer worker-token"}},
+			},
 		})
 	}
 
@@ -144,9 +155,14 @@ func TestGeminiModelEndToEnd(t *testing.T) {
 	stub.mu.Lock()
 	defer stub.mu.Unlock()
 	require.Len(t, stub.requests, 2)
-	assert.Contains(t, string(stub.requests[0]), "get_weather", "tool declaration should reach the model request")
-	assert.Contains(t, string(stub.requests[1]), "functionResponse", "tool result should be sent back to the model")
-	assert.Contains(t, string(stub.requests[1]), "sunny and 24C")
+	for _, req := range stub.requests {
+		assert.Equal(t, "worker-gemini.invalid", req.host)
+		assert.Equal(t, "Bearer worker-token", req.header.Get("Authorization"))
+		assert.Equal(t, "stub-key", req.header.Get("X-Goog-Api-Key"))
+	}
+	assert.Contains(t, string(stub.requests[0].body), "get_weather", "tool declaration should reach the model request")
+	assert.Contains(t, string(stub.requests[1].body), "functionResponse", "tool result should be sent back to the model")
+	assert.Contains(t, string(stub.requests[1].body), "sunny and 24C")
 }
 
 // errStubGeminiAPI returns a fixed Gemini response so the test can verify how the
