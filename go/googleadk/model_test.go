@@ -329,7 +329,7 @@ func TestDurableModelFiltersRunOptions(t *testing.T) {
 			env.ExecuteWorkflow(func(ctx workflow.Context) (runResult, error) {
 				return runAgent(ctx, agentBuild{
 					modelName: "filtered-worker",
-					modelOpts: tc.opts,
+					modelOpts: append([]googleadk.ModelOption{googleadk.WithAllowedRequestHeaders("x-trace", "X-Agent")}, tc.opts...),
 					modelConfig: &genai.GenerateContentConfig{
 						HTTPOptions: &genai.HTTPOptions{Headers: http.Header{"X-Agent": {"agent-value"}}},
 						Labels:      map[string]string{"local": "agent"},
@@ -365,20 +365,43 @@ func TestInvokeModelRejectsHTTPRetriesBeforeResolvingModel(t *testing.T) {
 }
 
 func TestDurableModelRejectsWorkflowHTTPOverrides(t *testing.T) {
+	bodyCallback := &genai.HTTPOptions{ExtrasRequestProvider: func(body map[string]any) map[string]any { return body }}
 	for _, tc := range []struct {
-		name     string
-		opts     *genai.HTTPOptions
-		legacy   bool
-		runLevel bool
+		name           string
+		opts           *genai.HTTPOptions
+		approved       []string
+		legacyChangeID string
+		runLevel       bool
+		wantError      string
 	}{
 		{name: "authorization", opts: &genai.HTTPOptions{Headers: http.Header{"authorization": {"stub-token"}}}},
 		{name: "api key", opts: &genai.HTTPOptions{Headers: http.Header{"X-Goog-API-Key": {"stub-key"}}}},
 		{name: "endpoint", opts: &genai.HTTPOptions{BaseURL: "https://run.invalid"}},
-		{name: "legacy workflow", opts: &genai.HTTPOptions{Headers: http.Header{"Authorization": {"stub-token"}}}, legacy: true},
+		{
+			name: "legacy workflow", opts: &genai.HTTPOptions{Headers: http.Header{"Authorization": {"stub-token"}}},
+			legacyChangeID: "googleadk-worker-model-http-config",
+		},
 		{name: "run endpoint", opts: &genai.HTTPOptions{BaseURL: "https://run.invalid"}, runLevel: true},
+		{
+			name: "unapproved run header", opts: &genai.HTTPOptions{Headers: http.Header{"X-Gateway-Token": {"stub-token"}}},
+			runLevel: true, wantError: "approve non-secret request headers",
+		},
+		{
+			name: "credential header explicitly named", opts: &genai.HTTPOptions{Headers: http.Header{"X-API-Key": {"stub-key"}}},
+			approved: []string{"x-api-key"}, wantError: "approve non-secret request headers",
+		},
+		{name: "agent body callback", opts: bodyCallback, wantError: "ExtrasRequestProvider cannot cross the Activity boundary"},
+		{name: "run body callback", opts: bodyCallback, runLevel: true, wantError: "ExtrasRequestProvider cannot cross the Activity boundary"},
+		{
+			name: "legacy body callback", opts: bodyCallback, legacyChangeID: "googleadk-validate-model-request-http-options",
+			wantError: "ExtrasRequestProvider cannot cross the Activity boundary",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			build := agentBuild{modelName: "unregistered-model", userMessage: "hello"}
+			build := agentBuild{
+				modelName: "unregistered-model", userMessage: "hello",
+				modelOpts: []googleadk.ModelOption{googleadk.WithAllowedRequestHeaders(tc.approved...)},
+			}
 			if tc.runLevel {
 				if !googleadk.ADKAtLeast(t, "v2.9.0") {
 					t.Skip("run-level HTTP options require ADK v2.9.0")
@@ -390,24 +413,28 @@ func TestDurableModelRejectsWorkflowHTTPOverrides(t *testing.T) {
 			var s testsuite.WorkflowTestSuite
 			env, counter := newEnv(t, &s, googleadk.Config{})
 			wantActivities := 0
-			if tc.legacy {
+			if tc.legacyChangeID != "" {
 				wantActivities = 1
-				env.OnGetVersion("googleadk-worker-model-http-config", workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
+				env.OnGetVersion(tc.legacyChangeID, workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
 				env.SetOnActivityStartedListener(func(info *activity.Info, _ context.Context, args converter.EncodedValues) {
 					counter.record(info.ActivityType.Name)
 					var in struct {
-						Request             *model.LLMRequest
-						RejectedHTTPOptions bool
+						Request              *model.LLMRequest
+						HTTPOptionsRejection string
 					}
 					assert.NoError(t, args.Get(&in))
-					assert.True(t, in.RejectedHTTPOptions)
+					assert.NotEmpty(t, in.HTTPOptionsRejection)
 					assert.Nil(t, in.Request)
 				})
 			}
 			env.ExecuteWorkflow(func(ctx workflow.Context) (runResult, error) {
 				return runAgent(ctx, build)
 			})
-			requireNonRetryableModelError(t, env.GetWorkflowError(), "in the Worker ModelFactory")
+			wantError := tc.wantError
+			if wantError == "" {
+				wantError = "in the Worker ModelFactory"
+			}
+			requireNonRetryableModelError(t, env.GetWorkflowError(), wantError)
 			assert.Equal(t, wantActivities, counter.get(googleadk.InvokeModelActivityName))
 		})
 	}

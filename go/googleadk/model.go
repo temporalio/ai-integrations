@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -52,6 +53,7 @@ type TemporalModel struct {
 	nativeOutputSchema     *bool
 	runHTTPOptionsFilter   func(*genai.HTTPOptions) *genai.HTTPOptions
 	runLabelsFilter        func(map[string]string) map[string]string
+	allowedRequestHeaders  []string
 }
 
 // ModelOption configures a durable model before it is passed to ADK.
@@ -79,6 +81,18 @@ func WithRunHTTPOptionsFilter(filter func(*genai.HTTPOptions) *genai.HTTPOptions
 // Return nil to drop all run-level labels.
 func WithRunLabelsFilter(filter func(map[string]string) map[string]string) ModelOption {
 	return func(m *TemporalModel) { m.runLabelsFilter = filter }
+}
+
+// WithAllowedRequestHeaders approves non-secret HTTP request headers by name,
+// ignoring case. Their values are stored in Workflow History. Configure
+// authentication headers in the Worker ModelFactory. Keep the approved names
+// stable for in-flight Workflows.
+func WithAllowedRequestHeaders(names ...string) ModelOption {
+	allowed := make([]string, len(names))
+	for i, name := range names {
+		allowed[i] = http.CanonicalHeaderKey(name)
+	}
+	return func(m *TemporalModel) { m.allowedRequestHeaders = allowed }
 }
 
 // WithModelActivityOptions sets the base Activity options for the InvokeModel
@@ -161,15 +175,19 @@ func (m *TemporalModel) GenerateContent(ctx context.Context, req *model.LLMReque
 			StreamingTopic:         m.streamingTopic,
 			StreamingBatchInterval: m.streamingBatchInterval,
 		}
-		if hasWorkerHTTPOverrides(req) {
-			if workflow.GetVersion(wfCtx, "googleadk-worker-model-http-config", workflow.DefaultVersion, 1) != workflow.DefaultVersion {
-				yield(nil, workerModelHTTPConfigError())
+		if rejection := m.rejectRequestHTTPOptions(req); rejection != "" {
+			changeID := "googleadk-validate-model-request-http-options"
+			if rejection == workerModelHTTPConfig {
+				changeID = "googleadk-worker-model-http-config"
+			}
+			if workflow.GetVersion(wfCtx, changeID, workflow.DefaultVersion, 1) != workflow.DefaultVersion {
+				yield(nil, rejection.err())
 				return
 			}
 			// Keep the Activity command for replay. New Activity commands on
 			// this path carry only the reason for rejection.
 			in.Request = nil
-			in.RejectedHTTPOptions = true
+			in.HTTPOptionsRejection = rejection
 		}
 		// ADK has just drawn one ID for each tool and toolset it prepared. Start
 		// a new ID generator so the IDs it draws for this response do not depend
@@ -222,9 +240,47 @@ func hasWorkerHTTPOverrides(req *model.LLMRequest) bool {
 	return false
 }
 
-func workerModelHTTPConfigError() error {
-	return newApplicationError(ErrorTypeModel, false, nil,
-		"InvokeModel: configure Authorization and X-Goog-Api-Key headers and HTTPOptions.BaseURL in the Worker ModelFactory")
+type modelHTTPOptionsRejection string
+
+const (
+	workerModelHTTPConfig    modelHTTPOptionsRejection = "worker-config"
+	unapprovedRequestHeaders modelHTTPOptionsRejection = "unapproved-headers"
+	requestBodyCallback      modelHTTPOptionsRejection = "request-body-callback"
+)
+
+func (m *TemporalModel) rejectRequestHTTPOptions(req *model.LLMRequest) modelHTTPOptionsRejection {
+	if req == nil || req.Config == nil || req.Config.HTTPOptions == nil {
+		return ""
+	}
+	if hasWorkerHTTPOverrides(req) {
+		return workerModelHTTPConfig
+	}
+	opts := req.Config.HTTPOptions
+	if opts.ExtrasRequestProvider != nil {
+		return requestBodyCallback
+	}
+	for name := range opts.Headers {
+		name = http.CanonicalHeaderKey(name)
+		if name == "Cookie" || name == "Proxy-Authorization" || name == "X-Api-Key" || !slices.Contains(m.allowedRequestHeaders, name) {
+			return unapprovedRequestHeaders
+		}
+	}
+	return ""
+}
+
+func (r modelHTTPOptionsRejection) err() error {
+	var message string
+	switch r {
+	case workerModelHTTPConfig:
+		message = "configure Authorization and X-Goog-Api-Key headers and HTTPOptions.BaseURL in the Worker ModelFactory"
+	case unapprovedRequestHeaders:
+		message = "configure authentication headers in the Worker ModelFactory and approve non-secret request headers with googleadk.WithAllowedRequestHeaders"
+	case requestBodyCallback:
+		message = "HTTPOptions.ExtrasRequestProvider cannot cross the Activity boundary. Configure request-body callbacks in the Worker model"
+	default:
+		message = "unsupported model HTTP options"
+	}
+	return newApplicationError(ErrorTypeModel, false, nil, "InvokeModel: %s", message)
 }
 
 // rejectRemoteAgents returns an error when an agent below the agent making
@@ -368,9 +424,12 @@ type invokeModelInput struct {
 	// Request is the ADK LLM request, passed to the worker-side model as is.
 	// Request.Config carries the tool declarations the model needs.
 	Request *model.LLMRequest
-	// RejectedHTTPOptions replaces the request when an older Workflow still
-	// needs its Activity command for replay.
+	// RejectedHTTPOptions is read from Activities scheduled before
+	// HTTPOptionsRejection was introduced.
 	RejectedHTTPOptions bool `json:",omitempty"`
+	// HTTPOptionsRejection replaces the request when an older Workflow still
+	// needs its Activity command for replay.
+	HTTPOptionsRejection modelHTTPOptionsRejection `json:",omitempty"`
 	// Stream selects streaming mode (model called with stream=true, chunks
 	// published to StreamingTopic). The aggregated final response is still
 	// returned so replay stays deterministic.
@@ -419,7 +478,10 @@ func requestForModel(req *model.LLMRequest, llm model.LLM, name string) *model.L
 func (a *Activities) InvokeModel(ctx context.Context, in invokeModelInput) (*model.LLMResponse, error) {
 	log := activity.GetLogger(ctx)
 	if in.RejectedHTTPOptions || hasWorkerHTTPOverrides(in.Request) {
-		return nil, workerModelHTTPConfigError()
+		return nil, workerModelHTTPConfig.err()
+	}
+	if in.HTTPOptionsRejection != "" {
+		return nil, in.HTTPOptionsRejection.err()
 	}
 	if in.Request == nil {
 		return nil, newApplicationError(ErrorTypeModel, false, nil, "InvokeModel: nil request")

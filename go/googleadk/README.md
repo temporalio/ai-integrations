@@ -213,11 +213,19 @@ For Gemini, pass a `genai.ClientConfig` with `HTTPOptions.BaseURL` and
 `HTTPOptions.Headers` to `gemini.NewModel`. Set `ClientConfig.APIKey` for a
 Gemini API key. To select among configured endpoints, register them under
 distinct names in `Config.Models` and pass the chosen name to
-`NewModelWithCapabilities` in the Workflow. Durable model calls reject
-`Authorization` and `X-Goog-Api-Key` headers and `HTTPOptions.BaseURL` supplied
-on the request. Non-credential headers such as trace IDs can still come from
-the Workflow. Completed calls with these settings replay, and a pending call
-with any of these settings fails when an updated Worker executes it.
+`NewModelWithCapabilities` in the Workflow. Approve non-secret request headers
+with `WithAllowedRequestHeaders("X-Trace-ID")`. Header names match regardless
+of case, and the approved values are stored in Workflow History. Durable model
+calls reject unapproved headers, `Authorization`, `X-Goog-Api-Key`, `X-API-Key`,
+`Proxy-Authorization`, `Cookie`, and request-level `HTTPOptions.BaseURL`.
+Set static, non-secret request fields with `HTTPOptions.ExtraBody` and apply
+dynamic request-body customization inside the Worker model. A request with
+`HTTPOptions.ExtrasRequestProvider` fails before scheduling because the
+callback cannot cross the Activity boundary.
+
+Completed calls with these settings replay. Pending calls with an endpoint
+override, `Authorization`, or `X-Goog-Api-Key` fail when an updated Worker
+executes them.
 
 ## What you get
 
@@ -862,9 +870,6 @@ an upgrade would newly pass through ungated.
   - Per-user MCP credentials (`mcptoolset.Config.Auth` with a provider that
     reads the acting user): `agent.IdentityFromContext` finds no user in the
     MCP Activities.
-  - `GenerateContentConfig.HTTPOptions.ExtrasRequestProvider`: it is a
-    function, so it does not reach the Worker model, and nothing reports it.
-    `Headers` and `ExtraBody` do reach it.
 - Leave `runner.Config.ContextCache` unset for durable model calls, including
   streaming calls. ADK v2.9 and later use the runner's invocation to clean up
   caches when the session discards a response. The model call runs in an
