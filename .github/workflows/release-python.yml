@@ -194,7 +194,7 @@ jobs:
 
   publish-testpypi:
     name: Publish to TestPyPI
-    # dist-<plugin>-locked is built and verified by the test job's ubuntu dist cell
+    # dist-<plugin>-locked is built, verified and smoke-tested by the test job's ubuntu dist cell
     # (_python-plugin.yml, deps=locked): the published bytes are the tested bytes.
     needs: [prepare, test]
     if: >-
