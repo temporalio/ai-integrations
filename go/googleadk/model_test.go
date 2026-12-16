@@ -96,7 +96,7 @@ func TestRunnerContextCacheRejected(t *testing.T) {
 				}
 				return nil
 			})
-			requireContextCacheError(t, env.GetWorkflowError())
+			requireNonRetryableModelError(t, env.GetWorkflowError(), "leave runner.Config.ContextCache unset")
 			assert.Zero(t, counter.get(googleadk.InvokeModelActivityName))
 		})
 	}
@@ -114,16 +114,16 @@ func TestInvokeModelRejectsContextCache(t *testing.T) {
 	_, err = env.ExecuteActivity(googleadk.InvokeModelActivityName, map[string]any{
 		"Request": map[string]any{"Model": "unregistered-model", "CacheConfig": map[string]any{}},
 	})
-	requireContextCacheError(t, err)
+	requireNonRetryableModelError(t, err, "leave runner.Config.ContextCache unset")
 }
 
-func requireContextCacheError(t *testing.T, err error) {
+func requireNonRetryableModelError(t *testing.T, err error, message string) {
 	t.Helper()
 	var appErr *temporal.ApplicationError
 	require.ErrorAs(t, err, &appErr)
 	assert.Equal(t, googleadk.ErrorTypeModel, appErr.Type())
 	assert.True(t, appErr.NonRetryable())
-	assert.ErrorContains(t, err, "leave runner.Config.ContextCache unset")
+	assert.ErrorContains(t, err, message)
 }
 
 func TestModelOutputSchemaWithTools(t *testing.T) {
@@ -272,25 +272,21 @@ func TestDurableModelFiltersRunOptions(t *testing.T) {
 		t.Skip("ADK v2.9 adds run-level HTTP options and labels")
 	}
 
-	runHTTP := &genai.HTTPOptions{
-		Headers:      http.Header{"X-Trace": {"run-trace"}},
-		RetryOptions: &genai.HTTPRetryOptions{Attempts: new(int32(3))},
-	}
+	retryEnabled := &genai.HTTPRetryOptions{Attempts: new(int32(3))}
 	runLabels := map[string]string{"billing": "gemini"}
-	var runCfg agent.RunConfig
-	// These fields are unavailable when this test package builds with older ADK.
-	config := reflect.ValueOf(&runCfg).Elem()
-	config.FieldByName("HTTPOptions").Set(reflect.ValueOf(runHTTP))
-	config.FieldByName("Labels").Set(reflect.ValueOf(&runLabels))
-
 	for _, tc := range []struct {
-		name   string
-		opts   []googleadk.ModelOption
-		filter bool
+		name       string
+		retry      *genai.HTTPRetryOptions
+		opts       []googleadk.ModelOption
+		filter     bool
+		wantReject bool
 	}{
-		{name: "pass through"},
+		{name: "pass through without retries", retry: &genai.HTTPRetryOptions{Attempts: new(int32(1))}},
+		{name: "reject multiple attempts", retry: retryEnabled, wantReject: true},
+		{name: "reject default attempts", retry: &genai.HTTPRetryOptions{}, wantReject: true},
 		{
-			name: "filter before merge",
+			name:  "filter before merge",
+			retry: retryEnabled,
 			opts: []googleadk.ModelOption{
 				googleadk.WithRunHTTPOptionsFilter(func(opts *genai.HTTPOptions) *genai.HTTPOptions {
 					return &genai.HTTPOptions{Headers: opts.Headers}
@@ -301,7 +297,15 @@ func TestDurableModelFiltersRunOptions(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			runHTTP := &genai.HTTPOptions{Headers: http.Header{"X-Trace": {"run-trace"}}, RetryOptions: tc.retry}
+			var runCfg agent.RunConfig
+			// These fields are unavailable when this test package builds with older ADK.
+			config := reflect.ValueOf(&runCfg).Elem()
+			config.FieldByName("HTTPOptions").Set(reflect.ValueOf(runHTTP))
+			config.FieldByName("Labels").Set(reflect.ValueOf(&runLabels))
+
 			backend := &ruleModel{name: "filtered-worker", rule: func(req *model.LLMRequest) *model.LLMResponse {
+				assert.False(t, tc.wantReject, "requests that enable retries must not reach the Worker model")
 				if assert.NotNil(t, req.Config) && assert.NotNil(t, req.Config.HTTPOptions) {
 					httpOpts := req.Config.HTTPOptions
 					assert.Equal(t, "agent-value", httpOpts.Headers.Get("X-Agent"))
@@ -333,10 +337,30 @@ func TestDurableModelFiltersRunOptions(t *testing.T) {
 					userMessage: "hi",
 				})
 			})
-			require.NoError(t, env.GetWorkflowError())
 			assert.Equal(t, 1, counter.get(googleadk.InvokeModelActivityName))
+			if tc.wantReject {
+				requireNonRetryableModelError(t, env.GetWorkflowError(), "HTTPOptions.RetryOptions enables model SDK retries")
+				return
+			}
+			require.NoError(t, env.GetWorkflowError())
 		})
 	}
+}
+
+func TestInvokeModelRejectsHTTPRetriesBeforeResolvingModel(t *testing.T) {
+	acts, err := googleadk.NewActivities(googleadk.Config{})
+	require.NoError(t, err)
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestActivityEnvironment()
+	env.RegisterActivityWithOptions(acts.InvokeModel, activity.RegisterOptions{Name: googleadk.InvokeModelActivityName})
+	req := &model.LLMRequest{
+		Model: "unregistered-model",
+		Config: &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{
+			RetryOptions: &genai.HTTPRetryOptions{},
+		}},
+	}
+	_, err = env.ExecuteActivity(googleadk.InvokeModelActivityName, map[string]any{"Request": req})
+	requireNonRetryableModelError(t, err, "HTTPOptions.RetryOptions enables model SDK retries")
 }
 
 func TestFakeModelAdapterDuringAgentConstruction(t *testing.T) {

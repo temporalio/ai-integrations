@@ -387,6 +387,9 @@ func (a *Activities) InvokeModel(ctx context.Context, in invokeModelInput) (*mod
 	if err := rejectContextCache(in.Request); err != nil {
 		return nil, err
 	}
+	if err := rejectModelHTTPRetries(in.Request); err != nil {
+		return nil, err
+	}
 	// The Activity's HeartbeatTimeout (the 10-second default, or one the user set
 	// themselves) counts from Activity start, and a model can legitimately stay
 	// silent past it before its first output (thinking models, large-context
@@ -426,6 +429,19 @@ func (a *Activities) InvokeModel(ctx context.Context, in invokeModelInput) (*mod
 			"model %q returned no response", name)
 	}
 	return agg, nil
+}
+
+// Request-level retry options override the Worker model's client settings.
+func rejectModelHTTPRetries(req *model.LLMRequest) error {
+	if req.Config == nil || req.Config.HTTPOptions == nil {
+		return nil
+	}
+	retry := req.Config.HTTPOptions.RetryOptions
+	if retry != nil && (retry.Attempts == nil || *retry.Attempts > 1) {
+		return newApplicationError(ErrorTypeModel, false, nil,
+			"InvokeModel: HTTPOptions.RetryOptions enables model SDK retries. Leave it unset or set Attempts to 1 and configure the Activity RetryPolicy with googleadk.WithModelActivityOptions")
+	}
+	return nil
 }
 
 // startPeriodicHeartbeats records Activity heartbeats on a fixed interval until

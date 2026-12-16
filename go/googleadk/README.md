@@ -425,7 +425,11 @@ runs. Put credential headers in the Worker model's configuration.
   `InvokeModel` decides which. Other errors without a status are retried.
 - **Disable model-SDK retries in your `ModelFactory`.** `InvokeModel` already runs
   under Temporal's `RetryPolicy`; leaving the model client's own retries on retries
-  a transient failure twice over. Let Temporal own retries.
+  a transient failure twice over. `InvokeModel` rejects request-level
+  `HTTPOptions.RetryOptions` that enable SDK retries, including overrides from
+  `agent.RunConfig.HTTPOptions` on ADK v2.9 and later. Leave `RetryOptions` unset
+  or set its `Attempts` to `0` or `1`. Use `WithModelActivityOptions` to configure
+  the Activity's retry policy.
 - **Test without a live LLM.** `testing.go` ships `FakeModel`, `FakeMCPServer`, and
   `TextResponse` / `FunctionCallResponse` so you can unit-test workflows with no
   network. The test environments do not run plugins; register the Activities
