@@ -18,11 +18,12 @@ import (
 // yields the next scripted response (the last one repeats once exhausted).
 // Use AsLLM to pass it to ADK v2.9.
 type FakeModel struct {
-	name      string
 	responses []*model.LLMResponse
 
 	mu   sync.Mutex
+	name string
 	next int
+	llm  *modelWithCapabilities
 }
 
 // NewFakeModel builds a FakeModel named "fake-model" that replays responses in
@@ -32,14 +33,24 @@ func NewFakeModel(responses ...*model.LLMResponse) *FakeModel {
 }
 
 // WithName overrides the model name (the key used in Config.Models and set on
-// LLMRequest.Model). It returns the receiver for chaining.
+// LLMRequest.Model). Set the name before running the agent. It returns the
+// receiver for chaining.
 func (m *FakeModel) WithName(name string) *FakeModel {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.name = name
+	if m.llm != nil {
+		m.llm.LLM = defaultCapabilityDelegate(name)
+	}
 	return m
 }
 
 // Name reports the fake model's name.
-func (m *FakeModel) Name() string { return m.name }
+func (m *FakeModel) Name() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.name
+}
 
 // GenerateContent yields the next scripted response.
 func (m *FakeModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {

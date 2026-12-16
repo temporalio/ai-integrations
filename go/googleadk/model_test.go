@@ -12,6 +12,8 @@ import (
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
 
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
@@ -133,6 +135,57 @@ func TestZeroValueFakeModelWithOutputSchemaAndTools(t *testing.T) {
 	})
 	require.NoError(t, env.GetWorkflowError())
 	assert.Zero(t, counter.get(googleadk.InvokeModelActivityName))
+}
+
+func TestRenamedFakeModelOutputSchemaWithTools(t *testing.T) {
+	const geminiName = "publishers/google/models/Gemini-2.5-flash"
+	for _, tc := range []struct {
+		name, from, to string
+		wantNative     bool
+	}{
+		{name: "rename to Gemini", from: "fake-model", to: geminiName},
+		{name: "rename from Gemini", from: geminiName, to: "fake-model", wantNative: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := googleadk.NewFakeModel(googleadk.TextResponse(`{"city":"Paris"}`)).WithName(tc.from)
+			llm := googleadk.AsLLM(fake)
+			fake.WithName(tc.to)
+
+			lookup, err := noopTool("lookup", "Look up a city")
+			require.NoError(t, err)
+			schema := &genai.Schema{
+				Type:       genai.TypeObject,
+				Properties: map[string]*genai.Schema{"city": {Type: genai.TypeString}},
+				Required:   []string{"city"},
+			}
+			var gotRequest *model.LLMRequest
+			root, err := llmagent.New(llmagent.Config{
+				Name:         "assistant",
+				Model:        llm,
+				OutputSchema: schema,
+				Tools:        []tool.Tool{lookup},
+				BeforeModelCallbacks: []llmagent.BeforeModelCallback{
+					func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+						gotRequest = req
+						return nil, nil
+					},
+				},
+			})
+			require.NoError(t, err)
+			_, err = runNatively(t, root, "Name a city")
+			require.NoError(t, err)
+			require.NotNil(t, gotRequest)
+			require.NotNil(t, gotRequest.Config)
+			assert.Equal(t, tc.to, gotRequest.Model)
+			if tc.wantNative {
+				assert.Equal(t, schema, gotRequest.Config.ResponseSchema)
+				assert.ElementsMatch(t, []string{"lookup"}, declaredNames(gotRequest))
+			} else {
+				assert.Nil(t, gotRequest.Config.ResponseSchema)
+				assert.ElementsMatch(t, []string{"lookup", "set_model_response"}, declaredNames(gotRequest))
+			}
+		})
+	}
 }
 
 // TestModelFactoryLookupByName proves the Activity reconstructs the model from

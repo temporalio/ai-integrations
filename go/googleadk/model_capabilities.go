@@ -30,18 +30,37 @@ func AsLLM(m Model) model.LLM {
 		return llm
 	}
 
-	// Preserve how ADK before v2.9 selected the strategy, including qualified
-	// model names. TemporalModel can declare the Worker model's support.
-	name := m.Name()
-	nativeSchema := !geminiNameRE.MatchString(name[strings.LastIndexByte(name, '/')+1:])
-	if temporalModel, ok := m.(*TemporalModel); ok && temporalModel.nativeOutputSchema != nil {
-		nativeSchema = *temporalModel.nativeOutputSchema
+	if fake, ok := m.(*FakeModel); ok {
+		return fake.asLLM()
 	}
-	delegate := toolSchemaDelegate
-	if nativeSchema {
-		delegate = nativeSchemaDelegate
+
+	delegate := defaultCapabilityDelegate(m.Name())
+	if temporalModel, ok := m.(*TemporalModel); ok && temporalModel.nativeOutputSchema != nil {
+		delegate = capabilityDelegate(*temporalModel.nativeOutputSchema)
 	}
 	return &modelWithCapabilities{LLM: delegate, model: m}
+}
+
+func defaultCapabilityDelegate(name string) model.LLM {
+	// Preserve the pre-v2.9 strategy for model names, including qualified names.
+	modelName := name[strings.LastIndexByte(name, '/')+1:]
+	return capabilityDelegate(!geminiNameRE.MatchString(modelName))
+}
+
+func capabilityDelegate(nativeSchema bool) model.LLM {
+	if nativeSchema {
+		return nativeSchemaDelegate
+	}
+	return toolSchemaDelegate
+}
+
+func (m *FakeModel) asLLM() model.LLM {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.llm == nil {
+		m.llm = &modelWithCapabilities{LLM: defaultCapabilityDelegate(m.name), model: m}
+	}
+	return m.llm
 }
 
 // Embedding model.LLM supplies Capabilities on ADK v2.9 without referring
