@@ -51,8 +51,8 @@ func adaptModel(m modelAdapterInput) model.LLM {
 	return &modelWithCapabilities{LLM: delegate, model: m, name: name}
 }
 
-// Embedding model.LLM supplies Capabilities on ADK v2.9 without referring
-// to the return type that was absent in earlier versions. The selected
+// Embedding model.LLM supplies Capabilities starting with ADK v2.9 without
+// referring to the return type that was absent in earlier versions. The selected
 // delegate and name are immutable once the adapter is constructed.
 type modelWithCapabilities struct {
 	model.LLM

@@ -16,7 +16,7 @@ import (
 // users can test their workflows through the plugin without a live LLM endpoint.
 // Register it via a ModelFactory keyed by its Name. Each call to GenerateContent
 // yields the next scripted response (the last one repeats once exhausted).
-// Use NewFakeModelWithCapabilities to create a fake for ADK v2.9.
+// Use NewFakeModelWithCapabilities for ADK v2.9 and later.
 type FakeModel struct {
 	responses []*model.LLMResponse
 

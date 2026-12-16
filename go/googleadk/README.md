@@ -44,7 +44,7 @@ This package depends on the deterministic ADK `platform` seams
 (`WithTimeProvider`, `WithUUIDProvider`, `WithTaskRunner`), `tool/toolutils.PackTool`,
 and the `model.NewLLM` registry lookup from upstream `google.golang.org/adk/v2`
 (the registry itself stays application-owned; this package never registers into it).
-This package requires Go 1.26.10+ and supports ADK v2.6.0 through v2.9.x.
+This package requires Go 1.26.12+ and supports ADK v2.6.0 through v2.10.x.
 `NewModelWithCapabilities` returns a `TemporalModelWithCapabilities`
 ready to use with any supported ADK version. For a scripted model in tests,
 use `NewFakeModelWithCapabilities(name, responses...)`. `NewModel` and
@@ -194,7 +194,7 @@ is sent as it is.
 
 When an agent configures both an output schema and tools,
 `NewModelWithCapabilities` preserves the older ADK defaults. Gemini model names use ADK's `set_model_response` tool,
-and other names use native schemas. On ADK v2.9, pass
+and other names use native schemas. On ADK v2.9 and later, pass
 `WithNativeOutputSchemaAndTools` to `NewModelWithCapabilities` to declare the Worker model's
 support for sending both in one request. Keep the setting stable for
 in-flight Workflows.

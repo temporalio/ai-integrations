@@ -55,8 +55,8 @@ type TemporalModel struct {
 // ModelOption configures a durable model before it is passed to ADK.
 type ModelOption func(*TemporalModel)
 
-// WithNativeOutputSchemaAndTools tells ADK v2.9 whether the Worker model
-// accepts a native output schema and tools in the same request. Pass it to
+// WithNativeOutputSchemaAndTools tells ADK v2.9 and later whether the Worker
+// model accepts a native output schema and tools in the same request. Pass it to
 // NewModelWithCapabilities. Earlier ADK versions choose the strategy from
 // the model name. Keep this setting stable for in-flight Workflows.
 func WithNativeOutputSchemaAndTools(supported bool) ModelOption {
