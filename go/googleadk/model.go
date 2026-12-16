@@ -42,6 +42,8 @@ func StreamServer(ctx workflow.Context) error {
 // model.LLM is reconstructed worker-side by a ModelFactory (see Config.Models /
 // NewActivities) keyed by the model name. Only the model name crosses into the
 // workflow — credentials never leave the worker. Construct it with NewModel.
+// With ADK v2.9, a zero TemporalModel can panic when ADK checks its model
+// capabilities.
 type TemporalModel struct {
 	modelCapabilityDelegate
 	name                   string

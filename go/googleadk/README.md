@@ -49,6 +49,15 @@ building with ADK v2.9, custom `model.LLM` implementations must provide
 `Capabilities() model.Capabilities`. This package requires Go 1.26.10+.
 The replay-safe telemetry gate composes `workflow.IsReadOnly`.
 
+**Before upgrading to ADK v2.9**, replace zero-value `TemporalModel` and
+`FakeModel` instances used as agent models with `NewModel("")` and
+`NewFakeModel().WithName("")`, respectively. ADK v2.9 can panic when it checks
+the capabilities of a zero-value adapter for an agent with an output schema
+and tools or toolsets. Both replacements preserve the empty model name, so an
+explicit factory registered under `""` still resolves, and ADK uses the
+native output schema as before. Deploy the constructor changes while using
+your current ADK version.
+
 ADK's agent loop runs in your Workflow, so an ADK release can change what a
 History replays into. Treat an ADK upgrade as a Workflow code change: let open
 runs finish first, or keep them on their Workers with Worker Versioning. ADK

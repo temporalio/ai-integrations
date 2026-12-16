@@ -16,7 +16,8 @@ import (
 // users can test their workflows through the plugin without a live LLM endpoint.
 // Register it via a ModelFactory keyed by its Name. Each call to GenerateContent
 // yields the next scripted response (the last one repeats once exhausted).
-// Construct it with NewFakeModel.
+// Construct it with NewFakeModel. With ADK v2.9, a zero FakeModel used as an
+// agent's model can panic when ADK checks its model capabilities.
 type FakeModel struct {
 	modelCapabilityDelegate
 	name      string

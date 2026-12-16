@@ -60,6 +60,9 @@ func TestModelOutputSchemaWithTools(t *testing.T) {
 	}{
 		{name: "Gemini default", modelName: "publishers/google/models/Gemini-3-flash"},
 		{name: "custom model default", modelName: "custom-model", wantNative: true},
+		// NewModel("") replaces a zero TemporalModel while preserving its
+		// factory lookup and structured-output behavior.
+		{name: "empty model name", modelName: "", wantNative: true},
 		{
 			name:       "Gemini with native support",
 			modelName:  "gemini-3-flash",
