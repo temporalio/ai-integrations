@@ -534,15 +534,9 @@ server = temporal_mcp_server("weather")
 agent = Agent(name="weather", mcp_servers=[server])
 ```
 
-For Nexus-backed tools, replace the factory with a `NexusService` registration.
-`NexusService` needs the `nexus` extra of `temporalio-mcp`, which requires
-`temporalio>=1.38.0`:
-
-```bash
-uv add "temporalio-mcp[nexus]"
-```
-
-The workflow keeps the same `temporal_mcp_server("weather")` call:
+For Nexus-backed tools, register a `NexusService` instead of a factory. It
+needs `temporalio-mcp[nexus]`, which requires `temporalio>=1.38.0`. The
+workflow keeps the same `temporal_mcp_server("weather")` call:
 
 ```python
 from temporalio.mcp import NexusService
@@ -555,16 +549,18 @@ plugin = OpenAIAgentsPlugin(
 )
 ```
 
-You can also register the name on a separate `temporalio.mcp.MCPPlugin`.
-Discovery and tool calls delegate to `NexusMCPClient` directly in the workflow,
-including async Nexus tools. The OpenAI adapter keeps tool filtering, approvals
-and guardrails in the workflow. Nexus registrations reject Activity options,
-factory arguments, request metadata, prompts and resources.
-
-The Nexus `list_tools` operation must return all tools in one response. The
-client ignores `nextCursor`, so the agent does not see tools on later pages.
-
-Inputs and results are recorded in history and subject to its payload size limit. Keep registrations stable for in-flight runs; switching an existing name between Activities and Nexus requires a new name with a workflow patch, or Worker Deployment Versioning.
+Tool filtering, approvals and guardrails still run in the workflow. Nexus does
+not support request metadata. The Agents SDK sends a tool's `_meta` and the
+`tool_meta_resolver` result with every call, so discovery fails with
+`MCPUnsupportedOption` when a Nexus server has a `tool_meta_resolver` or a
+listed tool has `_meta`. Remove the `_meta` or exclude the tool with
+`tool_filter`. A failed Nexus tool call reaches the model as tool output with
+`is_error=True`, and `failure_error_function` is not called. When a
+`Runner.run()` run stops, it waits for its Nexus tool calls to end, as it does
+for `nexus_operation_as_tool`; `Runner.run_streamed()` does not wait. See
+[Nexus-backed tools](https://github.com/temporalio/ai-integrations/tree/main/python/mcp#nexus-backed-tools)
+in the `temporalio-mcp` README for the supported options, limits and how to move
+an existing name to Nexus.
 
 Configure transport, connection, retry, and message-handling behavior on the
 worker-side OpenAI `MCPServer`. Configure workflow-facing behavior such as
@@ -612,10 +608,11 @@ fails replay with a nondeterminism error. Moving a resolver or guardrail there
 is a workflow change too, so guard it with `workflow.patched()` or let open runs
 finish first.
 
-For factory registrations, every MCP operation is a Temporal Activity. The workflow-side tool list is
-cached by default; pass `cache_tools_list=False` to refresh it on every Agents
-SDK listing. A parameterless factory's connection is also reused for up to five
-idle minutes when it negotiates the modern, sessionless protocol. Set
+For factory registrations, every MCP operation is a Temporal Activity. The
+workflow-side tool list is cached by default; pass `cache_tools_list=False` to
+refresh it on every Agents SDK listing. A parameterless factory's connection is
+also reused for up to five idle minutes when it negotiates the modern,
+sessionless protocol. Set
 `mcp_connection_idle_timeout=None` to keep cached modern connections until
 plugin shutdown, or `timedelta(0)` to close them as soon as they become idle.
 Connections that negotiate a legacy handshake are closed after the current

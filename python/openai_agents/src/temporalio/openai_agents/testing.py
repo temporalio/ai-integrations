@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from agents import (
     AgentOutputSchemaBase,
@@ -17,7 +17,6 @@ from agents import (
     Usage,
 )
 from agents.items import TResponseOutputItem, TResponseStreamEvent
-from agents.mcp import MCPServer
 from openai.types.responses import (
     ResponseFunctionToolCall,
     ResponseOutputMessage,
@@ -30,22 +29,14 @@ from temporalio.openai_agents._mcp import (
     StatelessMCPServerProvider,
 )
 from temporalio.openai_agents._model_parameters import ModelActivityParameters
-from temporalio.openai_agents._temporal_openai_agents import OpenAIAgentsPlugin
+from temporalio.openai_agents._temporal_openai_agents import (
+    OpenAIAgentsPlugin,
+    _MCPServerValue,  # pyright: ignore[reportPrivateUsage]
+)
 from temporalio.openai_agents._temporal_worker_env_ref import (
     AllowAllWorkerEnvVars,
     _snapshot_resolvable_env_vars,
 )
-
-# Bound at run time, so typing.get_type_hints() can resolve the annotations of
-# AgentEnvironment. The mcp extra is optional.
-if TYPE_CHECKING:
-    from temporalio.mcp import NexusService
-else:
-    try:
-        from temporalio.mcp import NexusService
-    except ImportError:
-        # Without the mcp extra, no caller can pass a NexusService.
-        NexusService = Any
 
 __all__ = [
     "AgentEnvironment",
@@ -206,7 +197,7 @@ class AgentEnvironment:
         use_otel_instrumentation: bool = False,
         resolvable_worker_env_vars: Collection[str] | AllowAllWorkerEnvVars = (),
         *,
-        mcp_servers: "Mapping[str, Callable[..., MCPServer] | NexusService] | None" = None,
+        mcp_servers: Mapping[str, _MCPServerValue] | None = None,
         mcp_connection_idle_timeout: timedelta | None = timedelta(minutes=5),
     ) -> None:
         """Initialize the AgentEnvironment.

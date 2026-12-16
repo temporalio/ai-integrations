@@ -1,8 +1,10 @@
 """Run an OpenAI agent with the shared Nexus MCP registration."""
 
+import asyncio
 import subprocess
 import sys
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -16,10 +18,18 @@ from mcp.server.mcpserver import MCPServer as SDKMCPServer
 from mcp.types import Tool
 
 from temporalio import nexus, nexusmcp, workflow
-from temporalio.client import Client
+from temporalio.client import (
+    Client,
+    WorkflowExecutionStatus,
+    WorkflowFailureError,
+    WorkflowHistory,
+)
 from temporalio.exceptions import ApplicationError
 from temporalio.mcp import MCPPlugin, NexusService, TemporalMCPClient
-from temporalio.openai_agents import ModelActivityParameters
+from temporalio.openai_agents import ModelActivityParameters, OpenAIAgentsPlugin
+from temporalio.openai_agents._temporal_mcp_server import (  # pyright: ignore[reportPrivateUsage]
+    _TemporalMCPServer,
+)
 from temporalio.openai_agents.testing import (
     AgentEnvironment,
     ResponseBuilders,
@@ -217,7 +227,266 @@ def test_constructor_annotations_resolve(block_mcp: bool) -> None:
         + "import inspect\n"
         + "from temporalio.openai_agents import OpenAIAgentsPlugin\n"
         + "from temporalio.openai_agents.testing import AgentEnvironment\n"
-        + "typing.get_type_hints(AgentEnvironment.__init__)\n"
-        + "inspect.get_annotations(OpenAIAgentsPlugin.__init__, eval_str=True)\n"
+        + "import pydantic\n"
+        + "for hints in (\n"
+        + "    typing.get_type_hints(AgentEnvironment.__init__),\n"
+        + "    inspect.get_annotations(OpenAIAgentsPlugin.__init__, eval_str=True),\n"
+        + "):\n"
+        # The evaluated type must be usable, not only resolvable.
+        + "    adapter = pydantic.TypeAdapter(hints['mcp_servers'])\n"
+        + "    assert adapter.validate_python({'server': print}) == {'server': print}\n"
+        # A value that is not a factory fails, also without the mcp extra.
+        + "    try:\n"
+        + "        adapter.validate_python({'server': 42})\n"
+        + "    except pydantic.ValidationError:\n"
+        + "        pass\n"
+        + "    else:\n"
+        + "        raise AssertionError('42 was accepted')\n"
+        + (
+            ""
+            if block_mcp
+            else "from temporalio.mcp import NexusService\n"
+            "nexus = {'n': NexusService(service='s', endpoint='e')}\n"
+            "for hints in (\n"
+            "    typing.get_type_hints(AgentEnvironment.__init__),\n"
+            "    inspect.get_annotations(OpenAIAgentsPlugin.__init__, eval_str=True),\n"
+            "):\n"
+            "    adapter = pydantic.TypeAdapter(hints['mcp_servers'])\n"
+            "    assert adapter.validate_python(nexus) == nexus\n"
+        )
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@nexusrpc.service
+@nexusmcp.service
+class MetaTools:
+    plain: nexusrpc.Operation[dict[str, str], str]
+    with_meta: nexusrpc.Operation[dict[str, str], str]
+
+
+@nexusrpc.handler.service_handler(service=MetaTools)
+@nexusmcp.service_handler
+class MetaToolsHandler:
+    @nexusmcp.tool(description="A tool without _meta")
+    @nexusrpc.handler.sync_operation
+    async def plain(
+        self, _ctx: nexusrpc.handler.StartOperationContext, _input: dict[str, str]
+    ) -> str:
+        return "plain result"
+
+    @nexusmcp.tool(description="A tool with _meta", meta={"ui": {"uri": "ui://x"}})
+    @nexusrpc.handler.sync_operation
+    async def with_meta(
+        self, _ctx: nexusrpc.handler.StartOperationContext, _input: dict[str, str]
+    ) -> str:
+        raise AssertionError("a tool with _meta must not be called")
+
+
+@workflow.defn
+class MetaToolsAgentWorkflow:
+    @workflow.run
+    async def run(self, filtered: bool) -> str:
+        server = temporal_mcp_server(
+            "meta",
+            tool_filter={"allowed_tool_names": ["plain"]} if filtered else None,
+        )
+        agent = Agent[None](name="Meta", mcp_servers=[server])
+        return (await Runner.run(agent, "Use plain")).final_output
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+async def test_nexus_tool_meta_fails_at_discovery(
+    client: Client, env: WorkflowEnvironment, filtered: bool
+) -> None:
+    endpoint = f"meta-{uuid4()}"
+    async with AgentEnvironment(
+        model=TestModel.returning_responses(
+            [
+                ResponseBuilders.tool_call("{}", "plain"),
+                ResponseBuilders.output_message("done"),
+            ]
+        ),
+        model_params=ModelActivityParameters(
+            start_to_close_timeout=timedelta(seconds=10)
+        ),
+        mcp_servers={"meta": NexusService(service="MetaTools", endpoint=endpoint)},
+    ) as environment:
+        client = environment.applied_on_client(client)
+        async with new_worker(
+            client,
+            MetaToolsAgentWorkflow,
+            nexus_service_handlers=[MetaToolsHandler()],
+        ) as worker:
+            await env.create_nexus_endpoint(endpoint, worker.task_queue)
+            handle = await client.start_workflow(
+                MetaToolsAgentWorkflow.run,
+                filtered,
+                id=f"meta-agent-{uuid4()}",
+                task_queue=worker.task_queue,
+                execution_timeout=timedelta(seconds=30),
+            )
+            if filtered:
+                # The filter removes the tool with _meta, so the run can use
+                # the other tool.
+                assert await handle.result() == "done"
+                return
+            with pytest.raises(WorkflowFailureError) as failure:
+                await handle.result()
+    error: BaseException | None = failure.value
+    while error is not None and not (
+        isinstance(error, ApplicationError) and error.type == "MCPUnsupportedOption"
+    ):
+        error = error.__cause__
+    assert error is not None, "the run did not fail with MCPUnsupportedOption"
+    assert "with_meta" in str(error)
+
+
+@pytest.mark.parametrize("meta", [{}, {"ui": {"uri": "ui://x"}}])
+def test_nexus_tool_meta_check_rejects_any_meta(
+    monkeypatch: pytest.MonkeyPatch, meta: dict[str, Any]
+) -> None:
+    # nexusmcp.tool drops an empty meta, so call the check directly.
+    server = _TemporalMCPServer(TemporalMCPClient("meta"))
+    monkeypatch.setattr(server, "_uses_nexus", lambda: True)
+    plain = Tool(name="plain", input_schema={"type": "object"})
+    tagged = Tool(name="tagged", input_schema={"type": "object"}, _meta=meta)
+    assert server._check_nexus_tools([plain]) == [plain]
+    with pytest.raises(ApplicationError) as failure:
+        server._check_nexus_tools([plain, tagged])
+    assert failure.value.type == "MCPUnsupportedOption"
+    assert "tagged" in str(failure.value)
+
+
+async def test_nexus_meta_resolver_fails_before_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = TemporalMCPClient("meta")
+
+    async def list_tools() -> Any:
+        raise AssertionError("discovery must not start")
+
+    monkeypatch.setattr(client, "list_tools", list_tools)
+    server = _TemporalMCPServer(client, tool_meta_resolver=lambda _context: None)
+    monkeypatch.setattr(server, "_uses_nexus", lambda: True)
+    with pytest.raises(ApplicationError) as failure:
+        await server.list_tools()
+    assert failure.value.type == "MCPUnsupportedOption"
+    assert "tool_meta_resolver" in str(failure.value)
+
+
+@nexusrpc.service
+@nexusmcp.service
+class HeldTools:
+    hold: nexusrpc.Operation[dict[str, str], str]
+
+
+@workflow.defn
+class HeldToolWorkflow:
+    @workflow.run
+    async def run(self, _input: dict[str, str]) -> str:
+        await workflow.wait_condition(lambda: False)
+        return "unreachable"
+
+
+@nexusrpc.handler.service_handler(service=HeldTools)
+@nexusmcp.service_handler
+class HeldToolsHandler:
+    @nexusmcp.tool(description="Run until cancelled")
+    @nexus.workflow_run_operation
+    async def hold(
+        self, ctx: nexus.WorkflowRunOperationContext, input: dict[str, str]
+    ) -> nexus.WorkflowHandle[str]:
+        return await ctx.start_workflow(HeldToolWorkflow.run, input, id=input["id"])
+
+
+@workflow.defn
+class HeldMCPAgentWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        agent = Agent[None](name="Holder", mcp_servers=[temporal_mcp_server("held")])
+        return (await Runner.run(agent, "Hold")).final_output
+
+
+async def test_workflow_cancel_waits_for_nexus_mcp_tool_cancellation(
+    client: Client, env: WorkflowEnvironment
+) -> None:
+    endpoint = f"held-{uuid4()}"
+    held_id = f"held-tool-{uuid4()}"
+    async with AgentEnvironment(
+        model=TestModel.returning_responses(
+            [ResponseBuilders.tool_call(f'{{"id":"{held_id}"}}', "hold")]
+        ),
+        model_params=ModelActivityParameters(
+            start_to_close_timeout=timedelta(seconds=10)
+        ),
+        # WAIT_COMPLETED is the default cancellation type.
+        mcp_servers={"held": NexusService(service="HeldTools", endpoint=endpoint)},
+    ) as environment:
+        client = environment.applied_on_client(client)
+        async with new_worker(
+            client,
+            HeldMCPAgentWorkflow,
+            HeldToolWorkflow,
+            nexus_service_handlers=[HeldToolsHandler()],
+        ) as worker:
+            await env.create_nexus_endpoint(endpoint, worker.task_queue)
+            handle = await client.start_workflow(
+                HeldMCPAgentWorkflow.run,
+                id=f"held-agent-{uuid4()}",
+                task_queue=worker.task_queue,
+                execution_timeout=timedelta(seconds=30),
+            )
+            # Cancel only after the workflow task that processes the start
+            # completes, so the cancel does not race the start.
+            started = False
+            async with asyncio.timeout(10):
+                async for event in handle.fetch_history_events(wait_new_event=True):
+                    if event.HasField("nexus_operation_started_event_attributes"):
+                        started = True
+                    elif started and event.HasField(
+                        "workflow_task_completed_event_attributes"
+                    ):
+                        break
+            await handle.cancel()
+            with pytest.raises(WorkflowFailureError):
+                await handle.result()
+            history = await handle.fetch_history()
+
+        types = [event.WhichOneof("attributes") for event in history.events]
+        # The workflow closes only after the Nexus operation is cancelled.
+        assert types.index("nexus_operation_canceled_event_attributes") < types.index(
+            "workflow_execution_canceled_event_attributes"
+        )
+        tool = client.get_workflow_handle(held_id)
+        assert (await tool.describe()).status == WorkflowExecutionStatus.CANCELED
+        await Replayer(
+            workflows=[HeldMCPAgentWorkflow],
+            plugins=[environment.openai_agents_plugin],
+        ).replay_workflow(history)
+
+
+async def test_replay_nexus_mcp_cancel_recorded_without_wait() -> None:
+    # Recorded with the adapter before the wait patch: the workflow closed right
+    # after the cancel, without waiting for the Nexus tool operation.
+    path = (
+        Path(__file__).with_name("histories")
+        / "2.x"
+        / "nexus-mcp-cancel-without-wait-workflow-history.json"
+    )
+    history = WorkflowHistory.from_json("held", path.read_text())
+    endpoint = next(
+        event.nexus_operation_scheduled_event_attributes.endpoint
+        for event in history.events
+        if event.HasField("nexus_operation_scheduled_event_attributes")
+    )
+    await Replayer(
+        workflows=[HeldMCPAgentWorkflow],
+        plugins=[
+            OpenAIAgentsPlugin(
+                mcp_servers={
+                    "held": NexusService(service="HeldTools", endpoint=endpoint)
+                }
+            )
+        ],
+    ).replay_workflow(history)

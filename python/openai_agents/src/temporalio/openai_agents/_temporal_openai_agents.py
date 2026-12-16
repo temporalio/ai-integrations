@@ -21,6 +21,7 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager, contextmanager
 from datetime import timedelta
+from typing import TYPE_CHECKING, TypeAlias
 
 import pydantic
 import pydantic_core
@@ -72,8 +73,22 @@ from temporalio.plugin import SimplePlugin
 from temporalio.worker import Worker, WorkflowRunner
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
-if typing.TYPE_CHECKING:
+# The value type of mcp_servers. It is bound at run time, so the evaluated
+# constructor annotations are usable types. Without the optional mcp extra, no
+# caller can pass a NexusService, so the type is only the factory.
+if TYPE_CHECKING:
     from temporalio.mcp import NexusService
+
+    _MCPServerValue: TypeAlias = Callable[..., MCPServer] | NexusService
+else:
+    try:
+        from temporalio.mcp import NexusService
+    except ImportError:
+        _MCPServerValue = Callable[..., MCPServer]
+    else:
+        _MCPServerValue = Callable[..., MCPServer] | NexusService
+
+if typing.TYPE_CHECKING:
     from temporalio.openai_agents import (
         SandboxClientProvider,
         StatefulMCPServerProvider,
@@ -461,10 +476,7 @@ class OpenAIAgentsPlugin(SimplePlugin):
         use_otel_instrumentation: bool = False,
         resolvable_worker_env_vars: Collection[str] | AllowAllWorkerEnvVars = (),
         *,
-        # Only the inner type is a string, so inspect.get_annotations() with
-        # eval_str=True resolves without the optional temporalio.mcp package.
-        mcp_servers: Mapping[str, "Callable[..., MCPServer] | NexusService"]
-        | None = None,
+        mcp_servers: Mapping[str, _MCPServerValue] | None = None,
         mcp_connection_idle_timeout: timedelta | None = timedelta(minutes=5),
     ) -> None:
         """Initialize the OpenAI agents plugin.
