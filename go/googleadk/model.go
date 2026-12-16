@@ -143,6 +143,13 @@ func (m *TemporalModel) GenerateContent(ctx context.Context, req *model.LLMReque
 			yield(nil, errMissingContext)
 			return
 		}
+		// Preserve the Activity command when replaying a history that already
+		// used explicit context caching.
+		if err := rejectContextCache(req); err != nil &&
+			workflow.GetVersion(wfCtx, "googleadk-reject-runner-context-cache", workflow.DefaultVersion, 1) != workflow.DefaultVersion {
+			yield(nil, err)
+			return
+		}
 		if err := rejectRemoteAgents(ctx, req); err != nil {
 			yield(nil, err)
 			return
@@ -173,6 +180,17 @@ func (m *TemporalModel) GenerateContent(ctx context.Context, req *model.LLMReque
 		}
 		yield(&resp, nil)
 	}
+}
+
+// ADK v2.9 and later copy runner.Config.ContextCache into CacheConfig. The
+// runner's cache cleanup depends on the session outcome and an invocation
+// ledger that does not reach the Activity.
+func rejectContextCache(req *model.LLMRequest) error {
+	if config := reflectField(reflect.ValueOf(req), "CacheConfig"); config.IsValid() && !config.IsZero() {
+		return newApplicationError(ErrorTypeModel, false, nil,
+			"InvokeModel: explicit context caching is unsupported for durable model calls; leave runner.Config.ContextCache unset")
+	}
+	return nil
 }
 
 // rejectRemoteAgents returns an error when an agent below the agent making
@@ -365,6 +383,9 @@ func (a *Activities) InvokeModel(ctx context.Context, in invokeModelInput) (*mod
 	log := activity.GetLogger(ctx)
 	if in.Request == nil {
 		return nil, newApplicationError(ErrorTypeModel, false, nil, "InvokeModel: nil request")
+	}
+	if err := rejectContextCache(in.Request); err != nil {
+		return nil, err
 	}
 	// The Activity's HeartbeatTimeout (the 10-second default, or one the user set
 	// themselves) counts from Activity start, and a model can legitimately stay
@@ -567,6 +588,10 @@ func aggregateResponses(agg, next *model.LLMResponse) *model.LLMResponse {
 	}
 	if next.UsageMetadata != nil {
 		agg.UsageMetadata = next.UsageMetadata
+	}
+	// ADK v2.9 and later can attach cache metadata to the terminal response.
+	if cache := reflectField(reflect.ValueOf(next), "CacheMetadata"); cache.IsValid() && !cache.IsZero() {
+		reflectField(reflect.ValueOf(agg), "CacheMetadata").Set(cache)
 	}
 	if next.GroundingMetadata != nil {
 		agg.GroundingMetadata = next.GroundingMetadata

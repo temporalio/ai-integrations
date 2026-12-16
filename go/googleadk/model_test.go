@@ -12,12 +12,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
 
@@ -49,6 +52,78 @@ func TestSingleAgentRoutesModelToActivity(t *testing.T) {
 	assert.Contains(t, res.Texts, "hello from the worker")
 	// Exactly one model turn => exactly one InvokeModel Activity.
 	assert.Equal(t, 1, counter.get(googleadk.InvokeModelActivityName))
+}
+
+func TestRunnerContextCacheRejected(t *testing.T) {
+	if !googleadk.ADKAtLeast(t, "v2.9.0") {
+		t.Skip("runner context caching requires ADK v2.9.0")
+	}
+	for _, tc := range []struct {
+		name string
+		mode agent.StreamingMode
+		opts []googleadk.ModelOption
+	}{
+		{name: "nonstreaming", mode: agent.StreamingModeNone},
+		{name: "streaming", mode: agent.StreamingModeSSE, opts: []googleadk.ModelOption{googleadk.WithStreaming("model", 0)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := llmagent.New(llmagent.Config{
+				Name:  "assistant",
+				Model: googleadk.NewModelWithCapabilities("fake-model", tc.opts...),
+			})
+			require.NoError(t, err)
+			cfg := runner.Config{
+				AppName:           "test-app",
+				Agent:             root,
+				SessionService:    session.InMemoryService(),
+				AutoCreateSession: true,
+			}
+			// Set &model.ContextCacheConfig{} without a dependency on the v2.9 type.
+			field := reflect.ValueOf(&cfg).Elem().FieldByName("ContextCache")
+			require.True(t, field.IsValid())
+			field.Set(reflect.New(field.Type().Elem()))
+			r, err := runner.New(cfg)
+			require.NoError(t, err)
+
+			var s testsuite.WorkflowTestSuite
+			env, counter := newEnv(t, &s, googleadk.Config{})
+			env.ExecuteWorkflow(func(ctx workflow.Context) error {
+				msg := genai.NewContentFromText("hello", genai.RoleUser)
+				for _, err := range r.Run(googleadk.NewContext(ctx), "user", "session", msg, agent.RunConfig{StreamingMode: tc.mode}) {
+					if err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			requireContextCacheError(t, env.GetWorkflowError())
+			assert.Zero(t, counter.get(googleadk.InvokeModelActivityName))
+		})
+	}
+}
+
+func TestInvokeModelRejectsContextCache(t *testing.T) {
+	if !googleadk.ADKAtLeast(t, "v2.9.0") {
+		t.Skip("runner context caching requires ADK v2.9.0")
+	}
+	acts, err := googleadk.NewActivities(googleadk.Config{})
+	require.NoError(t, err)
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestActivityEnvironment()
+	env.RegisterActivityWithOptions(acts.InvokeModel, activity.RegisterOptions{Name: googleadk.InvokeModelActivityName})
+	_, err = env.ExecuteActivity(googleadk.InvokeModelActivityName, map[string]any{
+		"Request": map[string]any{"Model": "unregistered-model", "CacheConfig": map[string]any{}},
+	})
+	requireContextCacheError(t, err)
+}
+
+func requireContextCacheError(t *testing.T, err error) {
+	t.Helper()
+	var appErr *temporal.ApplicationError
+	require.ErrorAs(t, err, &appErr)
+	assert.Equal(t, googleadk.ErrorTypeModel, appErr.Type())
+	assert.True(t, appErr.NonRetryable())
+	assert.ErrorContains(t, err, "leave runner.Config.ContextCache unset")
 }
 
 func TestModelOutputSchemaWithTools(t *testing.T) {

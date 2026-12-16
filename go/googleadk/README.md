@@ -850,6 +850,11 @@ an upgrade would newly pass through ungated.
   - `GenerateContentConfig.HTTPOptions.ExtrasRequestProvider`: it is a
     function, so it does not reach the Worker model, and nothing reports it.
     `Headers` and `ExtraBody` do reach it.
+- Leave `runner.Config.ContextCache` unset for durable model calls, including
+  streaming calls. ADK v2.9 and later use the runner's invocation to clean up
+  caches when the session discards a response. The model call runs in an
+  Activity and cannot participate in that cleanup. The plugin rejects this
+  setting before calling the provider.
 - **Rejected:** ADK's remote A2A agents built without
   `NewA2AClientProvider`, or that fetch their card without
   `NewA2AAgentCardProvider` (a static `AgentCard` is fine). This includes every
