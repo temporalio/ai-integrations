@@ -64,6 +64,7 @@ func TestModelOutputSchemaWithTools(t *testing.T) {
 		wantNative bool
 	}{
 		{name: "Gemini default", modelName: "publishers/google/models/Gemini-3-flash"},
+		{name: "Gemini alias with dotted I", modelName: "publishers/google/models/GEMİNİ-3-flash"},
 		{name: "custom model default", modelName: "custom-model", wantNative: true},
 		{name: "zero TemporalModel", model: &googleadk.TemporalModel{}, wantNative: true},
 		{

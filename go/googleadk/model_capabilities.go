@@ -34,9 +34,10 @@ func AsLLM(m Model) model.LLM {
 		return llm
 	}
 
-	// Preserve the pre-v2.9 strategy for model names, including qualified names.
+	// Before v2.9, ADK lowercased the final model name segment.
 	name := m.Name()
-	nativeSchema := !geminiNameRE.MatchString(name[strings.LastIndexByte(name, '/')+1:])
+	modelName := strings.ToLower(name[strings.LastIndexByte(name, '/')+1:])
+	nativeSchema := !strings.HasPrefix(modelName, "gemini-")
 	if temporalModel, ok := m.(*TemporalModel); ok && temporalModel.nativeOutputSchema != nil {
 		nativeSchema = *temporalModel.nativeOutputSchema
 	}
