@@ -50,6 +50,8 @@ type TemporalModel struct {
 	streamingTopic         string
 	streamingBatchInterval time.Duration
 	nativeOutputSchema     *bool
+	runHTTPOptionsFilter   func(*genai.HTTPOptions) *genai.HTTPOptions
+	runLabelsFilter        func(map[string]string) map[string]string
 }
 
 // ModelOption configures a durable model before it is passed to ADK.
@@ -61,6 +63,22 @@ type ModelOption func(*TemporalModel)
 // the model name. Keep this setting stable for in-flight Workflows.
 func WithNativeOutputSchemaAndTools(supported bool) ModelOption {
 	return func(m *TemporalModel) { m.nativeOutputSchema = &supported }
+}
+
+// WithRunHTTPOptionsFilter configures how ADK v2.9 and later filters
+// run-level HTTP options before merging them with the agent's own options.
+// The filter runs in the Workflow. It must be deterministic and leave its
+// input untouched. Return nil to drop all run-level HTTP options.
+func WithRunHTTPOptionsFilter(filter func(*genai.HTTPOptions) *genai.HTTPOptions) ModelOption {
+	return func(m *TemporalModel) { m.runHTTPOptionsFilter = filter }
+}
+
+// WithRunLabelsFilter configures how ADK v2.9 and later filters run-level
+// labels before merging them with the agent's own labels. The filter runs in
+// the Workflow. It must be deterministic and leave its input untouched.
+// Return nil to drop all run-level labels.
+func WithRunLabelsFilter(filter func(map[string]string) map[string]string) ModelOption {
+	return func(m *TemporalModel) { m.runLabelsFilter = filter }
 }
 
 // WithModelActivityOptions sets the base Activity options for the InvokeModel

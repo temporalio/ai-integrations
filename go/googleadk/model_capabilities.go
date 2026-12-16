@@ -37,27 +37,48 @@ func adaptModel(m modelAdapterInput) model.LLM {
 		return llm
 	}
 
+	adapter := &modelWithCapabilities{model: m, name: m.Name()}
+
 	// Before v2.9, ADK lowercased the final model name segment.
-	name := m.Name()
-	modelName := strings.ToLower(name[strings.LastIndexByte(name, '/')+1:])
+	modelName := strings.ToLower(adapter.name[strings.LastIndexByte(adapter.name, '/')+1:])
 	nativeSchema := !strings.HasPrefix(modelName, "gemini-")
-	if temporalModel, ok := m.(*TemporalModel); ok && temporalModel.nativeOutputSchema != nil {
-		nativeSchema = *temporalModel.nativeOutputSchema
+	if temporalModel, ok := m.(*TemporalModel); ok {
+		if temporalModel.nativeOutputSchema != nil {
+			nativeSchema = *temporalModel.nativeOutputSchema
+		}
+		adapter.runHTTPOptionsFilter = temporalModel.runHTTPOptionsFilter
+		adapter.runLabelsFilter = temporalModel.runLabelsFilter
+	} else {
+		// Use structural assertions to compile against ADK versions that
+		// predate the named filter interfaces.
+		if filter, ok := m.(interface {
+			RunHTTPOptions(*genai.HTTPOptions) *genai.HTTPOptions
+		}); ok {
+			adapter.runHTTPOptionsFilter = filter.RunHTTPOptions
+		}
+		if filter, ok := m.(interface {
+			RunLabels(map[string]string) map[string]string
+		}); ok {
+			adapter.runLabelsFilter = filter.RunLabels
+		}
 	}
-	delegate := toolSchemaDelegate
+	adapter.LLM = toolSchemaDelegate
 	if nativeSchema {
-		delegate = nativeSchemaDelegate
+		adapter.LLM = nativeSchemaDelegate
 	}
-	return &modelWithCapabilities{LLM: delegate, model: m, name: name}
+	return adapter
 }
 
 // Embedding model.LLM supplies Capabilities starting with ADK v2.9 without
-// referring to the return type that was absent in earlier versions. The selected
-// delegate and name are immutable once the adapter is constructed.
+// referring to the return type that was absent in earlier versions. An
+// adapter captures the model name, capability delegate, and filters at
+// construction time.
 type modelWithCapabilities struct {
 	model.LLM
-	model modelAdapterInput
-	name  string
+	model                modelAdapterInput
+	name                 string
+	runHTTPOptionsFilter func(*genai.HTTPOptions) *genai.HTTPOptions
+	runLabelsFilter      func(map[string]string) map[string]string
 }
 
 func (m *modelWithCapabilities) Name() string { return m.name }
@@ -66,22 +87,16 @@ func (m *modelWithCapabilities) GenerateContent(ctx context.Context, req *model.
 	return m.model.GenerateContent(ctx, req, stream)
 }
 
-// ADK v2.9 looks for these filters on the agent's model. Structural type
-// assertions keep the adapter usable with ADK releases before the filters.
 func (m *modelWithCapabilities) RunHTTPOptions(opts *genai.HTTPOptions) *genai.HTTPOptions {
-	if filter, ok := m.model.(interface {
-		RunHTTPOptions(*genai.HTTPOptions) *genai.HTTPOptions
-	}); ok {
-		return filter.RunHTTPOptions(opts)
+	if m.runHTTPOptionsFilter != nil {
+		return m.runHTTPOptionsFilter(opts)
 	}
 	return opts
 }
 
 func (m *modelWithCapabilities) RunLabels(labels map[string]string) map[string]string {
-	if filter, ok := m.model.(interface {
-		RunLabels(map[string]string) map[string]string
-	}); ok {
-		return filter.RunLabels(labels)
+	if m.runLabelsFilter != nil {
+		return m.runLabelsFilter(labels)
 	}
 	return labels
 }

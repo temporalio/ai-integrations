@@ -2,6 +2,7 @@ package googleadk_test
 
 import (
 	"context"
+	"net/http"
 	"reflect"
 	"sync"
 	"testing"
@@ -187,6 +188,78 @@ func TestModelAdapterPreservesRunFilters(t *testing.T) {
 			require.True(t, ok, "adapter must expose ADK's run filters")
 			assert.Equal(t, tc.wantOpts, filters.RunHTTPOptions(opts))
 			assert.Equal(t, tc.wantLabels, filters.RunLabels(labels))
+		})
+	}
+}
+
+func TestDurableModelFiltersRunOptions(t *testing.T) {
+	if !googleadk.ADKAtLeast(t, "v2.9.0") {
+		t.Skip("ADK v2.9 adds run-level HTTP options and labels")
+	}
+
+	runHTTP := &genai.HTTPOptions{
+		Headers:      http.Header{"X-Trace": {"run-trace"}},
+		RetryOptions: &genai.HTTPRetryOptions{Attempts: new(int32(3))},
+	}
+	runLabels := map[string]string{"billing": "gemini"}
+	var runCfg agent.RunConfig
+	// These fields are unavailable when this test package builds with older ADK.
+	config := reflect.ValueOf(&runCfg).Elem()
+	config.FieldByName("HTTPOptions").Set(reflect.ValueOf(runHTTP))
+	config.FieldByName("Labels").Set(reflect.ValueOf(&runLabels))
+
+	for _, tc := range []struct {
+		name   string
+		opts   []googleadk.ModelOption
+		filter bool
+	}{
+		{name: "pass through"},
+		{
+			name: "filter before merge",
+			opts: []googleadk.ModelOption{
+				googleadk.WithRunHTTPOptionsFilter(func(opts *genai.HTTPOptions) *genai.HTTPOptions {
+					return &genai.HTTPOptions{Headers: opts.Headers}
+				}),
+				googleadk.WithRunLabelsFilter(func(map[string]string) map[string]string { return nil }),
+			},
+			filter: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &ruleModel{name: "filtered-worker", rule: func(req *model.LLMRequest) *model.LLMResponse {
+				if assert.NotNil(t, req.Config) && assert.NotNil(t, req.Config.HTTPOptions) {
+					httpOpts := req.Config.HTTPOptions
+					assert.Equal(t, "agent-value", httpOpts.Headers.Get("X-Agent"))
+					assert.Equal(t, "run-trace", httpOpts.Headers.Get("X-Trace"))
+					assert.Equal(t, "agent", req.Config.Labels["local"])
+					if tc.filter {
+						assert.Nil(t, httpOpts.RetryOptions)
+						assert.NotContains(t, req.Config.Labels, "billing")
+					} else {
+						assert.Equal(t, runHTTP.RetryOptions, httpOpts.RetryOptions)
+						assert.Equal(t, "gemini", req.Config.Labels["billing"])
+					}
+				}
+				return googleadk.TextResponse("done")
+			}}
+			var s testsuite.WorkflowTestSuite
+			env, counter := newEnv(t, &s, googleadk.Config{
+				Models: map[string]googleadk.ModelFactory{"filtered-worker": backend.factory()},
+			})
+			env.ExecuteWorkflow(func(ctx workflow.Context) (runResult, error) {
+				return runAgent(ctx, agentBuild{
+					modelName: "filtered-worker",
+					modelOpts: tc.opts,
+					modelConfig: &genai.GenerateContentConfig{
+						HTTPOptions: &genai.HTTPOptions{Headers: http.Header{"X-Agent": {"agent-value"}}},
+						Labels:      map[string]string{"local": "agent"},
+					},
+					runConfig:   runCfg,
+					userMessage: "hi",
+				})
+			})
+			require.NoError(t, env.GetWorkflowError())
+			assert.Equal(t, 1, counter.get(googleadk.InvokeModelActivityName))
 		})
 	}
 }

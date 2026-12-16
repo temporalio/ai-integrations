@@ -199,6 +199,15 @@ and other names use native schemas. On ADK v2.9 and later, pass
 support for sending both in one request. Keep the setting stable for
 in-flight Workflows.
 
+On ADK v2.9 and later, use `WithRunHTTPOptionsFilter` and
+`WithRunLabelsFilter` to match what the Worker model accepts. ADK calls them
+before merging `agent.RunConfig.HTTPOptions` and `agent.RunConfig.Labels` into
+each model request. For example, a run-level label meant for Gemini can be
+dropped for an Anthropic model by returning `nil` from its labels filter.
+Agent-level generation settings still go through ADK's normal merge. Filters
+run in the Workflow, so keep them deterministic and stable for in-flight
+runs. Put credential headers in the Worker model's configuration.
+
 ## What you get
 
 - **Every LLM turn is a durable Activity.** `NewModelWithCapabilities(name)`

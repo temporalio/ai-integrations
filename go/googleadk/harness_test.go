@@ -275,6 +275,8 @@ type agentBuild struct {
 	modelOpts      []googleadk.ModelOption
 	model          model.LLM
 	outputSchema   *genai.Schema
+	modelConfig    *genai.GenerateContentConfig
+	runConfig      agent.RunConfig
 	streamingTopic string
 	sse            bool
 	sequentialRoot bool
@@ -332,15 +334,16 @@ func runAgent(ctx workflow.Context, b agentBuild) (runResult, error) {
 			llm = googleadk.NewModelWithCapabilities(b.modelName, b.modelOpts...)
 		}
 		root, err = llmagent.New(llmagent.Config{
-			Name:                 "assistant",
-			Description:          "root assistant",
-			Model:                llm,
-			Instruction:          "be helpful",
-			OutputSchema:         b.outputSchema,
-			Tools:                b.tools,
-			Toolsets:             b.toolsets,
-			SubAgents:            b.subAgents,
-			BeforeModelCallbacks: beforeModel,
+			Name:                  "assistant",
+			Description:           "root assistant",
+			Model:                 llm,
+			Instruction:           "be helpful",
+			OutputSchema:          b.outputSchema,
+			GenerateContentConfig: b.modelConfig,
+			Tools:                 b.tools,
+			Toolsets:              b.toolsets,
+			SubAgents:             b.subAgents,
+			BeforeModelCallbacks:  beforeModel,
 		})
 	}
 	if err != nil {
@@ -382,7 +385,8 @@ func runAgent(ctx workflow.Context, b agentBuild) (runResult, error) {
 		return runResult{}, err
 	}
 
-	runCfg := agent.RunConfig{StreamingMode: agent.StreamingModeNone}
+	runCfg := b.runConfig
+	runCfg.StreamingMode = agent.StreamingModeNone
 	if b.sse {
 		runCfg.StreamingMode = agent.StreamingModeSSE
 	}
