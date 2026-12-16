@@ -21,57 +21,42 @@ type Model interface {
 }
 
 // AsLLM adapts a model to the installed version of ADK. Models that already
-// implement model.LLM are returned directly. On ADK v2.9, Gemini model names
-// use ADK's structured-response tool when both an output schema and tools are
-// configured. Other model names use a native schema. Pass
-// WithNativeOutputSchemaAndTools to NewModel to override this default.
+// implement model.LLM are returned directly. An adapter captures the name and
+// capabilities together. Call AsLLM again after renaming the underlying model
+// to use the new name in an agent.
+//
+// On ADK v2.9, Gemini model names use ADK's structured-response tool when
+// both an output schema and tools are configured. Other model names use a
+// native schema. Pass WithNativeOutputSchemaAndTools to NewModel to override
+// this default.
 func AsLLM(m Model) model.LLM {
 	if llm, ok := m.(model.LLM); ok {
 		return llm
 	}
 
-	if fake, ok := m.(*FakeModel); ok {
-		return fake.asLLM()
-	}
-
-	delegate := defaultCapabilityDelegate(m.Name())
-	if temporalModel, ok := m.(*TemporalModel); ok && temporalModel.nativeOutputSchema != nil {
-		delegate = capabilityDelegate(*temporalModel.nativeOutputSchema)
-	}
-	return &modelWithCapabilities{LLM: delegate, model: m}
-}
-
-func defaultCapabilityDelegate(name string) model.LLM {
 	// Preserve the pre-v2.9 strategy for model names, including qualified names.
-	modelName := name[strings.LastIndexByte(name, '/')+1:]
-	return capabilityDelegate(!geminiNameRE.MatchString(modelName))
-}
-
-func capabilityDelegate(nativeSchema bool) model.LLM {
+	name := m.Name()
+	nativeSchema := !geminiNameRE.MatchString(name[strings.LastIndexByte(name, '/')+1:])
+	if temporalModel, ok := m.(*TemporalModel); ok && temporalModel.nativeOutputSchema != nil {
+		nativeSchema = *temporalModel.nativeOutputSchema
+	}
+	delegate := toolSchemaDelegate
 	if nativeSchema {
-		return nativeSchemaDelegate
+		delegate = nativeSchemaDelegate
 	}
-	return toolSchemaDelegate
-}
-
-func (m *FakeModel) asLLM() model.LLM {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.llm == nil {
-		m.llm = &modelWithCapabilities{LLM: defaultCapabilityDelegate(m.name), model: m}
-	}
-	return m.llm
+	return &modelWithCapabilities{LLM: delegate, model: m, name: name}
 }
 
 // Embedding model.LLM supplies Capabilities on ADK v2.9 without referring
-// to the return type that was absent in earlier versions. Name and
-// GenerateContent always go to the wrapped model.
+// to the return type that was absent in earlier versions. The selected
+// delegate and name are immutable once the adapter is constructed.
 type modelWithCapabilities struct {
 	model.LLM
 	model Model
+	name  string
 }
 
-func (m *modelWithCapabilities) Name() string { return m.model.Name() }
+func (m *modelWithCapabilities) Name() string { return m.name }
 
 func (m *modelWithCapabilities) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return m.model.GenerateContent(ctx, req, stream)

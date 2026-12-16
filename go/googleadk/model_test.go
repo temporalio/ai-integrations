@@ -2,6 +2,8 @@ package googleadk_test
 
 import (
 	"context"
+	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -137,20 +139,71 @@ func TestZeroValueFakeModelWithOutputSchemaAndTools(t *testing.T) {
 	assert.Zero(t, counter.get(googleadk.InvokeModelActivityName))
 }
 
+func TestFakeModelAdapterDuringAgentConstruction(t *testing.T) {
+	if !googleadk.ADKAtLeast(t, "v2.9.0") {
+		t.Skip("OutputArtifact requires ADK v2.9.0")
+	}
+
+	fake := googleadk.NewFakeModel()
+	lookup, err := noopTool("lookup", "Look up a city")
+	require.NoError(t, err)
+	cfg := llmagent.Config{
+		Name:         "assistant",
+		Model:        googleadk.AsLLM(fake),
+		OutputSchema: &genai.Schema{Type: genai.TypeObject},
+		Tools:        []tool.Tool{lookup},
+	}
+	// This field was added in ADK v2.9. Setting it makes llmagent.New check
+	// the model's capabilities before the agent runs.
+	artifact := reflect.ValueOf(&cfg).Elem().FieldByName("OutputArtifact")
+	require.True(t, artifact.IsValid())
+	artifact.SetString("reply.json")
+
+	start := make(chan struct{})
+	var renames sync.WaitGroup
+	renames.Go(func() {
+		<-start
+		for range 100 {
+			fake.WithName("gemini-2.5-flash")
+			fake.WithName("fake-model")
+		}
+		fake.WithName("gemini-2.5-flash")
+	})
+
+	close(start)
+	var constructionErr error
+	for range 100 {
+		if _, err := llmagent.New(cfg); err != nil {
+			constructionErr = err
+			break
+		}
+	}
+	renames.Wait()
+	require.NoError(t, constructionErr)
+	_, err = llmagent.New(cfg)
+	require.NoError(t, err)
+}
+
 func TestRenamedFakeModelOutputSchemaWithTools(t *testing.T) {
+	if !googleadk.ADKAtLeast(t, "v2.9.0") {
+		t.Skip("ADK versions before v2.9 use the fake model directly")
+	}
+
+	const nativeName = "fake-model"
 	const geminiName = "publishers/google/models/Gemini-2.5-flash"
+	fake := googleadk.NewFakeModel(googleadk.TextResponse(`{"city":"Paris"}`)).WithName(nativeName)
+	before := googleadk.AsLLM(fake)
+	fake.WithName(geminiName)
+
 	for _, tc := range []struct {
-		name, from, to string
-		wantNative     bool
+		name, modelName string
+		llm             model.LLM
+		wantNative      bool
 	}{
-		{name: "rename to Gemini", from: "fake-model", to: geminiName},
-		{name: "rename from Gemini", from: geminiName, to: "fake-model", wantNative: true},
+		{name: "original adapter", modelName: nativeName, llm: before, wantNative: true},
+		{name: "adapter after rename", modelName: geminiName, llm: googleadk.AsLLM(fake)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fake := googleadk.NewFakeModel(googleadk.TextResponse(`{"city":"Paris"}`)).WithName(tc.from)
-			llm := googleadk.AsLLM(fake)
-			fake.WithName(tc.to)
-
 			lookup, err := noopTool("lookup", "Look up a city")
 			require.NoError(t, err)
 			schema := &genai.Schema{
@@ -161,7 +214,7 @@ func TestRenamedFakeModelOutputSchemaWithTools(t *testing.T) {
 			var gotRequest *model.LLMRequest
 			root, err := llmagent.New(llmagent.Config{
 				Name:         "assistant",
-				Model:        llm,
+				Model:        tc.llm,
 				OutputSchema: schema,
 				Tools:        []tool.Tool{lookup},
 				BeforeModelCallbacks: []llmagent.BeforeModelCallback{
@@ -176,7 +229,7 @@ func TestRenamedFakeModelOutputSchemaWithTools(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, gotRequest)
 			require.NotNil(t, gotRequest.Config)
-			assert.Equal(t, tc.to, gotRequest.Model)
+			assert.Equal(t, tc.modelName, gotRequest.Model)
 			if tc.wantNative {
 				assert.Equal(t, schema, gotRequest.Config.ResponseSchema)
 				assert.ElementsMatch(t, []string{"lookup"}, declaredNames(gotRequest))

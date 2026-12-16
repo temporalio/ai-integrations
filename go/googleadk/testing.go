@@ -23,7 +23,6 @@ type FakeModel struct {
 	mu   sync.Mutex
 	name string
 	next int
-	llm  *modelWithCapabilities
 }
 
 // NewFakeModel builds a FakeModel named "fake-model" that replays responses in
@@ -33,15 +32,12 @@ func NewFakeModel(responses ...*model.LLMResponse) *FakeModel {
 }
 
 // WithName overrides the model name (the key used in Config.Models and set on
-// LLMRequest.Model). Set the name before running the agent. It returns the
-// receiver for chaining.
+// LLMRequest.Model). It returns the receiver for chaining. With ADK v2.9,
+// call AsLLM again after renaming to use the new name in an agent.
 func (m *FakeModel) WithName(name string) *FakeModel {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.name = name
-	if m.llm != nil {
-		m.llm.LLM = defaultCapabilityDelegate(name)
-	}
 	return m
 }
 

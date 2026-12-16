@@ -48,7 +48,8 @@ This package requires Go 1.26.10+ and supports ADK v2.6.0 through v2.9.x.
 With ADK v2.6 through v2.8, you can pass a `TemporalModel` or `FakeModel`
 directly wherever ADK expects a `model.LLM`. With ADK v2.9, use
 `googleadk.AsLLM(model)` to supply the required `Capabilities` method. This
-works with both constructed and zero-value models. [ADK interface change](https://github.com/google/adk-go/pull/2492)
+works with both constructed and zero-value models. Call `AsLLM` again after
+renaming a `FakeModel` to use the new name in an agent on ADK v2.9. [ADK interface change](https://github.com/google/adk-go/pull/2492)
 
 The replay-safe telemetry gate composes `workflow.IsReadOnly`.
 
