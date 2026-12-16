@@ -297,8 +297,8 @@ type agentBuild struct {
 	sessionID string
 }
 
-// runAgent builds a real ADK llmagent + runner using googleadk.NewModel as the
-// agent's Model and the bridged context, then drives runner.Run — the native ADK
+// runAgent builds a real ADK llmagent + runner using a durable model and the
+// bridged context, then drives runner.Run — the native ADK
 // entry point — entirely inside the workflow. Model calls are dispatched to the
 // InvokeModel Activity; ordinary function tools run in-workflow; ActivityAsTool
 // and MCP tools dispatch their own Activities.
@@ -327,14 +327,16 @@ func runAgent(ctx workflow.Context, b agentBuild) (runResult, error) {
 			AgentConfig: agent.Config{Name: "assistant", Description: "root sequence", SubAgents: b.subAgents},
 		})
 	} else {
-		llm := b.model
-		if llm == nil {
-			llm = googleadk.NewModel(b.modelName, b.modelOpts...)
+		var llm model.LLM
+		if b.model == nil {
+			llm = googleadk.NewModelWithCapabilities(b.modelName, b.modelOpts...)
+		} else {
+			llm = googleadk.AsLLM(b.model)
 		}
 		root, err = llmagent.New(llmagent.Config{
 			Name:                 "assistant",
 			Description:          "root assistant",
-			Model:                googleadk.AsLLM(llm),
+			Model:                llm,
 			Instruction:          "be helpful",
 			OutputSchema:         b.outputSchema,
 			Tools:                b.tools,

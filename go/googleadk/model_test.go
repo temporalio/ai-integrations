@@ -140,6 +140,57 @@ func TestZeroValueFakeModelWithOutputSchemaAndTools(t *testing.T) {
 	assert.Zero(t, counter.get(googleadk.InvokeModelActivityName))
 }
 
+type requestFilteringModel struct {
+	*googleadk.FakeModel
+}
+
+func (m *requestFilteringModel) RunHTTPOptions(opts *genai.HTTPOptions) *genai.HTTPOptions {
+	return &genai.HTTPOptions{APIVersion: opts.APIVersion}
+}
+
+func (m *requestFilteringModel) RunLabels(labels map[string]string) map[string]string {
+	return map[string]string{"team": labels["team"]}
+}
+
+func TestModelAdapterPreservesRunFilters(t *testing.T) {
+	if !googleadk.ADKAtLeast(t, "v2.9.0") {
+		t.Skip("ADK v2.9 adds the model request filters")
+	}
+
+	fake := googleadk.NewFakeModel()
+	opts := &genai.HTTPOptions{APIVersion: "v1", BaseURL: "https://unused.invalid"}
+	labels := map[string]string{"team": "agents", "test": "adapter"}
+	for _, tc := range []struct {
+		name       string
+		model      googleadk.Model
+		wantOpts   *genai.HTTPOptions
+		wantLabels map[string]string
+	}{
+		{
+			name:       "forward filters",
+			model:      &requestFilteringModel{FakeModel: fake},
+			wantOpts:   &genai.HTTPOptions{APIVersion: "v1"},
+			wantLabels: map[string]string{"team": "agents"},
+		},
+		{
+			name:       "pass through without filters",
+			model:      fake,
+			wantOpts:   opts,
+			wantLabels: labels,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filters, ok := googleadk.AsLLM(tc.model).(interface {
+				RunHTTPOptions(*genai.HTTPOptions) *genai.HTTPOptions
+				RunLabels(map[string]string) map[string]string
+			})
+			require.True(t, ok, "adapter must expose ADK's run filters")
+			assert.Equal(t, tc.wantOpts, filters.RunHTTPOptions(opts))
+			assert.Equal(t, tc.wantLabels, filters.RunLabels(labels))
+		})
+	}
+}
+
 func TestFakeModelAdapterDuringAgentConstruction(t *testing.T) {
 	if !googleadk.ADKAtLeast(t, "v2.9.0") {
 		t.Skip("OutputArtifact requires ADK v2.9.0")

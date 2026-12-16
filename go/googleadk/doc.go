@@ -5,7 +5,7 @@
 // tool.Tools / tool.Toolsets and SubAgents, wrapped in runner.New and driven by
 // Runner.Run. To make it durable they change two things:
 //
-//  1. Pass [NewModel] to [AsLLM] for the agent's Model. Calls are dispatched
+//  1. Use [NewModelWithCapabilities] as the agent's Model. Calls are dispatched
 //     to the InvokeModel Temporal Activity, where a ModelFactory reconstructs
 //     the real model on the Worker.
 //  2. Pass the bridged context.Context returned by [NewContext] to Runner.Run,

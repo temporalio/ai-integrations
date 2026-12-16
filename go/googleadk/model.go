@@ -42,6 +42,8 @@ func StreamServer(ctx workflow.Context) error {
 // model.LLM is reconstructed worker-side by a ModelFactory (see Config.Models /
 // NewActivities) keyed by the model name. Only the model name crosses into the
 // workflow — credentials never leave the worker.
+//
+// Deprecated: Use NewModelWithCapabilities for new agents.
 type TemporalModel struct {
 	name                   string
 	activityOptions        workflow.ActivityOptions
@@ -51,13 +53,13 @@ type TemporalModel struct {
 	nativeOutputSchema     *bool
 }
 
-// ModelOption customizes a TemporalModel.
+// ModelOption configures a durable model before it is passed to ADK.
 type ModelOption func(*TemporalModel)
 
 // WithNativeOutputSchemaAndTools tells ADK v2.9 whether the Worker model
-// accepts a native output schema and tools in the same request. Use it with
-// AsLLM. Earlier ADK versions choose the strategy from the model name. Keep
-// this setting stable for in-flight Workflows.
+// accepts a native output schema and tools in the same request. Pass it to
+// NewModelWithCapabilities. Earlier ADK versions choose the strategy from
+// the model name. Keep this setting stable for in-flight Workflows.
 func WithNativeOutputSchemaAndTools(supported bool) ModelOption {
 	return func(m *TemporalModel) { m.nativeOutputSchema = &supported }
 }
@@ -96,6 +98,8 @@ func WithStreaming(topic string, batchInterval time.Duration) ModelOption {
 // Worker builds the matching model using a ModelFactory registered in
 // NewActivities, the application-owned ADK registry (model.Register), or the
 // built-in Gemini fallback for unregistered gemini-* names.
+//
+// Deprecated: Use NewModelWithCapabilities for new agents.
 func NewModel(name string, opts ...ModelOption) *TemporalModel {
 	m := &TemporalModel{name: name}
 	for _, o := range opts {

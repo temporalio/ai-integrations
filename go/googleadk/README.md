@@ -12,7 +12,7 @@ You keep building agents the native ADK way — `llmagent.New(...)` with a
 `model.LLM`, `tool.Tool`s / `tool.Toolset`s and `SubAgents`, wrapped in
 `runner.New(...)` and driven by `r.Run(...)`. You change two things:
 
-1. Use `googleadk.AsLLM(googleadk.NewModel("<model-name>"))` as your agent's
+1. Use `googleadk.NewModelWithCapabilities("<model-name>")` as your agent's
    `Model`. Calls go through the `InvokeModel` Activity, which reconstructs
    the real model on the Worker.
 2. Pass the bridged context from `googleadk.NewContext(workflowCtx)` to `r.Run`,
@@ -45,11 +45,11 @@ This package depends on the deterministic ADK `platform` seams
 and the `model.NewLLM` registry lookup from upstream `google.golang.org/adk/v2`
 (the registry itself stays application-owned; this package never registers into it).
 This package requires Go 1.26.10+ and supports ADK v2.6.0 through v2.9.x.
-With ADK v2.6 through v2.8, you can pass a `TemporalModel` or `FakeModel`
-directly wherever ADK expects a `model.LLM`. With ADK v2.9, use
-`googleadk.AsLLM(model)` to supply the required `Capabilities` method. This
-works with both constructed and zero-value models. Call `AsLLM` again after
-renaming a `FakeModel` to use the new name in an agent on ADK v2.9. [ADK interface change](https://github.com/google/adk-go/pull/2492)
+`NewModelWithCapabilities` returns a `TemporalModelWithCapabilities`
+for all supported ADK versions. Existing calls to `NewModel` still work on ADK
+v2.6 through v2.8. On ADK v2.9, use `googleadk.AsLLM(model)` when passing a
+legacy `TemporalModel` or a `FakeModel` to ADK, including zero values. Call
+`AsLLM` again after renaming a `FakeModel` to use the new name on ADK v2.9. [ADK interface change](https://github.com/google/adk-go/pull/2492)
 
 The replay-safe telemetry gate composes `workflow.IsReadOnly`.
 
@@ -95,15 +95,13 @@ import (
 
 const taskQueue = "adk"
 
-// AgentWorkflow runs a native ADK agent. The model call inside r.Run is
-// dispatched to a Temporal Activity by googleadk.NewModel.
+// AgentWorkflow runs a native ADK agent with durable model calls.
 func AgentWorkflow(ctx workflow.Context, question string) (string, error) {
-	// The model is a TemporalModel: in-workflow it only carries the model name;
-	// the real gemini model is reconstructed worker-side by the ModelFactory.
+	// The ModelFactory reconstructs the real Gemini model inside the Activity.
 	root, err := llmagent.New(llmagent.Config{
 		Name:        "assistant",
 		Description: "a helpful assistant",
-		Model:       googleadk.AsLLM(googleadk.NewModel("gemini-3.8-flash")),
+		Model:       googleadk.NewModelWithCapabilities("gemini-3.8-flash"),
 		Instruction: "Answer concisely.",
 	})
 	if err != nil {
@@ -181,31 +179,32 @@ built-in zero-config Gemini fallback (a `nil` config reads `GEMINI_API_KEY` /
 `GOOGLE_API_KEY` worker-side). Supply a factory to inject credentials, disable
 the model SDK's own retries (see below), or override the fallbacks.
 
-The Worker resolves the model by the name passed to `NewModel`. A
+The Worker resolves the model by the name passed to `NewModelWithCapabilities`. A
 `BeforeModelCallback` that changes `LLMRequest.Model` does not pick another
 Worker model: the resolved model receives the new name, as ADK's models do
 outside Temporal. To use another model, build the agent with
-`NewModel(<name>)`.
+`NewModelWithCapabilities(<name>)`.
 
 A factory can be registered under any name, such as an alias. ADK copies the
-`NewModel` name into `LLMRequest.Model`; when the request still carries that
-name, `InvokeModel` asks the Worker model for its own name instead. So a
+configured name into `LLMRequest.Model`. If the request still carries that
+name, `InvokeModel` asks the Worker model for its own name. So a
 factory registered as `"fast"` that builds a `gemini-3.8-flash` model sends
 `gemini-3.8-flash` to the Gemini API. A model name a `BeforeModelCallback` set
 is sent as it is.
 
-When an agent configures both an output schema and tools, `AsLLM` preserves the
-older ADK defaults. Gemini model names use ADK's `set_model_response` tool,
+When an agent configures both an output schema and tools,
+`NewModelWithCapabilities` preserves the older ADK defaults. Gemini model names use ADK's `set_model_response` tool,
 and other names use native schemas. On ADK v2.9, pass
-`WithNativeOutputSchemaAndTools` to `NewModel` to declare the Worker model's
+`WithNativeOutputSchemaAndTools` to `NewModelWithCapabilities` to declare the Worker model's
 support for sending both in one request. Keep the setting stable for
 in-flight Workflows.
 
 ## What you get
 
-- **Every LLM turn is a durable Activity.** `AsLLM(NewModel(name))` returns a
-  `model.LLM` that dispatches to the `InvokeModel` Activity. The Workflow sends
-  the model name, and the Activity reconstructs the model from your `ModelFactory`.
+- **Every LLM turn is a durable Activity.** `NewModelWithCapabilities(name)`
+  returns a `model.LLM` that dispatches to the `InvokeModel` Activity. The Workflow
+  sends the model name, and the Activity reconstructs the model from your
+  `ModelFactory`.
 - **Deterministic tools, in-workflow by default.** Ordinary `functiontool.New(...)`
   tools run on Temporal's deterministic dispatcher inside the workflow — no
   Activity overhead, and their session-state mutations (`ctx.State().Set`,
@@ -585,9 +584,9 @@ smaller.
 
 ## Streaming
 
-`NewModel(name, googleadk.WithStreaming(topic, 0))` drives the model in streaming
-mode: the `InvokeModel` Activity calls the model with `stream=true`, heartbeats,
-and **publishes each chunk** to a per-run
+`NewModelWithCapabilities(name, googleadk.WithStreaming(topic, 0))` enables
+streaming. The `InvokeModel` Activity calls the model with `stream=true`,
+heartbeats, and **publishes each chunk** to a per-run
 [`workflowstreams`](https://pkg.go.dev/go.temporal.io/sdk/contrib/workflowstreams)
 topic for external (UI) consumers, then returns the aggregated final response into
 the workflow so replay stays deterministic.
@@ -605,7 +604,7 @@ func StreamingAgentWorkflow(ctx workflow.Context, q string) (string, error) {
 	}
 	topic := "run-" + workflow.GetInfo(ctx).WorkflowExecution.ID
 	root, _ := llmagent.New(llmagent.Config{
-		Model: googleadk.AsLLM(googleadk.NewModel("gemini-3.8-flash", googleadk.WithStreaming(topic, 0))),
+		Model: googleadk.NewModelWithCapabilities("gemini-3.8-flash", googleadk.WithStreaming(topic, 0)),
 		// ...
 	})
 	// ... build runner, set agent.RunConfig{StreamingMode: agent.StreamingModeSSE}, drive r.Run as above
@@ -811,7 +810,7 @@ an upgrade would newly pass through ungated.
   Also not supported yet:
   - Parallel agents (`parallelagent`), `ParallelWorker` nodes and graph
     (`workflowagent`) fan-outs with two or more branches that use Temporal: a
-    model call on `NewModel`, an `ActivityAsTool` tool, an MCP toolset, or a
+    durable model call, an `ActivityAsTool` tool, an MCP toolset, or a
     remote A2A agent built with this package's providers. ADK runs the
     branches on plain goroutines, which Workflow code cannot do. The Worker
     process exits with a Go panic or fatal error, each Worker that retries the
@@ -863,8 +862,7 @@ an upgrade would newly pass through ungated.
   Neither check sees a remote agent that is a node of a `workflowagent` graph,
   or one further inside an agent that `agenttool` wraps, such as one under a
   sequential, loop or parallel agent there: they walk sub-agents, not graph
-  nodes, and they don't look below a wrapped agent. An agent on `NewModel`
-  inside a wrapped agent still checks the agents below it at its own model
+  nodes, and they don't look below a wrapped agent. A durable model inside a wrapped agent still checks the agents below it at its own model
   calls. For the requests that still go out, `NewContext` logs one warning,
   outside replay, the first time an HTTP request carries its context. It only
   warns: the request still goes out.

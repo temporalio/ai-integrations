@@ -20,6 +20,18 @@ type Model interface {
 	GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error]
 }
 
+// TemporalModelWithCapabilities is a durable model for the installed version
+// of ADK. Construct one with NewModelWithCapabilities.
+type TemporalModelWithCapabilities interface {
+	model.LLM
+}
+
+// NewModelWithCapabilities returns a durable model ready to pass to
+// llmagent.Config.Model. Model calls run in the InvokeModel Activity.
+func NewModelWithCapabilities(name string, opts ...ModelOption) TemporalModelWithCapabilities {
+	return AsLLM(NewModel(name, opts...))
+}
+
 // AsLLM adapts a model to the installed version of ADK. Models that already
 // implement model.LLM are returned directly. An adapter captures the name and
 // capabilities together. Call AsLLM again after renaming the underlying model
@@ -27,8 +39,8 @@ type Model interface {
 //
 // On ADK v2.9, Gemini model names use ADK's structured-response tool when
 // both an output schema and tools are configured. Other model names use a
-// native schema. Pass WithNativeOutputSchemaAndTools to NewModel to override
-// this default.
+// native schema. Use WithNativeOutputSchemaAndTools to override this default
+// for a Temporal model.
 func AsLLM(m Model) model.LLM {
 	if llm, ok := m.(model.LLM); ok {
 		return llm
@@ -61,6 +73,26 @@ func (m *modelWithCapabilities) Name() string { return m.name }
 
 func (m *modelWithCapabilities) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return m.model.GenerateContent(ctx, req, stream)
+}
+
+// ADK v2.9 looks for these filters on the agent's model. Structural type
+// assertions keep the adapter usable with ADK releases before the filters.
+func (m *modelWithCapabilities) RunHTTPOptions(opts *genai.HTTPOptions) *genai.HTTPOptions {
+	if filter, ok := m.model.(interface {
+		RunHTTPOptions(*genai.HTTPOptions) *genai.HTTPOptions
+	}); ok {
+		return filter.RunHTTPOptions(opts)
+	}
+	return opts
+}
+
+func (m *modelWithCapabilities) RunLabels(labels map[string]string) map[string]string {
+	if filter, ok := m.model.(interface {
+		RunLabels(map[string]string) map[string]string
+	}); ok {
+		return filter.RunLabels(labels)
+	}
+	return labels
 }
 
 var nativeSchemaDelegate, toolSchemaDelegate = initCapabilityDelegates()
