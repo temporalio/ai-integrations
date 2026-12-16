@@ -71,10 +71,10 @@ func TestStreamingIntegration(t *testing.T) {
 		fail: &genai.APIError{Code: 400, Message: "bad request"}}
 	startWorker(t, c, taskQueue, googleadk.Config{
 		Models: map[string]googleadk.ModelFactory{
-			"stream-model":           func(context.Context, string) (model.LLM, error) { return googleadk.AsLLM(cm), nil },
-			"oversized-stream-model": func(context.Context, string) (model.LLM, error) { return googleadk.AsLLM(oversized), nil },
-			"too-large-stream-model": func(context.Context, string) (model.LLM, error) { return googleadk.AsLLM(tooLarge), nil },
-			"failing-stream-model":   func(context.Context, string) (model.LLM, error) { return googleadk.AsLLM(failing), nil },
+			"stream-model":           func(context.Context, string) (model.LLM, error) { return googleadk.AdaptModelForTest(cm), nil },
+			"oversized-stream-model": func(context.Context, string) (model.LLM, error) { return googleadk.AdaptModelForTest(oversized), nil },
+			"too-large-stream-model": func(context.Context, string) (model.LLM, error) { return googleadk.AdaptModelForTest(tooLarge), nil },
+			"failing-stream-model":   func(context.Context, string) (model.LLM, error) { return googleadk.AdaptModelForTest(failing), nil },
 		},
 	})
 	ctx := context.Background()

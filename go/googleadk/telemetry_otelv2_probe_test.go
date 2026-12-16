@@ -291,7 +291,7 @@ func straddleAgentWorkflow(ctx workflow.Context, in telemetryRunInput) (telemetr
 	root, err := llmagent.New(llmagent.Config{
 		Name:        "assistant",
 		Description: "straddle assistant",
-		Model:       googleadk.AsLLM(googleadk.NewModel(in.ModelName)),
+		Model:       googleadk.NewModelWithCapabilities(in.ModelName),
 		Instruction: "be helpful",
 	})
 	if err != nil {
@@ -354,7 +354,7 @@ func startStraddle(t *testing.T, c client.Client, taskQueue string) *straddleHar
 	aw := worker.New(c, taskQueue, worker.Options{DisableWorkflowWorker: true})
 	acts, err := googleadk.NewActivities(googleadk.Config{
 		Models: map[string]googleadk.ModelFactory{
-			"fake-model": func(context.Context, string) (model.LLM, error) { return googleadk.AsLLM(h.gm), nil },
+			"fake-model": func(context.Context, string) (model.LLM, error) { return googleadk.AdaptModelForTest(h.gm), nil },
 		},
 	})
 	require.NoError(t, err)

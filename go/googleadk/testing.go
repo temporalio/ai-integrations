@@ -16,7 +16,7 @@ import (
 // users can test their workflows through the plugin without a live LLM endpoint.
 // Register it via a ModelFactory keyed by its Name. Each call to GenerateContent
 // yields the next scripted response (the last one repeats once exhausted).
-// Use AsLLM to pass it to ADK v2.9.
+// Use NewFakeModelWithCapabilities to create a fake for ADK v2.9.
 type FakeModel struct {
 	responses []*model.LLMResponse
 
@@ -31,9 +31,14 @@ func NewFakeModel(responses ...*model.LLMResponse) *FakeModel {
 	return &FakeModel{name: "fake-model", responses: responses}
 }
 
+// NewFakeModelWithCapabilities returns a scripted model ready to pass to ADK.
+// Use the same name when registering it in Config.Models.
+func NewFakeModelWithCapabilities(name string, responses ...*model.LLMResponse) model.LLM {
+	return adaptModel(NewFakeModel(responses...).WithName(name))
+}
+
 // WithName overrides the model name (the key used in Config.Models and set on
-// LLMRequest.Model). It returns the receiver for chaining. With ADK v2.9,
-// call AsLLM again after renaming to use the new name in an agent.
+// LLMRequest.Model). It returns the receiver for chaining.
 func (m *FakeModel) WithName(name string) *FakeModel {
 	m.mu.Lock()
 	defer m.mu.Unlock()

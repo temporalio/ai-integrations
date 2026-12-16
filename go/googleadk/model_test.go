@@ -59,14 +59,14 @@ func TestModelOutputSchemaWithTools(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		modelName  string
-		model      googleadk.Model
+		model      model.LLM
 		options    []googleadk.ModelOption
 		wantNative bool
 	}{
 		{name: "Gemini default", modelName: "publishers/google/models/Gemini-3-flash"},
 		{name: "Gemini alias with dotted I", modelName: "publishers/google/models/GEMİNİ-3-flash"},
 		{name: "custom model default", modelName: "custom-model", wantNative: true},
-		{name: "zero TemporalModel", model: &googleadk.TemporalModel{}, wantNative: true},
+		{name: "zero TemporalModel", model: googleadk.AdaptModelForTest(&googleadk.TemporalModel{}), wantNative: true},
 		{
 			name:       "Gemini with native support",
 			modelName:  "gemini-3-flash",
@@ -121,7 +121,7 @@ func TestModelOutputSchemaWithTools(t *testing.T) {
 	}
 }
 
-func TestZeroValueFakeModelWithOutputSchemaAndTools(t *testing.T) {
+func TestEmptyFakeModelWithOutputSchemaAndTools(t *testing.T) {
 	var s testsuite.WorkflowTestSuite
 	env, counter := newEnv(t, &s, googleadk.Config{})
 	env.ExecuteWorkflow(func(ctx workflow.Context) (runResult, error) {
@@ -130,7 +130,7 @@ func TestZeroValueFakeModelWithOutputSchemaAndTools(t *testing.T) {
 			return runResult{}, err
 		}
 		return runAgent(ctx, agentBuild{
-			model:        &googleadk.FakeModel{},
+			model:        googleadk.NewFakeModelWithCapabilities(""),
 			outputSchema: &genai.Schema{Type: genai.TypeObject},
 			userMessage:  "Name a city",
 			tools:        []tool.Tool{lookup},
@@ -162,25 +162,25 @@ func TestModelAdapterPreservesRunFilters(t *testing.T) {
 	labels := map[string]string{"team": "agents", "test": "adapter"}
 	for _, tc := range []struct {
 		name       string
-		model      googleadk.Model
+		model      model.LLM
 		wantOpts   *genai.HTTPOptions
 		wantLabels map[string]string
 	}{
 		{
 			name:       "forward filters",
-			model:      &requestFilteringModel{FakeModel: fake},
+			model:      googleadk.AdaptModelForTest(&requestFilteringModel{FakeModel: fake}),
 			wantOpts:   &genai.HTTPOptions{APIVersion: "v1"},
 			wantLabels: map[string]string{"team": "agents"},
 		},
 		{
 			name:       "pass through without filters",
-			model:      fake,
+			model:      googleadk.AdaptModelForTest(fake),
 			wantOpts:   opts,
 			wantLabels: labels,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			filters, ok := googleadk.AsLLM(tc.model).(interface {
+			filters, ok := tc.model.(interface {
 				RunHTTPOptions(*genai.HTTPOptions) *genai.HTTPOptions
 				RunLabels(map[string]string) map[string]string
 			})
@@ -201,7 +201,7 @@ func TestFakeModelAdapterDuringAgentConstruction(t *testing.T) {
 	require.NoError(t, err)
 	cfg := llmagent.Config{
 		Name:         "assistant",
-		Model:        googleadk.AsLLM(fake),
+		Model:        googleadk.AdaptModelForTest(fake),
 		OutputSchema: &genai.Schema{Type: genai.TypeObject},
 		Tools:        []tool.Tool{lookup},
 	}
@@ -244,7 +244,7 @@ func TestRenamedFakeModelOutputSchemaWithTools(t *testing.T) {
 	const nativeName = "fake-model"
 	const geminiName = "publishers/google/models/Gemini-2.5-flash"
 	fake := googleadk.NewFakeModel(googleadk.TextResponse(`{"city":"Paris"}`)).WithName(nativeName)
-	before := googleadk.AsLLM(fake)
+	before := googleadk.AdaptModelForTest(fake)
 	fake.WithName(geminiName)
 
 	for _, tc := range []struct {
@@ -253,7 +253,7 @@ func TestRenamedFakeModelOutputSchemaWithTools(t *testing.T) {
 		wantNative      bool
 	}{
 		{name: "original adapter", modelName: nativeName, llm: before, wantNative: true},
-		{name: "adapter after rename", modelName: geminiName, llm: googleadk.AsLLM(fake)},
+		{name: "adapter after rename", modelName: geminiName, llm: googleadk.AdaptModelForTest(fake)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lookup, err := noopTool("lookup", "Look up a city")
@@ -316,7 +316,7 @@ func TestModelFactoryLookupByName(t *testing.T) {
 				Models: map[string]googleadk.ModelFactory{
 					"fast-model": scriptedModelFactory(googleadk.TextResponse("fast answer")),
 					"thinking-model": func(context.Context, string) (model.LLM, error) {
-						return googleadk.AsLLM(thinking), nil
+						return googleadk.AdaptModelForTest(thinking), nil
 					},
 				},
 			})
@@ -355,7 +355,7 @@ func TestWorkerModelIsAskedForItsOwnName(t *testing.T) {
 			var s testsuite.WorkflowTestSuite
 			env, _ := newEnv(t, &s, googleadk.Config{
 				Models: map[string]googleadk.ModelFactory{
-					"fast": func(context.Context, string) (model.LLM, error) { return googleadk.AsLLM(flash), nil },
+					"fast": func(context.Context, string) (model.LLM, error) { return googleadk.AdaptModelForTest(flash), nil },
 				},
 			})
 
@@ -479,7 +479,7 @@ func TestDefaultSummaryIsAgentName(t *testing.T) {
 // run resolves it worker-side and returns its response.
 func TestModelResolvedViaRegistry(t *testing.T) {
 	model.Register("^registry-only-model$", func(context.Context, string) (model.LLM, error) {
-		return googleadk.AsLLM(googleadk.NewFakeModel(googleadk.TextResponse("hello from the registry"))), nil
+		return googleadk.NewFakeModelWithCapabilities("fake-model", googleadk.TextResponse("hello from the registry")), nil
 	})
 
 	var s testsuite.WorkflowTestSuite

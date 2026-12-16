@@ -38,10 +38,9 @@ func StreamServer(ctx workflow.Context) error {
 
 // TemporalModel makes an ADK agent's model calls durable.
 // Its GenerateContent dispatches to the InvokeModel Activity instead of calling
-// a real model inside the workflow. Use AsLLM to pass it to ADK v2.9. The real
-// model.LLM is reconstructed worker-side by a ModelFactory (see Config.Models /
-// NewActivities) keyed by the model name. Only the model name crosses into the
-// workflow — credentials never leave the worker.
+// a real model inside the workflow. The Worker reconstructs the real model
+// using a ModelFactory keyed by the name (see Config.Models and NewActivities).
+// Provider credentials stay on the Worker.
 //
 // Deprecated: Use NewModelWithCapabilities for new agents.
 type TemporalModel struct {
@@ -93,9 +92,8 @@ func WithStreaming(topic string, batchInterval time.Duration) ModelOption {
 	}
 }
 
-// NewModel returns a TemporalModel for the given model name. Use AsLLM to pass
-// it as the Model on your llmagent.Config with any supported ADK version. The
-// Worker builds the matching model using a ModelFactory registered in
+// NewModel returns a TemporalModel for the given model name. The Worker
+// builds the matching model using a ModelFactory registered in
 // NewActivities, the application-owned ADK registry (model.Register), or the
 // built-in Gemini fallback for unregistered gemini-* names.
 //

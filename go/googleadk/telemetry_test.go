@@ -519,7 +519,7 @@ func telemetryAgentWorkflow(ctx workflow.Context, in telemetryRunInput) (telemet
 	root, err := llmagent.New(llmagent.Config{
 		Name:        "assistant",
 		Description: "telemetry assistant",
-		Model:       googleadk.AsLLM(googleadk.NewModel(in.ModelName)),
+		Model:       googleadk.NewModelWithCapabilities(in.ModelName),
 		Instruction: "be helpful",
 		Tools:       []tool.Tool{weatherTool},
 	})
@@ -703,7 +703,7 @@ func runTelemetryScenario(t *testing.T, c client.Client, taskQueue string) (cm *
 	w.RegisterWorkflow(telemetryAgentWorkflow)
 	acts, err := googleadk.NewActivities(googleadk.Config{
 		Models: map[string]googleadk.ModelFactory{
-			"fake-model": func(context.Context, string) (model.LLM, error) { return googleadk.AsLLM(cm), nil },
+			"fake-model": func(context.Context, string) (model.LLM, error) { return googleadk.AdaptModelForTest(cm), nil },
 		},
 	})
 	require.NoError(t, err)

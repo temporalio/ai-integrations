@@ -67,7 +67,7 @@ func TestGeminiRegistrationIsCallerOwned(t *testing.T) {
 
 	require.NotPanics(t, func() {
 		model.Register("^(?i)gemini-.*", func(context.Context, string) (model.LLM, error) {
-			return AsLLM(NewFakeModel(TextResponse("app-owned gemini")).WithName("app-owned")), nil
+			return NewFakeModelWithCapabilities("app-owned", TextResponse("app-owned gemini")), nil
 		})
 	})
 

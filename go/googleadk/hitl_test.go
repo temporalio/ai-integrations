@@ -163,7 +163,7 @@ func hitlAgent(tools []tool.Tool) (agent.Agent, error) {
 	return llmagent.New(llmagent.Config{
 		Name:        "assistant",
 		Description: "root assistant",
-		Model:       googleadk.AsLLM(googleadk.NewModel("fake-model")),
+		Model:       googleadk.NewModelWithCapabilities("fake-model"),
 		Instruction: "be helpful",
 		Tools:       tools,
 	})
@@ -346,7 +346,7 @@ func multiConfirmHitlWorkflow(ctx workflow.Context) (multiConfirmResult, error) 
 	root, err := llmagent.New(llmagent.Config{
 		Name:        "assistant",
 		Description: "root assistant",
-		Model:       googleadk.AsLLM(googleadk.NewModel("multi-confirm-model")),
+		Model:       googleadk.NewModelWithCapabilities("multi-confirm-model"),
 		Instruction: "be helpful",
 		Toolsets:    []tool.Toolset{guarded},
 	})

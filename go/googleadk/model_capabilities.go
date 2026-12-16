@@ -13,9 +13,7 @@ import (
 	"google.golang.org/genai"
 )
 
-// Model is the model interface implemented by TemporalModel and FakeModel.
-// Use AsLLM to pass either model to any supported version of ADK.
-type Model interface {
+type modelAdapterInput interface {
 	Name() string
 	GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error]
 }
@@ -29,19 +27,12 @@ type TemporalModelWithCapabilities interface {
 // NewModelWithCapabilities returns a durable model ready to pass to
 // llmagent.Config.Model. Model calls run in the InvokeModel Activity.
 func NewModelWithCapabilities(name string, opts ...ModelOption) TemporalModelWithCapabilities {
-	return AsLLM(NewModel(name, opts...))
+	return adaptModel(NewModel(name, opts...))
 }
 
-// AsLLM adapts a model to the installed version of ADK. Models that already
-// implement model.LLM are returned directly. An adapter captures the name and
-// capabilities together. Call AsLLM again after renaming the underlying model
-// to use the new name in an agent.
-//
-// On ADK v2.9, Gemini model names use ADK's structured-response tool when
-// both an output schema and tools are configured. Other model names use a
-// native schema. Use WithNativeOutputSchemaAndTools to override this default
-// for a Temporal model.
-func AsLLM(m Model) model.LLM {
+// adaptModel supplies the methods required by the installed ADK version.
+// If a wrapper is needed, it captures the name and capabilities together.
+func adaptModel(m modelAdapterInput) model.LLM {
 	if llm, ok := m.(model.LLM); ok {
 		return llm
 	}
@@ -65,7 +56,7 @@ func AsLLM(m Model) model.LLM {
 // delegate and name are immutable once the adapter is constructed.
 type modelWithCapabilities struct {
 	model.LLM
-	model Model
+	model modelAdapterInput
 	name  string
 }
 

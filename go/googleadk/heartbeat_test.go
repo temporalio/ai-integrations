@@ -109,7 +109,7 @@ func newSlowModelEnv(t *testing.T, sm *slowModel) (*testsuite.TestWorkflowEnviro
 	var s testsuite.WorkflowTestSuite
 	env, counter := newEnv(t, &s, googleadk.Config{
 		Models: map[string]googleadk.ModelFactory{
-			sm.name: func(context.Context, string) (model.LLM, error) { return googleadk.AsLLM(sm), nil },
+			sm.name: func(context.Context, string) (model.LLM, error) { return googleadk.AdaptModelForTest(sm), nil },
 		},
 	})
 	env.RegisterWorkflow(slowModelWorkflow)
