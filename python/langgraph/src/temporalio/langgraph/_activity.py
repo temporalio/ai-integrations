@@ -18,6 +18,7 @@ from typing import (
     get_type_hints,
 )
 
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import BaseMessage
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command, Interrupt, Send, TimeoutPolicy
@@ -25,9 +26,9 @@ from pydantic import BaseModel
 from typing_extensions import is_typeddict
 
 from temporalio import activity, workflow
-from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.converter import PayloadConverter
 from temporalio.exceptions import ApplicationError
+from temporalio.langgraph._callbacks import CallbackFactory, activity_callbacks
 from temporalio.langgraph._langgraph_config import (
     context_schema_id,
     get_langgraph_config,
@@ -358,6 +359,7 @@ def wrap_activity(
     context_schemas: dict[str, type[Any]] | None = None,
     value_types: ValueTypes | None = None,
     streaming_topic: str | None = None,
+    callbacks: Sequence[CallbackFactory] = (),
     streaming_batch_interval: timedelta = timedelta(milliseconds=100),
 ) -> Callable[[ActivityInput], Awaitable[ActivityOutput]]:
     """Wrap a function as a Temporal activity that handles LangGraph config and interrupts."""
@@ -365,7 +367,10 @@ def wrap_activity(
     known = value_types if value_types is not None else ValueTypes()
 
     async def wrapper(input: ActivityInput) -> ActivityOutput:
-        async def run(stream_writer: Callable[[Any], None] | None) -> ActivityOutput:
+        async def run(
+            stream_writer: Callable[[Any], None] | None,
+            handlers: list[BaseCallbackHandler] | None = None,
+        ) -> ActivityOutput:
             # Sync funcs run on a thread (so the loop keeps flushing the
             # stream client mid-execution); marshal writer calls back to
             # the loop thread because the client's flush event is an
@@ -390,6 +395,7 @@ def wrap_activity(
                 input.langgraph_config,
                 context_schema=schema,
                 stream_writer=effective_writer,
+                callbacks=handlers,
             )
             values = {"args": list(input.args), "kwargs": input.kwargs}
             if input.value_types:
@@ -400,6 +406,8 @@ def wrap_activity(
             kwargs = dict(values["kwargs"])
             if accepts_runtime:
                 kwargs["runtime"] = runtime
+            if handlers and "config" in kwargs:
+                kwargs["config"] = {**kwargs["config"], "callbacks": handlers}
 
             try:
                 if iscoroutinefunction(func):
@@ -418,13 +426,20 @@ def wrap_activity(
             except GraphInterrupt as e:
                 return ActivityOutput(langgraph_interrupts=e.args[0])
 
-        if streaming_topic is None:
+        if streaming_topic is None and not callbacks:
             return await run(stream_writer=None)
-        async with WorkflowStreamClient.from_within_activity(
-            batch_interval=streaming_batch_interval,
-        ) as client:
-            topic = client.topic(streaming_topic)
-            return await run(stream_writer=topic.publish)
+        async with activity_callbacks(callbacks, streaming_batch_interval) as (
+            client,
+            handlers,
+        ):
+            return await run(
+                stream_writer=(
+                    client.topic(streaming_topic).publish
+                    if streaming_topic is not None
+                    else None
+                ),
+                handlers=handlers,
+            )
 
     return wrapper
 

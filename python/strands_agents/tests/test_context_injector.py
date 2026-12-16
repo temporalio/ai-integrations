@@ -159,12 +159,14 @@ async def test_context_injector_matches_plain_strands(
             ] == ["tool_use", "end_turn", "end_turn"]
 
     if temporary_messages:
+        history = await handle.fetch_history()
         assert (
-            get_activities(await handle.fetch_history()).count(
-                "strands_invoke_model_with_injected_context"
-            )
+            get_activities(history).count("strands_invoke_model_with_injected_context")
             == 3
         )
+        await Replayer(
+            workflows=[ContextInjectorWorkflow], plugins=[plugin]
+        ).replay_workflow(history)
 
     assert worker_model.calls == native_model.calls
     first, after_tool, second_turn = worker_model.calls
@@ -195,49 +197,36 @@ async def test_replay_pre_capability_context_injector() -> None:
     ).replay_workflow(history)
 
 
-@_REQUIRES_TEMPORARY_MESSAGES
 @pytest.mark.parametrize(
     "converter",
     [DataConverter.default, pydantic_data_converter],
     ids=["json", "pydantic"],
 )
-async def test_model_config_records_only_requested_capabilities(
+async def test_model_config_only_advertises_requested_temporary_messages(
     converter: DataConverter,
 ) -> None:
-    class NewerModel(RecordingModel):
-        @property
-        def model_info(self) -> ModelInfo:
-            info = super().model_info
-            # Simulate a caching mode added by a newer Activity Worker's Strands.
-            capabilities: dict[str, Any] = {"prompt_caching": "future_caching_mode"}
-            return replace(
-                info, capabilities=replace(info.capabilities, **capabilities)
-            )
-
-    config = ModelActivity({"recording": lambda: NewerModel(True)})
+    supports_temporary_messages = hasattr(ModelCapabilities, "temporary_messages")
+    config = ModelActivity(
+        {"recording": lambda: RecordingModel(supports_temporary_messages)}
+    )
+    # A pre-upgrade Workflow's request cannot enable the capability.
     payloads = await converter.encode([{"model_name": "recording"}])
     (legacy_request,) = await converter.decode(payloads, [_ModelConfigInput])
-    assert (await config.get_model_config(legacy_request)).capabilities is None
+    assert not (await config.get_model_config(legacy_request)).temporary_messages
 
-    # A 1.63 Workflow neither requests nor records the temporary-message flag.
-    request = _ModelConfigInput(
-        model_name="recording",
-        capability_names=["prompt_caching", "forced_tool_choice"],
-    )
+    # A pre-upgrade Activity's result keeps the Workflow on the fallback.
+    payloads = await converter.encode([{"model_id": "recording"}])
+    (legacy_result,) = await converter.decode(payloads, [_ModelConfig])
+    assert not legacy_result.temporary_messages
+
+    # An Activity Worker on 1.63 also answers false to a newer Workflow.
+    request = _ModelConfigInput(model_name="recording", request_temporary_messages=True)
     payloads = await converter.encode([request])
     (decoded_request,) = await converter.decode(payloads, [_ModelConfigInput])
     result = await config.get_model_config(decoded_request)
     payloads = await converter.encode([result])
     (decoded_result,) = await converter.decode(payloads, [_ModelConfig])
-    assert decoded_result.capabilities == {
-        "prompt_caching": None,
-        "forced_tool_choice": None,
-    }
-
-    request.capability_names.append("temporary_messages")
-    capabilities = (await config.get_model_config(request)).capabilities
-    assert capabilities is not None
-    assert capabilities["temporary_messages"] is True
+    assert decoded_result.temporary_messages is supports_temporary_messages
 
 
 @_REQUIRES_TEMPORARY_MESSAGES

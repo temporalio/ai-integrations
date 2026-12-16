@@ -1,11 +1,10 @@
 import time
 from collections.abc import AsyncIterable, Callable
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
 from strands.models import Model, ModelCapabilities
-from strands.types.content import Messages
 from strands.types.streaming import StreamEvent
 
 from temporalio import activity
@@ -20,9 +19,6 @@ from temporalio.strands_agents._bytes_values import (
     encode_messages,
 )
 from temporalio.strands_agents._heartbeat_decorator import auto_heartbeater
-
-# Keep the modes in the Activity contract stable across Strands versions.
-_PROMPT_CACHING_MODES = ("unsupported", "auto", "cache_points")
 
 
 # Fields are typed as Any because strands TypedDicts (Message, ToolSpec) use
@@ -70,9 +66,8 @@ class _StreamingInvokeModelInput(_InvokeModelInput):
 @dataclass
 class _ModelConfigInput:
     model_name: str | None
-    # Older Workflows send only the name. They keep using the capabilities
-    # inferred by the Workflow adapter.
-    capability_names: list[str] = field(default_factory=list)
+    # Only Workflows whose Strands version can use temporary messages ask for them.
+    request_temporary_messages: bool = False
 
 
 @dataclass
@@ -86,7 +81,7 @@ class _ModelConfig:
     model_id: str | None = None
     context_window_limit: int | None = None
     stateful: bool = False
-    capabilities: dict[str, bool | str | None] | None = None
+    temporary_messages: bool = False
 
 
 class ModelActivity:
@@ -139,16 +134,12 @@ class ModelActivity:
             else getattr(config, "model_id", None)
         )
         limit = model.context_window_limit
-        capabilities = (
-            _read_capabilities(model.model_info.capabilities, input.capability_names)
-            if input.capability_names
-            else None
-        )
         return _ModelConfig(
             model_id=model_id if isinstance(model_id, str) else None,
             context_window_limit=limit if isinstance(limit, int) else None,
             stateful=bool(model.stateful),
-            capabilities=capabilities,
+            temporary_messages=input.request_temporary_messages
+            and _supports_temporary_messages(model.model_info.capabilities),
         )
 
     @activity.defn
@@ -214,6 +205,13 @@ class ModelActivity:
     ) -> _InvokeModelResult:
         """Run a model call containing temporary messages on a Worker that checks support."""
         model = self._get_model(input.model_name)
+        if not _supports_temporary_messages(model.model_info.capabilities):
+            raise ApplicationError(
+                f"Worker model {input.model_name or 'default'!r} does not support temporary "
+                "messages, but the Workflow sent injected context. Run this Activity on "
+                "a Worker whose model supports temporary messages.",
+                type="StrandsTemporaryMessagesUnsupported",
+            )
         state = dict(input.model_state) if input.model_state is not None else None
         stream = _stream(model, input, state)
         if input.streaming_topic is None:
@@ -286,56 +284,21 @@ def _topic_payload(event: StreamEvent, converter: PayloadConverter) -> Payload:
         return converter.to_payload(blanked)
 
 
-def _read_capabilities(
-    capabilities: ModelCapabilities, names: list[str]
-) -> dict[str, bool | str | None]:
-    # Record only capabilities the Workflow understood when it scheduled
-    # this Activity. A later Strands upgrade must not enable new features
-    # from a result recorded by a newer Activity Worker.
-    result: dict[str, bool | str | None] = {}
-    for capability in fields(capabilities):
-        name = capability.name
-        if name not in names:
-            continue
-        value = getattr(capabilities, name)
-        if name == "prompt_caching" and value not in _PROMPT_CACHING_MODES:
-            value = None
-        if value is None or isinstance(value, (bool, str)):
-            result[name] = value
-    return result
-
-
 def _supports_temporary_messages(capabilities: ModelCapabilities | None) -> bool:
     # Strands versions before 1.65 do not have this capability.
     return getattr(capabilities, "temporary_messages", False) is True
 
 
-def _has_injected_context(messages: Messages) -> bool:
-    return any(
-        "injected" in block for message in messages for block in message["content"]
-    )
-
-
 def _stream(
     model: Model, input: _InvokeModelInput, model_state: dict[str, Any] | None = None
 ) -> AsyncIterable[StreamEvent]:
-    messages: Messages = decode_messages(input.messages)
-    if _has_injected_context(messages) and not _supports_temporary_messages(
-        model.model_info.capabilities
-    ):
-        raise ApplicationError(
-            f"Worker model {input.model_name or 'default'!r} does not support temporary "
-            "messages, but the Workflow sent injected context. Run this Activity on "
-            "a Worker whose model supports temporary messages.",
-            type="StrandsTemporaryMessagesUnsupported",
-        )
     kwargs: dict[str, Any] = {}
     if model_state is not None:
         kwargs["model_state"] = model_state
     if input.dynamic_trailing_blocks is not None:
         kwargs["dynamic_trailing_blocks"] = input.dynamic_trailing_blocks
     return model.stream(
-        messages,
+        decode_messages(input.messages),
         input.tool_specs,
         input.system_prompt,
         tool_choice=input.tool_choice,

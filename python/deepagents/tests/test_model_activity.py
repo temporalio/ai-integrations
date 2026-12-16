@@ -134,7 +134,7 @@ def test_tool_options_use_provider_format(
     }
     messages = [HumanMessage(content="hi")]
     binding = TemporalModel(model="provider:model").bind_tools([tool], **tool_kwargs)
-    activity_input = binding.bound._build_input(messages, None, **binding.kwargs)
+    activity_input = binding.bound._build_input(messages, **binding.kwargs)
     activities = DeepAgentActivities(model_provider=lambda _: chat_model)
 
     model = activities._build_bound_model(activity_input)

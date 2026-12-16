@@ -13,7 +13,7 @@ cadence.
 
 | Plugin | Package |
 |---|---|
-| [`dotnet/microsoft-agent-framework`](dotnet/microsoft-agent-framework) | [![NuGet](https://img.shields.io/nuget/vpre/Temporalio.Extensions.MicrosoftAgentFramework.svg)](https://www.nuget.org/packages/Temporalio.Extensions.MicrosoftAgentFramework) (Pre-release) |
+| [`dotnet/microsoft-agent-framework`](dotnet/microsoft-agent-framework) | [![NuGet](https://img.shields.io/nuget/vpre/Temporalio.Extensions.MicrosoftAgentFramework.svg)](https://www.nuget.org/packages/Temporalio.Extensions.MicrosoftAgentFramework) (Public Preview) |
 | [`go/googleadk`](go/googleadk) | [![Go Reference](https://pkg.go.dev/badge/go.temporal.io/googleadk.svg)](https://pkg.go.dev/go.temporal.io/googleadk) |
 | [`java/google-adk`](java/google-adk) | [![Maven Central](https://img.shields.io/maven-central/v/io.temporal/google-adk.svg)](https://central.sonatype.com/artifact/io.temporal/google-adk) (Public Preview) |
 | [`java/spring-ai`](java/spring-ai) | [![Maven Central](https://img.shields.io/maven-central/v/io.temporal/spring-ai.svg)](https://central.sonatype.com/artifact/io.temporal/spring-ai) (Public Preview) |
@@ -23,8 +23,9 @@ cadence.
 | [`python/google_genai`](python/google_genai) | [![PyPI](https://img.shields.io/pypi/v/temporalio-google-genai.svg)](https://pypi.org/project/temporalio-google-genai/) |
 | [`python/langgraph`](python/langgraph) | [![PyPI](https://img.shields.io/pypi/v/temporalio-langgraph.svg)](https://pypi.org/project/temporalio-langgraph/) |
 | [`python/langsmith`](python/langsmith) | [![PyPI](https://img.shields.io/pypi/v/temporalio-langsmith.svg)](https://pypi.org/project/temporalio-langsmith/) |
+| [`python/locus`](python/locus) | [![PyPI](https://img.shields.io/pypi/v/temporalio-locus.svg)](https://pypi.org/project/temporalio-locus/) (Pre-release) |
 | [`python/mcp`](python/mcp) | [![PyPI](https://img.shields.io/pypi/v/temporalio-mcp.svg)](https://pypi.org/project/temporalio-mcp/) (Public Preview) |
-| [`python/microsoft_agent_framework`](python/microsoft_agent_framework) | [![PyPI](https://img.shields.io/pypi/v/temporalio-microsoft-agent-framework.svg)](https://pypi.org/project/temporalio-microsoft-agent-framework/) (Pre-release) |
+| [`python/microsoft_agent_framework`](python/microsoft_agent_framework) | [![PyPI](https://img.shields.io/pypi/v/temporalio-microsoft-agent-framework.svg)](https://pypi.org/project/temporalio-microsoft-agent-framework/) (Public Preview) |
 | [`python/nemo_relay`](python/nemo_relay) | [![PyPI](https://img.shields.io/pypi/v/temporalio-nemo-relay.svg)](https://pypi.org/project/temporalio-nemo-relay/) (Pre-release) |
 | [`python/openai_codex`](python/openai_codex) | [![PyPI](https://img.shields.io/pypi/v/temporalio-openai-codex.svg)](https://pypi.org/project/temporalio-openai-codex/) (Pre-release) |
 | [`python/openai_agents`](python/openai_agents) | [![PyPI](https://img.shields.io/pypi/v/temporalio-openai-agents.svg)](https://pypi.org/project/temporalio-openai-agents/) |

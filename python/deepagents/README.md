@@ -317,6 +317,79 @@ artifact, keep their JSON form, so a `Document` artifact arrives as a dict.
 Update activity workers before or together with workflow workers: an older
 activity worker still passes the messages to the tool as dicts.
 
+A tool activity that Temporal gives up on (a non-retryable error, or a retry
+policy that ran out) raises `ActivityError` out of the tool node and fails the
+whole agent run. To let the model handle the failure instead, add a tool-call
+middleware to `create_deep_agent`. By the time the error reaches it, Temporal's
+retry policy has already finished, so the middleware only decides what the
+model sees: which tools and failure types to recover, and with what wording.
+
+Bound the tool's retries first. Temporal's default retry policy has no attempt
+limit and `start_to_close_timeout` applies to each attempt, so a tool that keeps
+failing with a retryable error retries forever and the middleware never sees an
+`ActivityError`. In the tools module, give the tool a retry policy (or a
+`schedule_to_close_timeout`):
+
+```python
+from datetime import timedelta
+
+from temporalio.common import RetryPolicy
+from temporalio.deepagents import tool_as_activity
+
+# Three attempts, then the ActivityError reaches the middleware.
+search_tool = tool_as_activity(
+    web_search,
+    start_to_close_timeout=timedelta(seconds=30),
+    activity_options={"retry_policy": RetryPolicy(maximum_attempts=3)},
+)
+```
+
+Then catch the error in the middleware. Re-raise cancellation so cancelling the
+workflow still cancels the run:
+
+```python
+from deepagents import create_deep_agent
+from langchain.agents.middleware import AgentMiddleware
+from langchain_core.messages import ToolMessage
+from temporalio import workflow
+from temporalio.exceptions import ActivityError, is_cancelled_exception
+
+with workflow.unsafe.imports_passed_through():
+    from myapp.tools import search_tool
+
+
+class ReturnSearchFailuresToModel(AgentMiddleware):
+    async def awrap_tool_call(self, request, handler):
+        try:
+            return await handler(request)
+        except ActivityError as err:
+            if is_cancelled_exception(err) or request.tool_call["name"] != "web_search":
+                raise
+            return ToolMessage(
+                content="Search is unavailable; try another source.",
+                tool_call_id=request.tool_call["id"],
+                status="error",
+            )
+
+
+@workflow.defn
+class SearchWorkflow:
+    @workflow.run
+    async def run(self, query: str) -> str:
+        agent = create_deep_agent(
+            model="anthropic:claude-sonnet-4-5",
+            tools=[search_tool],
+            middleware=[ReturnSearchFailuresToModel()],
+        )
+        result = await agent.ainvoke(
+            {"messages": [{"role": "user", "content": query}]}
+        )
+        return str(result["messages"][-1].content)
+```
+
+The middleware runs as workflow code, so keep it deterministic: build the
+message from the error and the request, not from the clock or random values.
+
 ## Durable file and shell backends
 
 Use `TemporalBackend("name", ...)` for a real-I/O backend
@@ -501,25 +574,18 @@ number against what is pending and fails the Update with an
 
 ## Streaming
 
-Set `streaming_topic=` on the plugin and a model call that LangChain streams
-runs in a streaming Activity, which publishes chunk batches to a
-`temporalio.contrib.workflow_streams` topic for live subscribers. The
-aggregated final message still returns to the workflow, so the durable result
-is identical to the non-streaming path:
+Configure the Activity worker with a callback factory. The built-in
+`TopicPublisher` publishes model and tool events to a
+`temporalio.contrib.workflow_streams` topic for live subscribers.
 
 ```python
-from temporalio.deepagents import DeepAgentsPlugin
+from temporalio.deepagents import DeepAgentsPlugin, TopicPublisher
 
-plugin = DeepAgentsPlugin(streaming_topic="agent-stream")
+plugin = DeepAgentsPlugin(callbacks=[TopicPublisher("agent-events")])
 ```
 
-No chunk reaches a subscriber unless the Workflow does two things:
-
-- Host the stream: construct `WorkflowStream()` in `@workflow.init`.
-- Drive the agent with `agent.astream(...)` and a `stream_mode` that includes
-  `"messages"`: that makes LangChain call the model's streaming path.
-  `agent.ainvoke(...)` and `astream` with other stream modes run the
-  non-streaming Activity.
+Host the topic by constructing `WorkflowStream()` in the Workflow. Use the
+ordinary `ainvoke()` call to get the final agent result.
 
 ```python
 from temporalio import workflow
@@ -529,56 +595,50 @@ from temporalio.deepagents import create_temporal_deep_agent
 
 @workflow.defn
 class StreamingAgent:
-    @workflow.init
-    def __init__(self, question: str) -> None:
-        # Receives the chunks the model Activity publishes and serves them to
-        # subscribers.
+    def __init__(self) -> None:
         self.stream = WorkflowStream()
 
     @workflow.run
     async def run(self, question: str) -> str:
         agent = create_temporal_deep_agent(model="anthropic:claude-sonnet-5-5")
-        final = None
-        async for mode, chunk in agent.astream(
-            {"messages": [{"role": "user", "content": question}]},
-            stream_mode=["messages", "values"],
-        ):
-            if mode == "values":
-                final = chunk
-        return final["messages"][-1].content
+        result = await agent.ainvoke(
+            {"messages": [{"role": "user", "content": question}]}
+        )
+        return result["messages"][-1].content
 ```
 
-In the Workflow, read the final state from `"values"`. The `"messages"` items
-do not arrive there: LangGraph hands them over with
-`loop.call_soon_threadsafe`, which the Workflow event loop does not implement,
-so LangChain logs `NotImplementedError` warnings from `StreamMessagesHandler`
-and the tokens go to the topic only.
-
-Subscribers read the topic with `WorkflowStreamClient`; each item is an
-`AIMessageChunk` in `langchain_core.load.dumpd` form:
+Subscribers receive dictionaries with an `event` and a `name`. Events are
+`model_start`, `token`, `model_end`, `model_error`, `tool_start`, `tool_end`,
+and `tool_error`. A `token` event includes `text`. Cache hits and models that
+do not stream can complete without token events.
 
 ```python
-from langchain_core.load import load
 from temporalio.client import Client
 from temporalio.contrib.workflow_streams import WorkflowStreamClient
 
 
 async def print_tokens(client: Client, workflow_id: str) -> None:
     stream = WorkflowStreamClient.create(client, workflow_id)
-    async for item in stream.subscribe("agent-stream"):
-        chunk = load(item.data, allowed_objects="messages")
-        print(chunk.text, end="", flush=True)
+    async for item in stream.subscribe("agent-events"):
+        if item.data["event"] == "token":
+            print(item.data["text"], end="", flush=True)
 ```
 
-Streaming adds to History. Each published batch is a Signal with its own
-Workflow Task, and each subscriber poll is an Update. With the default
-`streaming_batch_interval` of 100 ms, a model call that streamed for 10 seconds
-added about 400 Events, and about 900 with one subscriber. With
-`streaming_batch_interval=timedelta(seconds=1)` it added about 60 and about
-110. The chunks are the model's output as the provider sent it. They are
-recorded in History with the Signals, as the full reply is with the Activity
-result, and middleware that edits the reply in the Workflow, such as
-`PIIMiddleware(apply_to_output=True)`, changes neither.
+Use `streaming_batch_interval` to control how often Activities send batches.
+Events are recorded in Workflow History, including duplicates and partial
+model output from retried attempts. `TopicPublisher` publishes only event and
+runnable names plus model output text, so add it only when that text is safe
+to record. To publish other fields, pass your own factory, as in
+`DeepAgentsPlugin(callbacks=[my_factory])`, where `my_factory(stream)` returns
+a LangChain callback handler.
+
+**Breaking change for users of `streaming_topic`:** replace that option with
+`callbacks=[TopicPublisher(...)]`, and update subscribers to read event
+dictionaries instead of serialized `AIMessageChunk` objects. The
+`deepagents.invoke_model_streaming` Activity has been removed. A Workflow
+history that scheduled it cannot replay on the new Workers. Before upgrading,
+let those executions finish on the previous plugin version or keep them pinned
+there with Worker Versioning. Use the previous version to replay those histories.
 
 ## Continue-as-new: what carries and what does not
 
@@ -859,15 +919,15 @@ worker is unaffected, and the original function is restored when the worker
 stops. If you would rather be explicit, use `create_temporal_deep_agent` or
 pass `TemporalModel("provider:name")` yourself.
 
-Each plugin instance registers five Activities: `deepagents.invoke_model`,
-`deepagents.invoke_model_streaming`, `deepagents.invoke_tool`,
-`deepagents.backend_op` and `deepagents.get_model_profile`. Use one
+Each plugin instance registers four Activities: `deepagents.invoke_model`,
+`deepagents.invoke_tool`, `deepagents.backend_op` and
+`deepagents.get_model_profile`. Use one
 `DeepAgentsPlugin` per Worker: one
 `model_provider` receives every model name, so it can serve several models, and
 `backends` takes every factory. The same instance on both the Client and the
 Worker works. So do one instance on the Client and one on the Worker built with
-the same `model_provider` and `backends` factories (the same objects) and the
-same `streaming_batch_interval`; two default instances match. Any other second
+the same `model_provider` and `backends` factories (the same objects), and
+matching `callbacks` and `streaming_batch_interval`; two default instances match. Any other second
 instance fails at Worker start with a `ValueError` that names
 `DeepAgentsPlugin`. With one instance on each side, the Worker instance does
 not add an Activity whose name is already

@@ -11,6 +11,7 @@ import type {
   ImageModelV4,
   LanguageModelV4,
   LanguageModelV4CallOptions,
+  LanguageModelV4Citation,
   LanguageModelV4GenerateResult,
   LanguageModelV4StreamPart,
   LanguageModelV4StreamResult,
@@ -223,6 +224,33 @@ test('invokeModelStreaming retains the latest reasoning provider metadata', asyn
     { type: 'reasoning', text: 'first', providerMetadata: startMetadata },
     { type: 'reasoning', text: 'second', providerMetadata: deltaMetadata },
     { type: 'reasoning', text: 'third', providerMetadata: endMetadata },
+  ]);
+});
+
+test('invokeModelStreaming retains text citations', async (t) => {
+  const citations: LanguageModelV4Citation[] = [
+    {
+      source: { type: 'source', sourceType: 'url', id: 'source-1', url: 'https://example.com/' },
+      startIndex: 0,
+      endIndex: 5,
+      citedText: 'Hello',
+    },
+  ];
+  const parts: LanguageModelV4StreamPart[] = [
+    { type: 'text-start', id: 'cited' },
+    { type: 'text-delta', id: 'cited', delta: 'Hello' },
+    { type: 'text-end', id: 'cited', citations },
+    { type: 'text-start', id: 'uncited' },
+    { type: 'text-delta', id: 'uncited', delta: 'world' },
+    { type: 'text-end', id: 'uncited' },
+    { type: 'finish', finishReason: { unified: 'stop', raw: undefined }, usage },
+  ];
+
+  const { result } = await runStreamingActivity(parts);
+
+  t.deepEqual(result.content, [
+    { type: 'text', text: 'Hello', providerMetadata: undefined, citations },
+    { type: 'text', text: 'world', providerMetadata: undefined },
   ]);
 });
 

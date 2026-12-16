@@ -308,6 +308,23 @@ func (in invokeModelInput) modelName() string {
 	return in.Request.Model
 }
 
+// requestForModel returns the request the worker-side model receives. ADK
+// copies the agent's model name into LLMRequest.Model, and through this plugin
+// that is the TemporalModel's name, which can differ from the name of the model
+// a ModelFactory builds for it (for example a factory registered as "fast" that
+// builds gemini-2.5-flash). Outside Temporal a model is asked for its own name,
+// so when the request still carries the TemporalModel's name, the model gets a
+// copy with its own Name(). A name a BeforeModelCallback set is different, so it
+// passes through. adk-python's plugin and the Java plugin do the same.
+func requestForModel(req *model.LLMRequest, llm model.LLM, name string) *model.LLMRequest {
+	if req.Model != name || llm.Name() == name {
+		return req
+	}
+	own := *req
+	own.Model = llm.Name()
+	return &own
+}
+
 // InvokeModel runs a single LLM round-trip worker-side. It reconstructs the
 // model from the registered ModelFactory keyed by the TemporalModel's name,
 // calls it with the request as is, and returns the (aggregated) response. The
@@ -339,6 +356,7 @@ func (a *Activities) InvokeModel(ctx context.Context, in invokeModelInput) (*mod
 		return nil, newApplicationError(ErrorTypeModel, false, err,
 			"resolve model %q (add it to Config.Models or register its provider): %v", name, err)
 	}
+	in.Request = requestForModel(in.Request, llm, name)
 
 	if in.Stream && in.StreamingTopic != "" {
 		log.Debug("invoking model in streaming mode", "model", name, "request_model", in.Request.Model, "topic", in.StreamingTopic)

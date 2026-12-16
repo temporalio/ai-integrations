@@ -6,7 +6,7 @@ language = "dotnet"
 coordinate = "Temporalio.Extensions.MicrosoftAgentFramework"
 registry = "nuget"
 root-api = "Temporalio.Extensions.MicrosoftAgentFramework"
-maturity = "pre-release"
+maturity = "public-preview"
 docs = "https://docs.temporal.io/develop/dotnet/integrations/microsoft-agent-framework"
 
 [ci]

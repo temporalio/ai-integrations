@@ -333,6 +333,15 @@ export async function reasoningMetadataTimerWorkflow(): Promise<boolean> {
   return hasMetadata;
 }
 
+// Starts a timer when a text part carries citations, so the commands of the run depend
+// on them.
+export async function citationsTimerWorkflow(): Promise<boolean> {
+  const parts = await streamingMetadataWorkflow();
+  const hasCitations = parts.some((part) => part.type === 'text-end' && part.citations !== undefined);
+  if (hasCitations) await sleep('1 millisecond');
+  return hasCitations;
+}
+
 export async function streamingToolsWorkflow(): Promise<number> {
   new WorkflowStream();
   const result = streamText({

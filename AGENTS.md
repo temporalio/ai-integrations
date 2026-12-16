@@ -517,9 +517,16 @@ gallery.
    version, not by the lock; an unlisted version still restores) and
    `dotnet pack` compares the public API with it, failing the build on a breaking
    change; the comparison is incremental, so it re-runs when the csproj or the
-   assembly changes and on every CI checkout. Move the baseline forward with
-   each release, and record an intended break with `<SuppressionFile>` only
-   after review.
+   assembly changes and on every CI checkout. Development builds keep the `0.0.0`
+   placeholder, which is below the baseline's assembly version, so the csproj sets
+   `CompatibilitySuppressionFilePath` to `DevelopmentVersion.CompatibilitySuppressions.xml`
+   only when `Version` is `0.0.0`. That file suppresses the assembly version check
+   (CP0003) and nothing else, so a pull request still fails on an API break, and
+   release builds, which pass the tag version, load no suppression file. Generate it
+   with `-p:ApiCompatGenerateSuppressionFile=true` on a `0.0.0` build that has no
+   other difference from the baseline, and again if the target framework changes.
+   Move the baseline forward with each release, and record an intended break with
+   `<SuppressionFile>` only after review.
 
 ### Python releases
 

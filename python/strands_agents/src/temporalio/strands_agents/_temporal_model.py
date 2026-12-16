@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterable
-from dataclasses import fields, replace
+from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 
@@ -19,16 +19,14 @@ from temporalio.workflow import ActivityCancellationType, VersioningIntent
 from ._bytes_values import decode_event
 from ._model_activity import (
     ModelActivity,
-    _has_injected_context,
     _InvokeModelInput,
     _InvokeModelResult,
     _ModelConfig,
     _ModelConfigInput,
     _StreamingInvokeModelInput,
-    _supports_temporary_messages,
 )
 
-_CLIENT_SIDE_SUMMARIES_PATCH = "temporalio.strands_agents.client-side-summaries"
+_TEMPORARY_MESSAGES_PATCH = "temporalio.strands_agents.temporary-messages"
 
 
 def _filter_serializable(state: dict[str, Any]) -> dict[str, Any]:
@@ -47,6 +45,41 @@ def _filter_serializable(state: dict[str, Any]) -> dict[str, Any]:
             f"Dropping non-serializable invocation_state keys: {dropped}"
         )
     return clean
+
+
+# Before each tool call, Strands' tool executor writes the agent, its model, the
+# agent's messages, its system prompt and a tool config into invocation_state,
+# for backwards compatibility. That dict lives for the whole invocation and
+# every later model call gets it, but the model already gets the same messages,
+# system prompt and tool specs as stream() arguments. Sending these copies would
+# record the conversation twice in every later model activity input.
+_TOOL_EXECUTOR_KEYS = ("messages", "system_prompt", "tool_config")
+
+
+def _activity_invocation_state(state: dict[str, Any] | None) -> dict[str, Any]:
+    """Return the copy of ``state`` that a model activity input carries.
+
+    The live dict is never changed: tools and hooks in the workflow keep seeing
+    every key. In a workflow, only the tool executor writes a ``TemporalModel``
+    under ``"model"``: a ``TemporalAgent``'s model is always one. The executor
+    writes it in the same update as its copies of the conversation, so once it
+    is there those names hold the executor's values (it overwrote any caller
+    value with the same name) and are left out. Before any tool call, a
+    caller's value under one of those names is sent as before, even next to
+    another kind of model under ``"model"``. The check reads the value's type
+    with ``type()``, which runs none of the value's code, and does not compare
+    with the current agent's model, because agents in a Swarm or Graph share
+    one invocation_state and another agent's tool call leaves that agent's
+    copies behind. The model stays in the dict, so a dict reused by a later
+    invocation, or copied by middleware, keeps leaving the copies out.
+    """
+    if not state:
+        return {}
+    if type(state.get("model")) is TemporalModel:
+        state = {
+            key: value for key, value in state.items() if key not in _TOOL_EXECUTOR_KEYS
+        }
+    return _filter_serializable(state)
 
 
 class TemporalModel(Model):
@@ -107,8 +140,7 @@ class TemporalModel(Model):
         self._config_loaded = False
         self._config_load: asyncio.Task[None] | None = None
         self._stateful = False
-        self._capabilities: ModelCapabilities | None = None
-        self._client_side_summaries = False
+        self._temporary_messages = False
 
     def update_config(self, **_model_config: Any) -> None:
         """No-op; the real model is configured worker-side via the plugin's factories."""
@@ -134,16 +166,12 @@ class TemporalModel(Model):
 
     @property
     def model_info(self) -> ModelInfo:
-        """Report the capabilities available through this adapter."""
+        """Report temporary-message support from the recorded Worker config."""
         info = super().model_info
-        capabilities = self._capabilities or info.capabilities
-        if self._client_side_summaries and getattr(
-            capabilities, "server_side_summary", False
-        ):
-            # Model.summarize() uses a text prompt through our stream() method.
-            override: dict[str, Any] = {"server_side_summary": False}
-            capabilities = replace(capabilities, **override)
-        return replace(info, capabilities=capabilities)
+        if self._temporary_messages:
+            override: dict[str, Any] = {"temporary_messages": True}
+            return replace(info, capabilities=replace(info.capabilities, **override))
+        return info
 
     async def _load_config(self) -> None:
         """Read the worker-side model's config once, as an activity.
@@ -163,14 +191,13 @@ class TemporalModel(Model):
         # The config read runs synchronously, so it can't heartbeat.
         options = dict(self._options)
         options["heartbeat_timeout"] = None
+        supports_temporary_messages = hasattr(ModelCapabilities, "temporary_messages")
         try:
             result: _ModelConfig = await workflow.execute_activity_method(
                 ModelActivity.get_model_config,
                 _ModelConfigInput(
                     model_name=self._model_name,
-                    capability_names=[
-                        field.name for field in fields(ModelCapabilities)
-                    ],
+                    request_temporary_messages=supports_temporary_messages,
                 ),
                 **options,
             )
@@ -182,16 +209,11 @@ class TemporalModel(Model):
         if result.context_window_limit is not None:
             self._config["context_window_limit"] = result.context_window_limit
         self._stateful = result.stateful
-        if result.capabilities is not None:
-            # Unknown fields in a recorded result may belong to a different
-            # Strands version. Missing fields retain their unknown defaults.
-            known_capabilities: dict[str, Any] = {
-                field.name: result.capabilities[field.name]
-                for field in fields(ModelCapabilities)
-                if field.name in result.capabilities
-            }
-            self._capabilities = ModelCapabilities(**known_capabilities)
-        self._client_side_summaries = workflow.patched(_CLIENT_SIDE_SUMMARIES_PATCH)
+        self._temporary_messages = (
+            supports_temporary_messages
+            and result.temporary_messages
+            and workflow.patched(_TEMPORARY_MESSAGES_PATCH)
+        )
         self._config_loaded = True
 
     def structured_output(self, *_args: Any, **_kwargs: Any) -> Any:
@@ -215,16 +237,16 @@ class TemporalModel(Model):
         **kwargs: Any,
     ) -> AsyncIterable[StreamEvent]:
         """Run the model via the registered Temporal activity and yield events."""
-        clean_state = _filter_serializable(invocation_state) if invocation_state else {}
+        clean_state = _activity_invocation_state(invocation_state)
         # A stateful model gets a copy of the agent's model state and returns the
         # updated state, through activity types that only workers with stateful
         # support register.
         model_state: dict[str, Any] | None = kwargs.get("model_state")
         sent_state = dict(model_state or {}) if self._stateful else None
         # Only Workers with the capability check register the injected-context Activity.
-        has_injected_context = _supports_temporary_messages(
-            self._capabilities
-        ) and _has_injected_context(messages)
+        has_injected_context = self._temporary_messages and any(
+            "injected" in block for message in messages for block in message["content"]
+        )
         try:
             if self._streaming_topic is not None or has_injected_context:
                 streaming_input = _StreamingInvokeModelInput(
