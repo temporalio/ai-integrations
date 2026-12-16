@@ -1,18 +1,38 @@
 import type { JSONValue, McpClient } from '@strands-agents/sdk';
 import type { TestFn } from 'ava';
-import { ApplicationFailure } from '@temporalio/common';
+import { ApplicationFailure, defaultPayloadConverter } from '@temporalio/common';
 import type { BaseContext } from '@temporalio/test-helpers';
 import { test as anyTest, helpers } from '@temporalio/test-helpers';
-import { StrandsPlugin } from '..';
+import { StrandsPlugin, TemporalMCPClient } from '..';
 import { setupTestEnv, StubMcpClient, StubModel, textTurn, toolCallTurn } from './helpers/strands';
-import { failingMcpToolAgent, mcpAgent } from './workflows/strands';
+import { failingMcpToolAgent, mcpAgent, mcpFactoryArgumentsAgent } from './workflows/strands';
 
 const test = anyTest as TestFn<BaseContext>;
 
 setupTestEnv(test);
 
+test('factory arguments must survive JSON serialization', (t) => {
+  const cycle: Record<string, JSONValue> = {};
+  cycle.self = cycle;
+  const invalid = [
+    new Uint8Array([1]),
+    new URL('https://example.test'),
+    new Date(0),
+    new AbortController().signal,
+    Number.NaN,
+    [undefined],
+    cycle,
+  ];
+  for (const value of invalid) {
+    t.throws(() => new TemporalMCPClient({ server: 'files', factoryArgument: { value } as JSONValue }), {
+      instanceOf: TypeError,
+      message: "factoryArgument for MCP server 'files' must be JSON data.",
+    });
+  }
+});
+
 test('TemporalMCPClient lists and calls tools through per-server activities', async (t) => {
-  const { createWorker, executeWorkflow } = helpers(t);
+  const { createWorker, startWorkflow } = helpers(t);
 
   // Record the args the MCP client's callTool was actually invoked with, so the
   // assertion proves the per-server callTool activity ran rather than relying on
@@ -24,14 +44,16 @@ test('TemporalMCPClient lists and calls tools through per-server activities', as
       return super.callTool(tool, args);
     }
   }
-  const factory = (): McpClient =>
-    new CapturingMcpClient([
+  const factory = (...args: unknown[]): McpClient => {
+    t.deepEqual(args, []);
+    return new CapturingMcpClient([
       {
         name: 'listFiles',
         description: 'List files',
         inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
       },
     ]);
+  };
 
   const worker = await createWorker({
     plugins: [
@@ -45,11 +67,82 @@ test('TemporalMCPClient lists and calls tools through per-server activities', as
   });
 
   await worker.runUntil(async () => {
-    const result = await executeWorkflow(mcpAgent, { args: ['list files'] });
-    t.is(result, 'found files');
+    const handle = await startWorkflow(mcpAgent, { args: ['list files'] });
+    t.is(await handle.result(), 'found files');
+    const activities = (await handle.fetchHistory()).events?.flatMap((e) => e.activityTaskScheduledEventAttributes ?? []);
+    const inputs = activities
+      ?.filter((activity) => activity.activityType?.name?.startsWith('testServer-'))
+      .map((activity) => activity.input!.payloads!.map((payload) => defaultPayloadConverter.fromPayload(payload)));
+    t.deepEqual(inputs, [
+      [{ server: 'testServer' }],
+      [{ toolName: 'listFiles', args: { path: '/' } }],
+      [{ server: 'testServer' }],
+    ]);
   });
 
   t.deepEqual(callToolArgs, [{ name: 'listFiles', args: { path: '/' } }]);
+});
+
+test('MCP activities reuse a connection only within its factory argument and Workflow Run', async (t) => {
+  const { createWorker, startWorkflow } = helpers(t);
+  const sessions: { argument: unknown; requests: string[] }[] = [];
+  const worker = await createWorker({
+    plugins: [
+      new StrandsPlugin({
+        models: {
+          test: () =>
+            new StubModel(
+              Array.from({ length: 4 }, () => [
+                toolCallTurn('listFiles', 'call_1', { path: '/a' }),
+                toolCallTurn('listFiles', 'call_2', { path: '/b' }),
+                textTurn('done'),
+              ]).flat()
+            ),
+        },
+        mcpClients: {
+          perCaller: (argument) => {
+            const requests: string[] = [];
+            sessions.push({ argument, requests });
+            return new (class extends StubMcpClient {
+              override async connect(): Promise<void> {
+                requests.push('connect');
+              }
+              override async listTools(): Promise<never> {
+                requests.push('list');
+                return super.listTools();
+              }
+              override async callTool(tool: { name: string }, args: JSONValue): Promise<JSONValue> {
+                requests.push(tool.name);
+                return super.callTool(tool, args);
+              }
+              override async disconnect(): Promise<void> {
+                requests.push('disconnect');
+              }
+            })([{ name: 'listFiles', description: 'List files', inputSchema: { type: 'object' } }]);
+          },
+        },
+      }),
+    ],
+  });
+
+  const alice = { user: 'alice', flags: [false, 0, null] };
+  const bob = { user: 'bob', flags: [] };
+  const requests = ['list', 'listFiles', 'listFiles'];
+  await worker.runUntil(async () => {
+    const first = await startWorkflow(mcpFactoryArgumentsAgent, { args: [[alice]] });
+    t.deepEqual(await first.result(), ['done']);
+    const second = await startWorkflow(mcpFactoryArgumentsAgent, {
+      workflowId: first.workflowId,
+      args: [[alice, bob, alice]],
+    });
+    t.deepEqual(await second.result(), ['done', 'done', 'done']);
+    t.deepEqual(sessions, [
+      { argument: alice, requests: ['connect', ...requests] },
+      { argument: alice, requests: ['connect', ...requests, ...requests] },
+      { argument: bob, requests: ['connect', ...requests] },
+    ]);
+  });
+  t.deepEqual(sessions.map((session) => session.requests.at(-1)), ['disconnect', 'disconnect', 'disconnect']);
 });
 
 test('an MCP tool gives the model the error its callTool activity failed with', async (t) => {

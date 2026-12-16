@@ -1,4 +1,3 @@
-import type { McpClient } from '@strands-agents/sdk';
 import { BedrockModel, type Model } from '@strands-agents/sdk';
 import type { Duration } from '@temporalio/common';
 import { msOptionalToNumber } from '@temporalio/common/lib/time';
@@ -26,6 +25,7 @@ import {
   describeValue,
   listToolsActivityName,
   MCP_CONNECTION_IDLE_MS,
+  type McpClientFactory,
   McpConnections,
 } from './temporal-mcp-client';
 
@@ -56,16 +56,18 @@ const REMEDY =
  *
  * - `mcpClients` — name → MCP client factory map. Workflow-side
  *   `TemporalMCPClient({ server: 'name' })` selects a factory by name; the
- *   per-server `{name}-listTools` and `{name}-callTool` activities reuse one
- *   lazily-opened connection, which belongs to this plugin instance and closes
- *   when the last worker using the plugin stops. Tools are enumerated live on each
+ *   per-server `{name}-listTools` and `{name}-callTool` activities reuse a
+ *   lazily-opened connection for each server. A `factoryArgument` is passed as the
+ *   factory's only argument and scopes the connection to that argument and Workflow
+ *   Run ID. Connections belong to this plugin instance and close when the last
+ *   worker using it stops. Tools are enumerated live on each
  *   `listTools`. By default (`TemporalMCPClient`'s `cacheTools: false`) the
  *   agent re-lists on each turn, so it picks up MCP-server changes (including
  *   redeploys) mid-workflow without restarting the worker; set `cacheTools:
  *   true` to list once at the start of the workflow instead.
  *
  * - `mcpConnectionIdleTimeout` — how long an idle MCP connection is
- *   kept open between `callTool` activities before it's disconnected. The window
+ *   kept open between MCP activities before it's disconnected. The window
  *   only starts once no activity is using the connection, so it never cuts off
  *   an in-flight call, however long it runs. Accepts a millisecond number or a
  *   duration string (e.g. `'5 minutes'`), like `startToCloseTimeout`. Defaults
@@ -73,7 +75,7 @@ const REMEDY =
  */
 export interface StrandsPluginOptions {
   models?: Record<string, () => Model>;
-  mcpClients?: Record<string, () => McpClient>;
+  mcpClients?: Record<string, McpClientFactory>;
   mcpConnectionIdleTimeout?: Duration;
 }
 

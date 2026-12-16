@@ -371,7 +371,7 @@ const echo = new TemporalMCPClient({
 
 Tool names must be unique on one agent, as in Strands: two tools may not have the same name, or names that differ only by `-` or `_`. Strands refuses such a name when the agent first lists its MCP servers. After each tool round, the agent re-lists its `cacheTools: false` servers, checks their new listings against each other and against its other tools, and then applies them together, so a name can move from one server to another. When a re-listed server starts listing a name that another tool of the agent has, such as a tool of another server or a tool in `tools`, or lists a name twice or one that Strands rejects, the listing throws Strands' `ToolValidationError` and leaves the agent's tools as they were. Like other errors thrown in workflow code, it fails the workflow task on every attempt, until the run is reset or terminated. To fix it, set a `prefix` (or a different one) on one server's `TemporalMCPClient`, or drop the tool with its `toolFilters`. Both are workflow code, and they rename or drop that server's tools in every replay: an open run fails to replay if its model called such a tool, if its workflow code acted on one among the agent's tools, or if it met the error and went on. So deploy such a change with Worker Versioning, and reset a run that met the error to before the first listing that returned a tool the change renames or drops. Or, without changing workflow code, stop the server from listing the name, or drop the tool with the `toolFilters` of the `McpClient` that the server's factory returns. The round's listings are in the run's history, and the agent checks them only after the last one, so then reset the run to before that tool round's first `{name}-listTools` activity, or, if you changed a `cacheTools: true` server, to before its only listing. For a `cacheTools: false` server, a name is the server's from the listing that added its tool under it until a re-listing of that server drops the name: a tool you put under it is replaced at the next listing, and removed by the listing that drops the name. A `cacheTools: true` server is not listed again, so a tool you put under one of its names stays for the run.
 
-To amortize connection setup, the `{name}-listTools` and `{name}-callTool` activities share one MCP connection per server and reuse it across calls. Each `StrandsPlugin` instance has its own connections: workers that use the same instance (for example through the `NativeConnection`) share them, and another `StrandsPlugin` opens its own through its own factory, even for the same server name. The connection is disconnected after it sits idle for `mcpConnectionIdleTimeout` (default 5 minutes), and when the last worker using the plugin stops; a call still running keeps it open until it finishes. The idle timer resets on every reuse. `mcpConnectionIdleTimeout` accepts a millisecond number or a duration string (e.g. `'30 seconds'`), like `startToCloseTimeout`:
+With no `factoryArgument`, the `{name}-listTools` and `{name}-callTool` Activities share one MCP connection per server and call the factory with zero arguments. Workers in the same process share connections when they use the same `StrandsPlugin` instance, for example through the `NativeConnection`. A separate plugin instance opens its own connections. Each connection closes after `mcpConnectionIdleTimeout` of inactivity (5 minutes by default) or when the last Worker using the plugin stops. An in-flight Activity can finish before the connection closes. The timeout accepts a millisecond number or a duration string like `'30 seconds'`.
 
 ```ts
 new StrandsPlugin({
@@ -379,6 +379,39 @@ new StrandsPlugin({
   mcpConnectionIdleTimeout: '30 seconds',
 });
 ```
+
+### Passing an argument to the factory
+
+Supply `factoryArgument` on `TemporalMCPClient` to pass a value to the worker-side factory. Both tool listings and tool calls use it. The example uses an application-provided `headersForAuthorizedCaller` function to check that the run may act for the caller and resolve their MCP request headers on the Worker.
+
+```ts
+// Workflow
+const tools = [new TemporalMCPClient({ server: 'files', factoryArgument: callerRef })];
+```
+
+```ts
+import { McpClient } from '@strands-agents/sdk';
+import { ApplicationFailure } from '@temporalio/common';
+import { StrandsPlugin } from '@temporalio/strands-agents';
+
+const plugin = new StrandsPlugin({
+  mcpClients: {
+    files: (callerRef) => {
+      if (typeof callerRef !== 'string') {
+        throw ApplicationFailure.nonRetryable('The files MCP server requires a caller reference');
+      }
+      return new McpClient({
+        url: 'https://mcp.example.com/mcp',
+        headers: headersForAuthorizedCaller(callerRef),
+      });
+    },
+  },
+});
+```
+
+Use JSON data such as a string ID or a plain object. The handle takes a copy when constructed. The argument is recorded in each MCP Activity input in Workflow History, so keep it small and resolve tokens and other secrets on the Worker. Large arguments, tool schemas, tool arguments, and tool results can exceed Temporal's payload size limit.
+
+With `factoryArgument`, the Worker reuses one connection per server, Workflow Run, and JSON-encoded argument. A different Run (including Continue-As-New) or argument opens its own connection. The connection lives in the plugin's Worker process and follows `mcpConnectionIdleTimeout`. If an MCP session expires, a call fails, or an Activity lands on another Worker process, the factory can open a new session. Applications that add `factoryArgument` to an existing Workflow should deploy that Workflow change with patching or Worker Versioning if in-flight runs need to retain their original MCP configuration.
 
 ## Observability
 

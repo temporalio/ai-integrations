@@ -27,7 +27,13 @@ export class TemporalMCPTool extends Tool {
   readonly serverToolName: string;
   private readonly activityOptions: ActivityOptions;
 
-  constructor(server: string, info: McpToolInfo, activityOptions: ActivityOptions, prefix?: string) {
+  constructor(
+    server: string,
+    info: McpToolInfo,
+    activityOptions: ActivityOptions,
+    prefix?: string,
+    private readonly factoryArgument?: JSONValue
+  ) {
     super();
     this.server = server;
     this.serverToolName = info.name;
@@ -55,6 +61,7 @@ export class TemporalMCPTool extends Tool {
       const raw = await activities[callToolActivityName(this.server)]!({
         toolName: this.serverToolName,
         args: input,
+        ...(this.factoryArgument === undefined ? {} : { factoryArgument: this.factoryArgument }),
       });
       const result = raw as { content?: unknown[]; isError?: boolean } | null;
       if (result === null || typeof result !== 'object' || !Array.isArray(result.content)) {

@@ -342,11 +342,17 @@ export async function failingMcpToolAgent(
   ]);
 }
 
-export async function mcpAgent(prompt: string, server = 'testServer', cacheTools?: boolean): Promise<string> {
+export async function mcpAgent(
+  prompt: string,
+  server = 'testServer',
+  cacheTools?: boolean,
+  factoryArgument?: JSONValue
+): Promise<string> {
   const mcp = new TemporalMCPClient({
     server,
     activityOptions: { startToCloseTimeout: '10 seconds' },
     cacheTools,
+    factoryArgument,
   });
   const agent = new TemporalAgent({
     model: 'test',
@@ -355,6 +361,14 @@ export async function mcpAgent(prompt: string, server = 'testServer', cacheTools
   });
   const result = await agent.invoke(prompt);
   return result.toString();
+}
+
+export async function mcpFactoryArgumentsAgent(factoryArguments: JSONValue[]): Promise<string[]> {
+  const results: string[] = [];
+  for (const argument of factoryArguments) {
+    results.push(await mcpAgent('list files', 'perCaller', true, argument));
+  }
+  return results;
 }
 
 /**

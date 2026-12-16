@@ -7,6 +7,7 @@ export { TemporalModel, type TemporalModelOptions } from './temporal-model';
 export {
   TemporalMCPClient,
   type TemporalMCPClientOptions,
+  type McpClientFactory,
   type McpToolFilters,
   type McpToolMatcher,
   type McpToolInfo,

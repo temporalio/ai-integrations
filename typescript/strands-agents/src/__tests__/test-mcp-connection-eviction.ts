@@ -150,25 +150,26 @@ test('a failed callTool does not close the shared connection under an in-flight 
   const connections = new McpConnections();
   const callTool = buildCallToolActivity(server, factory, connections);
 
-  const slowCall = new MockActivityEnvironment().run(callTool, input('slow'));
-  const failingCall = new MockActivityEnvironment().run(callTool, input('fail'));
+  await connections.use(async () => {
+    const slowCall = new MockActivityEnvironment().run(callTool, input('slow'));
+    const failingCall = new MockActivityEnvironment().run(callTool, input('fail'));
 
-  await t.throwsAsync(failingCall, { message: 'tool failed' });
-  await flush();
-  t.deepEqual(state.disconnects, [], 'the connection must stay open while the slow call is in flight');
-  t.is(state.factoryCalls, 1, 'both concurrent calls should have shared one connection');
+    await t.throwsAsync(failingCall, { message: 'tool failed' });
+    await flush();
+    t.deepEqual(state.disconnects, [], 'the connection must stay open while the slow call is in flight');
+    t.is(state.factoryCalls, 1, 'both concurrent calls should have shared one connection');
 
-  // The failed connection is not reused: a call made after the failure opens a fresh one.
-  t.deepEqual(await new MockActivityEnvironment().run(callTool, input('ok')), { handledBy: 'client-2' });
-  t.is(state.factoryCalls, 2);
-  t.deepEqual(state.disconnects, [], 'the broken connection must stay open until the slow call drains');
+    // The failed connection is not reused: a call made after the failure opens a fresh one.
+    t.deepEqual(await new MockActivityEnvironment().run(callTool, input('ok')), { handledBy: 'client-2' });
+    t.is(state.factoryCalls, 2);
+    t.deepEqual(state.disconnects, [], 'the broken connection must stay open until the slow call drains');
 
-  releaseSlow.resolve();
-  t.deepEqual(await slowCall, { handledBy: 'client-1' }, 'the slow call must still succeed');
-  await flush();
-  t.deepEqual(state.disconnects, ['client-1'], 'the broken connection is closed once its last call finishes');
+    releaseSlow.resolve();
+    t.deepEqual(await slowCall, { handledBy: 'client-1' }, 'the slow call must still succeed');
+    await flush();
+    t.deepEqual(state.disconnects, ['client-1'], 'the broken connection is closed once its last call finishes');
+  });
 
-  await connections.evict(server);
   t.deepEqual(state.disconnects, ['client-1', 'client-2']);
 });
 
@@ -214,14 +215,15 @@ test('a failed callTool with nothing else in flight closes the connection and th
   const connections = new McpConnections();
   const callTool = buildCallToolActivity(server, factory, connections);
 
-  await t.throwsAsync(new MockActivityEnvironment().run(callTool, input('fail')), { message: 'tool failed' });
-  await flush();
-  t.deepEqual(state.disconnects, ['client-1']);
+  await connections.use(async () => {
+    await t.throwsAsync(new MockActivityEnvironment().run(callTool, input('fail')), { message: 'tool failed' });
+    await flush();
+    t.deepEqual(state.disconnects, ['client-1']);
 
-  t.deepEqual(await new MockActivityEnvironment().run(callTool, input('ok')), { handledBy: 'client-2' });
-  t.is(state.factoryCalls, 2);
+    t.deepEqual(await new MockActivityEnvironment().run(callTool, input('ok')), { handledBy: 'client-2' });
+    t.is(state.factoryCalls, 2);
+  });
 
-  await connections.evict(server);
   t.deepEqual(state.disconnects, ['client-1', 'client-2']);
 });
 
