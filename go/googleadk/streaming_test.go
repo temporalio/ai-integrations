@@ -91,7 +91,7 @@ func TestNonStreamingDoesNotStream(t *testing.T) {
 	var s testsuite.WorkflowTestSuite
 	env, counter := newEnv(t, &s, googleadk.Config{
 		Models: map[string]googleadk.ModelFactory{
-			"fake-model": func(context.Context, string) (model.LLM, error) { return cm, nil },
+			"fake-model": func(context.Context, string) (model.LLM, error) { return googleadk.AsLLM(cm), nil },
 		},
 	})
 

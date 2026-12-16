@@ -273,6 +273,8 @@ type agentBuild struct {
 	ctxOpts        []googleadk.ContextOption
 	modelName      string
 	modelOpts      []googleadk.ModelOption
+	model          googleadk.Model
+	outputSchema   *genai.Schema
 	streamingTopic string
 	sse            bool
 	sequentialRoot bool
@@ -325,11 +327,16 @@ func runAgent(ctx workflow.Context, b agentBuild) (runResult, error) {
 			AgentConfig: agent.Config{Name: "assistant", Description: "root sequence", SubAgents: b.subAgents},
 		})
 	} else {
+		llm := b.model
+		if llm == nil {
+			llm = googleadk.NewModel(b.modelName, b.modelOpts...)
+		}
 		root, err = llmagent.New(llmagent.Config{
 			Name:                 "assistant",
 			Description:          "root assistant",
-			Model:                googleadk.NewModel(b.modelName, b.modelOpts...),
+			Model:                googleadk.AsLLM(llm),
 			Instruction:          "be helpful",
+			OutputSchema:         b.outputSchema,
 			Tools:                b.tools,
 			Toolsets:             b.toolsets,
 			SubAgents:            b.subAgents,
@@ -506,7 +513,7 @@ func agentRunWorkflow(ctx workflow.Context, in runInput) (runResult, error) {
 		child, cerr := llmagent.New(llmagent.Config{
 			Name:        sa.Name,
 			Description: sa.Description,
-			Model:       googleadk.NewModel(sa.ModelName),
+			Model:       googleadk.AsLLM(googleadk.NewModel(sa.ModelName)),
 			Instruction: "child agent",
 		})
 		if cerr != nil {
@@ -730,7 +737,7 @@ func newEnv(t *testing.T, s *testsuite.WorkflowTestSuite, cfg googleadk.Config) 
 func scriptedModelFactory(responses ...*model.LLMResponse) googleadk.ModelFactory {
 	fm := googleadk.NewFakeModel(responses...)
 	return func(context.Context, string) (model.LLM, error) {
-		return fm, nil
+		return googleadk.AsLLM(fm), nil
 	}
 }
 

@@ -1,5 +1,4 @@
-# ADK v2.9 added a required method and return type to model.LLM.
-# Keep the nightly upgrade within the latest compatible minor release line.
-GO_LATEST_MODULE_VERSIONS := google.golang.org/adk/v2@v2.8
+# ADK v2.10.0 requires Go 1.26.12. Test the v2.9 line on both CI Go versions.
+GO_LATEST_MODULE_VERSIONS := google.golang.org/adk/v2@v2.9
 
 include ../_shared/go.mk

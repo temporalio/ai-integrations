@@ -12,9 +12,9 @@ You keep building agents the native ADK way — `llmagent.New(...)` with a
 `model.LLM`, `tool.Tool`s / `tool.Toolset`s and `SubAgents`, wrapped in
 `runner.New(...)` and driven by `r.Run(...)`. You change two things:
 
-1. Use `googleadk.NewModel("<model-name>")` as your agent's `Model`. It is a
-   `model.LLM` whose calls are dispatched to the `InvokeModel` Activity; the real
-   model is reconstructed **worker-side** (never in the workflow).
+1. Use `googleadk.AsLLM(googleadk.NewModel("<model-name>"))` as your agent's
+   `Model`. Calls go through the `InvokeModel` Activity, which reconstructs
+   the real model on the Worker.
 2. Pass the bridged context from `googleadk.NewContext(workflowCtx)` to `r.Run`,
    which installs Temporal-deterministic time / UUID / task-fan-out providers.
 
@@ -44,9 +44,11 @@ This package depends on the deterministic ADK `platform` seams
 (`WithTimeProvider`, `WithUUIDProvider`, `WithTaskRunner`), `tool/toolutils.PackTool`,
 and the `model.NewLLM` registry lookup from upstream `google.golang.org/adk/v2`
 (the registry itself stays application-owned; this package never registers into it).
-This package requires Go 1.26.10+ and supports ADK v2.6.0 through v2.8.x.
-Nightly checks use the latest v2.8 patch because v2.9.0 added a required
-`Capabilities` method to `model.LLM`. [ADK interface change](https://github.com/google/adk-go/pull/2492)
+This package requires Go 1.26.10+ and supports ADK v2.6.0 through v2.9.x.
+With ADK v2.6 through v2.8, you can pass a `TemporalModel` or `FakeModel`
+directly wherever ADK expects a `model.LLM`. With ADK v2.9, use
+`googleadk.AsLLM(model)` to supply the required `Capabilities` method. This
+works with both constructed and zero-value models. [ADK interface change](https://github.com/google/adk-go/pull/2492)
 
 The replay-safe telemetry gate composes `workflow.IsReadOnly`.
 
@@ -100,7 +102,7 @@ func AgentWorkflow(ctx workflow.Context, question string) (string, error) {
 	root, err := llmagent.New(llmagent.Config{
 		Name:        "assistant",
 		Description: "a helpful assistant",
-		Model:       googleadk.NewModel("gemini-3.8-flash"),
+		Model:       googleadk.AsLLM(googleadk.NewModel("gemini-3.8-flash")),
 		Instruction: "Answer concisely.",
 	})
 	if err != nil {
@@ -191,11 +193,18 @@ factory registered as `"fast"` that builds a `gemini-3.8-flash` model sends
 `gemini-3.8-flash` to the Gemini API. A model name a `BeforeModelCallback` set
 is sent as it is.
 
+When an agent configures both an output schema and tools, `AsLLM` preserves the
+older ADK defaults. Gemini model names use ADK's `set_model_response` tool,
+and other names use native schemas. On ADK v2.9, pass
+`WithNativeOutputSchemaAndTools` to `NewModel` to declare the Worker model's
+support for sending both in one request. Keep the setting stable for
+in-flight Workflows.
+
 ## What you get
 
-- **Every LLM turn is a durable Activity.** `NewModel(name)` returns a `model.LLM`
-  that dispatches to the `InvokeModel` Activity. The workflow only ships the model
-  **name**; the Activity reconstructs the model from your `ModelFactory`.
+- **Every LLM turn is a durable Activity.** `AsLLM(NewModel(name))` returns a
+  `model.LLM` that dispatches to the `InvokeModel` Activity. The Workflow sends
+  the model name, and the Activity reconstructs the model from your `ModelFactory`.
 - **Deterministic tools, in-workflow by default.** Ordinary `functiontool.New(...)`
   tools run on Temporal's deterministic dispatcher inside the workflow — no
   Activity overhead, and their session-state mutations (`ctx.State().Set`,
@@ -595,7 +604,7 @@ func StreamingAgentWorkflow(ctx workflow.Context, q string) (string, error) {
 	}
 	topic := "run-" + workflow.GetInfo(ctx).WorkflowExecution.ID
 	root, _ := llmagent.New(llmagent.Config{
-		Model: googleadk.NewModel("gemini-3.8-flash", googleadk.WithStreaming(topic, 0)),
+		Model: googleadk.AsLLM(googleadk.NewModel("gemini-3.8-flash", googleadk.WithStreaming(topic, 0))),
 		// ...
 	})
 	// ... build runner, set agent.RunConfig{StreamingMode: agent.StreamingModeSSE}, drive r.Run as above

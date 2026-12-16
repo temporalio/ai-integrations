@@ -36,9 +36,9 @@ func StreamServer(ctx workflow.Context) error {
 	return err
 }
 
-// TemporalModel is a model.LLM that makes an ADK agent's model calls durable:
-// its GenerateContent dispatches to the InvokeModel Activity instead of calling
-// a real model inside the workflow. Set it as your agent's Model; the real
+// TemporalModel makes an ADK agent's model calls durable.
+// Its GenerateContent dispatches to the InvokeModel Activity instead of calling
+// a real model inside the workflow. Use AsLLM to pass it to ADK v2.9. The real
 // model.LLM is reconstructed worker-side by a ModelFactory (see Config.Models /
 // NewActivities) keyed by the model name. Only the model name crosses into the
 // workflow — credentials never leave the worker.
@@ -48,10 +48,19 @@ type TemporalModel struct {
 	summaryFn              func(*model.LLMRequest) string
 	streamingTopic         string
 	streamingBatchInterval time.Duration
+	nativeOutputSchema     *bool
 }
 
 // ModelOption customizes a TemporalModel.
 type ModelOption func(*TemporalModel)
+
+// WithNativeOutputSchemaAndTools tells ADK v2.9 whether the Worker model
+// accepts a native output schema and tools in the same request. Use it with
+// AsLLM. Earlier ADK versions choose the strategy from the model name. Keep
+// this setting stable for in-flight Workflows.
+func WithNativeOutputSchemaAndTools(supported bool) ModelOption {
+	return func(m *TemporalModel) { m.nativeOutputSchema = &supported }
+}
 
 // WithModelActivityOptions sets the base Activity options for the InvokeModel
 // Activity (StartToCloseTimeout, RetryPolicy, TaskQueue, ...). A zero
@@ -82,11 +91,11 @@ func WithStreaming(topic string, batchInterval time.Duration) ModelOption {
 	}
 }
 
-// NewModel returns a TemporalModel for the given model name. Use it as the Model
-// on your llmagent.Config; the matching real model is built worker-side by a
-// ModelFactory registered in NewActivities, by the application-owned ADK model
-// registry (model.Register), or — for gemini-* names neither of those knows —
-// by a built-in zero-config Gemini fallback.
+// NewModel returns a TemporalModel for the given model name. Use AsLLM to pass
+// it as the Model on your llmagent.Config with any supported ADK version. The
+// Worker builds the matching model using a ModelFactory registered in
+// NewActivities, the application-owned ADK registry (model.Register), or the
+// built-in Gemini fallback for unregistered gemini-* names.
 func NewModel(name string, opts ...ModelOption) *TemporalModel {
 	m := &TemporalModel{name: name}
 	for _, o := range opts {

@@ -51,7 +51,7 @@ func listingsLifetimeWorkflow(ctx workflow.Context, turns int) (listingsAfterTur
 	var out listingsAfterTurns
 	root, err := llmagent.New(llmagent.Config{
 		Name:     "assistant",
-		Model:    NewModel("fake-model"),
+		Model:    AsLLM(NewModel("fake-model")),
 		Toolsets: []tool.Toolset{NewMCPToolset(MCPToolsetOptions{Name: "search-server"})},
 	})
 	if err != nil {
@@ -99,7 +99,7 @@ func TestMcpListingsReleaseFinishedRuns(t *testing.T) {
 		TextResponse("done"),
 	)
 	acts, err := NewActivities(Config{
-		Models:      map[string]ModelFactory{"fake-model": func(context.Context, string) (model.LLM, error) { return fm, nil }},
+		Models:      map[string]ModelFactory{"fake-model": func(context.Context, string) (model.LLM, error) { return AsLLM(fm), nil }},
 		MCPToolsets: map[string]MCPFactory{"search-server": server.Factory()},
 	})
 	require.NoError(t, err)
@@ -181,7 +181,7 @@ func TestMcpAgentRunOfReadsOnlyADKContexts(t *testing.T) {
 		p := &runProbe{}
 		root, err := llmagent.New(llmagent.Config{
 			Name:     "assistant",
-			Model:    NewFakeModel(TextResponse("done")),
+			Model:    AsLLM(NewFakeModel(TextResponse("done"))),
 			Toolsets: []tool.Toolset{p},
 		})
 		require.NoError(t, err)
@@ -247,7 +247,7 @@ func callerContextWorkflow(ctx workflow.Context) (int, error) {
 	ts := callerContextToolset{NewMCPToolset(MCPToolsetOptions{Name: "search-server"}).(*mcpToolset), &calls}
 	root, err := llmagent.New(llmagent.Config{
 		Name:     "assistant",
-		Model:    NewModel("fake-model"),
+		Model:    AsLLM(NewModel("fake-model")),
 		Toolsets: []tool.Toolset{ts},
 	})
 	if err != nil {
@@ -292,7 +292,7 @@ func TestMcpFallbackListsOnEveryCall(t *testing.T) {
 		TextResponse("done"),
 	)
 	acts, err := NewActivities(Config{
-		Models:      map[string]ModelFactory{"fake-model": func(context.Context, string) (model.LLM, error) { return fm, nil }},
+		Models:      map[string]ModelFactory{"fake-model": func(context.Context, string) (model.LLM, error) { return AsLLM(fm), nil }},
 		MCPToolsets: map[string]MCPFactory{"search-server": server.Factory()},
 	})
 	require.NoError(t, err)

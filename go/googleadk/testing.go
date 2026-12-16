@@ -12,10 +12,11 @@ import (
 	"google.golang.org/adk/v2/tool"
 )
 
-// FakeModel is a model.LLM that replays a scripted sequence of responses, so
+// FakeModel replays a scripted sequence of responses, so
 // users can test their workflows through the plugin without a live LLM endpoint.
 // Register it via a ModelFactory keyed by its Name. Each call to GenerateContent
 // yields the next scripted response (the last one repeats once exhausted).
+// Use AsLLM to pass it to ADK v2.9.
 type FakeModel struct {
 	name      string
 	responses []*model.LLMResponse
@@ -37,10 +38,10 @@ func (m *FakeModel) WithName(name string) *FakeModel {
 	return m
 }
 
-// Name implements model.LLM.
+// Name reports the fake model's name.
 func (m *FakeModel) Name() string { return m.name }
 
-// GenerateContent implements model.LLM by yielding the next scripted response.
+// GenerateContent yields the next scripted response.
 func (m *FakeModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		m.mu.Lock()

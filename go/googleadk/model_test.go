@@ -10,8 +10,11 @@ import (
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/workflow"
 
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/genai"
 
 	"go.temporal.io/googleadk"
 )
@@ -43,6 +46,95 @@ func TestSingleAgentRoutesModelToActivity(t *testing.T) {
 	assert.Equal(t, 1, counter.get(googleadk.InvokeModelActivityName))
 }
 
+func TestModelOutputSchemaWithTools(t *testing.T) {
+	schema := &genai.Schema{
+		Type:       genai.TypeObject,
+		Properties: map[string]*genai.Schema{"city": {Type: genai.TypeString}},
+		Required:   []string{"city"},
+	}
+	for _, tc := range []struct {
+		name       string
+		modelName  string
+		model      googleadk.Model
+		options    []googleadk.ModelOption
+		wantNative bool
+	}{
+		{name: "Gemini default", modelName: "publishers/google/models/Gemini-3-flash"},
+		{name: "custom model default", modelName: "custom-model", wantNative: true},
+		{name: "zero TemporalModel", model: &googleadk.TemporalModel{}, wantNative: true},
+		{
+			name:       "Gemini with native support",
+			modelName:  "gemini-3-flash",
+			options:    []googleadk.ModelOption{googleadk.WithNativeOutputSchemaAndTools(true)},
+			wantNative: true,
+		},
+		{
+			name:      "custom model without native support",
+			modelName: "custom-model",
+			options:   []googleadk.ModelOption{googleadk.WithNativeOutputSchemaAndTools(false)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.options) > 0 && !googleadk.ADKAtLeast(t, "v2.9.0") {
+				t.Skip("configuring model capabilities requires ADK v2.9.0")
+			}
+			backend := &ruleModel{name: tc.modelName, rule: func(req *model.LLMRequest) *model.LLMResponse {
+				if assert.NotNil(t, req.Config) {
+					if tc.wantNative {
+						assert.Equal(t, schema, req.Config.ResponseSchema)
+						assert.Equal(t, "application/json", req.Config.ResponseMIMEType)
+						assert.ElementsMatch(t, []string{"lookup"}, declaredNames(req))
+					} else {
+						assert.Nil(t, req.Config.ResponseSchema)
+						assert.Empty(t, req.Config.ResponseMIMEType)
+						assert.ElementsMatch(t, []string{"lookup", "set_model_response"}, declaredNames(req))
+					}
+				}
+				return googleadk.TextResponse(`{"city":"Paris"}`)
+			}}
+			var s testsuite.WorkflowTestSuite
+			env, counter := newEnv(t, &s, googleadk.Config{
+				Models: map[string]googleadk.ModelFactory{tc.modelName: backend.factory()},
+			})
+			env.ExecuteWorkflow(func(ctx workflow.Context) (runResult, error) {
+				lookup, err := noopTool("lookup", "Look up a city")
+				if err != nil {
+					return runResult{}, err
+				}
+				return runAgent(ctx, agentBuild{
+					modelName:    tc.modelName,
+					model:        tc.model,
+					modelOpts:    tc.options,
+					outputSchema: schema,
+					userMessage:  "Name a city",
+					tools:        []tool.Tool{lookup},
+				})
+			})
+			require.NoError(t, env.GetWorkflowError())
+			assert.Equal(t, 1, counter.get(googleadk.InvokeModelActivityName))
+		})
+	}
+}
+
+func TestZeroValueFakeModelWithOutputSchemaAndTools(t *testing.T) {
+	var s testsuite.WorkflowTestSuite
+	env, counter := newEnv(t, &s, googleadk.Config{})
+	env.ExecuteWorkflow(func(ctx workflow.Context) (runResult, error) {
+		lookup, err := noopTool("lookup", "Look up a city")
+		if err != nil {
+			return runResult{}, err
+		}
+		return runAgent(ctx, agentBuild{
+			model:        &googleadk.FakeModel{},
+			outputSchema: &genai.Schema{Type: genai.TypeObject},
+			userMessage:  "Name a city",
+			tools:        []tool.Tool{lookup},
+		})
+	})
+	require.NoError(t, env.GetWorkflowError())
+	assert.Zero(t, counter.get(googleadk.InvokeModelActivityName))
+}
+
 // TestModelFactoryLookupByName proves the Activity reconstructs the model from
 // the worker-side registry keyed by the TemporalModel's name: two model names
 // resolve to two different scripted backends, selected by the name the agent
@@ -66,7 +158,7 @@ func TestModelFactoryLookupByName(t *testing.T) {
 				Models: map[string]googleadk.ModelFactory{
 					"fast-model": scriptedModelFactory(googleadk.TextResponse("fast answer")),
 					"thinking-model": func(context.Context, string) (model.LLM, error) {
-						return thinking, nil
+						return googleadk.AsLLM(thinking), nil
 					},
 				},
 			})
@@ -105,7 +197,7 @@ func TestWorkerModelIsAskedForItsOwnName(t *testing.T) {
 			var s testsuite.WorkflowTestSuite
 			env, _ := newEnv(t, &s, googleadk.Config{
 				Models: map[string]googleadk.ModelFactory{
-					"fast": func(context.Context, string) (model.LLM, error) { return flash, nil },
+					"fast": func(context.Context, string) (model.LLM, error) { return googleadk.AsLLM(flash), nil },
 				},
 			})
 
@@ -229,7 +321,7 @@ func TestDefaultSummaryIsAgentName(t *testing.T) {
 // run resolves it worker-side and returns its response.
 func TestModelResolvedViaRegistry(t *testing.T) {
 	model.Register("^registry-only-model$", func(context.Context, string) (model.LLM, error) {
-		return googleadk.NewFakeModel(googleadk.TextResponse("hello from the registry")), nil
+		return googleadk.AsLLM(googleadk.NewFakeModel(googleadk.TextResponse("hello from the registry"))), nil
 	})
 
 	var s testsuite.WorkflowTestSuite

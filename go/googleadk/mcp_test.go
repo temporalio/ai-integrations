@@ -117,7 +117,7 @@ func TestMcpListToolsCarriesParameters(t *testing.T) {
 	var s testsuite.WorkflowTestSuite
 	env, counter := newEnv(t, &s, googleadk.Config{
 		Models: map[string]googleadk.ModelFactory{
-			"fake-model": func(context.Context, string) (model.LLM, error) { return rm, nil },
+			"fake-model": func(context.Context, string) (model.LLM, error) { return googleadk.AsLLM(rm), nil },
 		},
 		MCPToolsets: map[string]googleadk.MCPFactory{"search-server": server.Factory()},
 	})
@@ -217,7 +217,7 @@ func (m *ruleModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ 
 }
 
 func (m *ruleModel) factory() googleadk.ModelFactory {
-	return func(context.Context, string) (model.LLM, error) { return m, nil }
+	return func(context.Context, string) (model.LLM, error) { return googleadk.AsLLM(m), nil }
 }
 
 // declaredNames returns the names of the tools a model request declares.
@@ -349,7 +349,7 @@ func sleepingInstructionWorkflow(ctx workflow.Context, filterSleeps bool) error 
 	}
 	root, err := llmagent.New(llmagent.Config{
 		Name:  "assistant",
-		Model: googleadk.NewModel("fake-model"),
+		Model: googleadk.AsLLM(googleadk.NewModel("fake-model")),
 		InstructionProvider: func(rctx agent.ReadonlyContext) (string, error) {
 			if err := sleep(rctx, time.Second); err != nil {
 				return "", err
@@ -487,7 +487,7 @@ func catalogChangeWorkflow(ctx workflow.Context, filterDrops, instructionLists b
 	ts := googleadk.NewMCPToolset(opts)
 	cfg := llmagent.Config{
 		Name:        "assistant",
-		Model:       googleadk.NewModel("fake-model"),
+		Model:       googleadk.AsLLM(googleadk.NewModel("fake-model")),
 		Instruction: "be helpful",
 		Toolsets:    []tool.Toolset{ts},
 	}
@@ -764,7 +764,7 @@ func sharedProxyWorkflow(ctx workflow.Context, secondName string) error {
 	} {
 		ag, err := llmagent.New(llmagent.Config{
 			Name:     a.name,
-			Model:    googleadk.NewModel("fake-model"),
+			Model:    googleadk.AsLLM(googleadk.NewModel("fake-model")),
 			Toolsets: []tool.Toolset{a.toolset},
 		})
 		if err != nil {
@@ -818,7 +818,7 @@ func searchFetchHelper() (agent.Agent, error) {
 	return llmagent.New(llmagent.Config{
 		Name:        "helper",
 		Description: "searches",
-		Model:       googleadk.NewModel("helper-model"),
+		Model:       googleadk.AsLLM(googleadk.NewModel("helper-model")),
 		Instruction: "search",
 		Toolsets: []tool.Toolset{
 			googleadk.NewMCPToolset(googleadk.MCPToolsetOptions{Name: "search-server"}),

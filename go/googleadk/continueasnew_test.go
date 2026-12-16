@@ -59,7 +59,7 @@ func (m *priorContextModel) GenerateContent(ctx context.Context, req *model.LLMR
 // that replays the given responses and records the request-Contents count.
 func priorContextFactory(responses ...*model.LLMResponse) googleadk.ModelFactory {
 	pcm := &priorContextModel{inner: googleadk.NewFakeModel(responses...)}
-	return func(context.Context, string) (model.LLM, error) { return pcm, nil }
+	return func(context.Context, string) (model.LLM, error) { return googleadk.AsLLM(pcm), nil }
 }
 
 // continueAsNewWorkflow runs a first turn, exports the session, imports it into a
@@ -175,7 +175,7 @@ func canAgent(t tool.Tool) (agent.Agent, error) {
 	return llmagent.New(llmagent.Config{
 		Name:        "assistant",
 		Description: "root assistant",
-		Model:       googleadk.NewModel("fake-model"),
+		Model:       googleadk.AsLLM(googleadk.NewModel("fake-model")),
 		Instruction: "be helpful",
 		Tools:       []tool.Tool{t},
 	})
@@ -185,7 +185,7 @@ func canAgentModel() (agent.Agent, error) {
 	return llmagent.New(llmagent.Config{
 		Name:        "assistant",
 		Description: "root assistant",
-		Model:       googleadk.NewModel("prior-context-model"),
+		Model:       googleadk.AsLLM(googleadk.NewModel("prior-context-model")),
 		Instruction: "be helpful",
 	})
 }

@@ -97,7 +97,7 @@ func nestedAgentToolWorkflow(ctx workflow.Context) (runResult, error) {
 	sub, err := llmagent.New(llmagent.Config{
 		Name:        "helper",
 		Description: "helper sub-agent",
-		Model:       googleadk.NewModel("fake-sub"),
+		Model:       googleadk.AsLLM(googleadk.NewModel("fake-sub")),
 		Instruction: "run both tools",
 		Tools:       []tool.Tool{suba, subb},
 	})
