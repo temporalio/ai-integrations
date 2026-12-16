@@ -44,19 +44,11 @@ This package depends on the deterministic ADK `platform` seams
 (`WithTimeProvider`, `WithUUIDProvider`, `WithTaskRunner`), `tool/toolutils.PackTool`,
 and the `model.NewLLM` registry lookup from upstream `google.golang.org/adk/v2`
 (the registry itself stays application-owned; this package never registers into it).
-The minimum supported ADK version is v2.6.0. ADK v2.9 is also supported. When
-building with ADK v2.9, custom `model.LLM` implementations must provide
-`Capabilities() model.Capabilities`. This package requires Go 1.26.10+.
-The replay-safe telemetry gate composes `workflow.IsReadOnly`.
+This package requires Go 1.26.10+ and supports ADK v2.6.0 through v2.8.x.
+Nightly checks use the latest v2.8 patch because v2.9.0 added a required
+`Capabilities` method to `model.LLM`. [ADK interface change](https://github.com/google/adk-go/pull/2492)
 
-**Before upgrading to ADK v2.9**, replace zero-value `TemporalModel` and
-`FakeModel` instances used as agent models with `NewModel("")` and
-`NewFakeModel().WithName("")`, respectively. ADK v2.9 can panic when it checks
-the capabilities of a zero-value adapter for an agent with an output schema
-and tools or toolsets. Both replacements preserve the empty model name, so an
-explicit factory registered under `""` still resolves, and ADK uses the
-native output schema as before. Deploy the constructor changes while using
-your current ADK version.
+The replay-safe telemetry gate composes `workflow.IsReadOnly`.
 
 ADK's agent loop runs in your Workflow, so an ADK release can change what a
 History replays into. Treat an ADK upgrade as a Workflow code change: let open
@@ -198,14 +190,6 @@ name, `InvokeModel` asks the Worker model for its own name instead. So a
 factory registered as `"fast"` that builds a `gemini-3.8-flash` model sends
 `gemini-3.8-flash` to the Gemini API. A model name a `BeforeModelCallback` set
 is sent as it is.
-
-When an agent configures both an output schema and tools, `NewModel` defaults
-to ADK's `set_model_response` tool for Gemini model names and a native output
-schema for other names. With ADK v2.9+, set `WithNativeOutputSchemaAndTools`
-to match the model registered on the Worker, for example a Vertex AI model
-that accepts schemas and tools together. Earlier ADK versions select the
-strategy from the model name. Let open runs finish or use Worker Versioning
-before changing this option.
 
 ## What you get
 

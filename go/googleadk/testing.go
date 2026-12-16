@@ -16,10 +16,7 @@ import (
 // users can test their workflows through the plugin without a live LLM endpoint.
 // Register it via a ModelFactory keyed by its Name. Each call to GenerateContent
 // yields the next scripted response (the last one repeats once exhausted).
-// Construct it with NewFakeModel. With ADK v2.9, a zero FakeModel used as an
-// agent's model can panic when ADK checks its model capabilities.
 type FakeModel struct {
-	modelCapabilityDelegate
 	name      string
 	responses []*model.LLMResponse
 
@@ -30,14 +27,13 @@ type FakeModel struct {
 // NewFakeModel builds a FakeModel named "fake-model" that replays responses in
 // order. Use FunctionCallResponse / TextResponse to construct the script.
 func NewFakeModel(responses ...*model.LLMResponse) *FakeModel {
-	return (&FakeModel{responses: responses}).WithName("fake-model")
+	return &FakeModel{name: "fake-model", responses: responses}
 }
 
 // WithName overrides the model name (the key used in Config.Models and set on
 // LLMRequest.Model). It returns the receiver for chaining.
 func (m *FakeModel) WithName(name string) *FakeModel {
 	m.name = name
-	m.modelCapabilityDelegate = defaultCapabilityDelegate(name)
 	return m
 }
 
