@@ -10,6 +10,7 @@ import {
   nexusMcpAbortWorkflow,
   nexusMcpAgentWorkflow,
   nexusMcpCacheToggleWorkflow,
+  nexusMcpDiscoveryCacheToggleWorkflow,
   nexusMcpCancelWorkflow,
   nexusMcpErrorResultsWorkflow,
   nexusMcpEventGroupsWorkflow,
@@ -338,6 +339,23 @@ test('a change to cacheToolsList applies to the next listing', async (t) => {
     t.is(new Set([first, second, third]).size, 3);
     // With caching on again, the server returns the latest list, as a native server does.
     t.is(fourth, third);
+    t.is((await scheduledOperations(handle)).length, 3);
+  });
+});
+
+test('agent discovery serves the agent SDK cache after caching is turned on again', async (t) => {
+  await withNexusWorker(t, undefined, async (endpoint) => {
+    const { startWorkflow } = helpers(t);
+    const handle = await startWorkflow(nexusMcpDiscoveryCacheToggleWorkflow, {
+      args: [endpoint],
+      workflowExecutionTimeout: '30 seconds',
+    });
+    const [first, second, third, fourth] = await handle.result();
+    t.not(second, first);
+    // The agent SDK keeps the first listing in its own cache, as it does for a native server.
+    t.is(third, first);
+    // invalidateToolsCache() clears both caches, so the next discovery lists again.
+    t.false([first, second].includes(fourth));
     t.is((await scheduledOperations(handle)).length, 3);
   });
 });

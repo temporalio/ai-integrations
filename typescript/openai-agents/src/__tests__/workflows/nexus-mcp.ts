@@ -1,5 +1,5 @@
-import { Agent, defineToolInputGuardrail, defineToolOutputGuardrail, ToolGuardrailFunctionOutputFactory, type MCPServer } from '@openai/agents-core';
-import { condition, createEventGroup, defineSignal, setHandler, type EventGroupMarker } from '@temporalio/workflow';
+import { Agent, RunContext, defineToolInputGuardrail, defineToolOutputGuardrail, ToolGuardrailFunctionOutputFactory, type MCPServer } from '@openai/agents-core';
+import { condition, createEventGroup, defineSignal, setHandler, workflowInfo, type EventGroupMarker } from '@temporalio/workflow';
 import type { NexusOperationOptions } from '@temporalio/nexus-mcp/workflow';
 import { WorkflowStream } from '@temporalio/workflow-streams/workflow';
 import { NexusMCPServer, TemporalOpenAIRunner, type NexusMCPServerOptions } from '../../workflow';
@@ -330,5 +330,21 @@ export async function nexusMcpCacheToggleWorkflow(endpoint: string): Promise<str
   listings.push(await names(), await names());
   server.cacheToolsList = true;
   listings.push(await names());
+  return listings;
+}
+
+export async function nexusMcpDiscoveryCacheToggleWorkflow(endpoint: string): Promise<string[]> {
+  // The agent SDK cache is keyed by server name, so each run uses its own name.
+  const server = new NexusMCPServer({ service: CHANGING_TOOLS_SERVICE, endpoint, name: workflowInfo().workflowId });
+  const agent = new Agent({ name: 'NexusMcpDiscoveryAgent', mcpServers: [server] });
+  const discover = async () =>
+    (await agent.getMcpTools(new RunContext())).map((tool) => tool.name).join(',');
+  const listings = [await discover()];
+  server.cacheToolsList = false;
+  listings.push(await discover());
+  server.cacheToolsList = true;
+  listings.push(await discover());
+  await server.invalidateToolsCache();
+  listings.push(await discover());
   return listings;
 }

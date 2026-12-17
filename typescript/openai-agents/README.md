@@ -640,6 +640,7 @@ The service needs a `list_tools` operation and one operation per tool. The [`@te
 
 - Each tool call runs a Workflow Nexus operation. Cancelling the Workflow, or the agent aborting a tool call, cancels the operation as its `cancellationType` defines.
 - `cacheToolsList`, `toolFilter`, `useStructuredContent`, `errorFunction`, tool guardrails and `customDataExtractor` work as on a native MCP server. `name` defaults to `nexus: <endpoint>/<service>`. Give each server in a Workflow its own name.
+- When you turn `cacheToolsList` back on, the agent SDK serves the list it cached before you turned it off. Call `invalidateToolsCache()` first to get the current list. Native MCP servers behave the same way.
 - A failed or timed-out operation returns a tool result with `isError` set. The model gets it as tool output, and `errorFunction` does not run.
 - `nexusOperationOptions` applies to every operation. Without a timeout, each operation gets a one-minute `scheduleToCloseTimeout`. `startToCloseTimeout` does not limit synchronous operations.
 - Bad options, a `toolMetaResolver` and an invalid tool list fail the Workflow with a non-retryable `ApplicationFailure`.
