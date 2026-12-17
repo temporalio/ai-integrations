@@ -2,6 +2,7 @@ import { McpClient, ToolValidationError } from '@strands-agents/sdk';
 import type { JSONSchema, JSONValue } from '@strands-agents/sdk';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { ApplicationFailure } from '@temporalio/common';
+import { isAbortError } from '@temporalio/common/lib/type-helpers';
 import * as workflow from '@temporalio/workflow';
 import type { ActivityOptions } from '@temporalio/workflow';
 import { activityInfo, Context as ActivityContext } from '@temporalio/activity';
@@ -699,6 +700,18 @@ export class McpConnections {
   }
 }
 
+function isMcpRequestCancellation(err: unknown, signal: AbortSignal): boolean {
+  if (!signal.aborted) return false;
+  const reason: unknown = signal.reason;
+  if (err === reason || isAbortError(err)) return true;
+  if (!(err instanceof Error)) return false;
+  if (err.cause !== undefined && err.cause === reason) return true;
+  // MCP SDK 1.x wraps request aborts as RequestTimeout and aborts between task polls
+  // as InternalError. A wrapper for this cancellation carries the signal's reason.
+  if (err.name !== 'McpError' || !('code' in err)) return false;
+  return (err.code === -32001 || err.code === -32603) && err.message === `MCP error ${err.code}: ${String(reason)}`;
+}
+
 /**
  * Builds the per-server `{server}-callTool` activity. Reuses the plugin's MCP
  * session, opened lazily through the user-supplied factory — successive calls
@@ -714,6 +727,7 @@ export function buildCallToolActivity(
   const fn = autoHeartbeat(async (input: CallToolInput): Promise<JSONValue> => {
     const ctx = ActivityContext.current();
     const signal = ctx.cancellationSignal;
+    signal.throwIfAborted();
     ctx.log.debug(`Calling MCP tool ${input.toolName} on server ${server}`, {
       activityId: ctx.info.activityId,
     });
@@ -726,16 +740,16 @@ export function buildCallToolActivity(
     try {
       const client = await record.client;
       signal.throwIfAborted();
-      return await client.callTool(tool, input.args, { signal }).catch((err: unknown) => {
+      try {
+        return await client.callTool(tool, input.args, { signal });
+      } catch (err) {
+        // A cancelled request leaves the session available. A separate failure
+        // may make it unusable even if the Activity was also cancelled.
+        if (!isMcpRequestCancellation(err, signal)) connections.retire(record);
         // MCP can wrap the abort reason in a protocol error. The Worker needs its cancellation reason.
         signal.throwIfAborted();
         throw err;
-      });
-    } catch (err) {
-      // The session may be broken; stop handing it out so the next call
-      // reconnects. It is closed once the calls still using it have finished.
-      connections.retire(record);
-      throw err;
+      }
     } finally {
       // Closes the connection if it was retired and this was the last in-flight
       // call; otherwise lets idle eviction resume.

@@ -2,13 +2,15 @@
  * Unit tests for how the per-server MCP activities evict their pooled connection after a failed call
  * and when the last Worker stops.
  *
- * Runs the real `{server}-callTool` / `{server}-listTools` activities in a MockActivityEnvironment against a
- * fake `McpClient`, so no Temporal server or workflow is needed.
+ * Runs the per-server MCP Activities in a MockActivityEnvironment with mock clients or an in-memory MCP transport.
  */
 import test from 'ava';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import type { McpClient } from '@strands-agents/sdk';
-import { ApplicationFailure } from '@temporalio/common';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { CallToolRequestSchema, ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
+import { McpClient } from '@strands-agents/sdk';
+import { ApplicationFailure, CancelledFailure } from '@temporalio/common';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { StrandsPlugin } from '..';
 import { buildCallToolActivity, buildListToolsActivity, McpConnections } from '../temporal-mcp-client';
@@ -227,6 +229,82 @@ test('a failed callTool with nothing else in flight closes the connection and th
 
   t.deepEqual(state.disconnects, ['client-1', 'client-2']);
 });
+
+test('a cancelled MCP request preserves the session for the next call in the same run', async (t) => {
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  // eslint-disable-next-line @typescript-eslint/no-deprecated
+  const server = new Server({ name: 'test', version: '1.0.0' }, { capabilities: { tools: {} } });
+  const started = deferred();
+  const response = (requestNumber: number) => ({ content: [{ type: 'text' as const, text: String(requestNumber) }] });
+  let requests = 0;
+  server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
+    const requestNumber = ++requests;
+    if (request.params.name === 'slow') {
+      await new Promise<void>((resolve) => {
+        signal.addEventListener('abort', () => resolve(), { once: true });
+        started.resolve();
+      });
+    }
+    return response(requestNumber);
+  });
+  await server.connect(serverTransport);
+  t.teardown(() => server.close());
+
+  let factoryCalls = 0;
+  const factory = () => {
+    if (++factoryCalls > 1) throw new Error('The MCP session was reopened');
+    return new McpClient({ transport: clientTransport });
+  };
+  const connections = new McpConnections();
+  const callTool = buildCallToolActivity('cancellableServer', { withFactoryArgument: true, factory }, connections);
+  const request = (toolName: string) => ({ ...input(toolName), factoryArgument: 'caller' });
+
+  await connections.use(async () => {
+    t.deepEqual(await new MockActivityEnvironment().run(callTool, request('fast')), response(1));
+    const activity = new MockActivityEnvironment();
+    const pending = activity.run(callTool, request('slow'));
+    await Promise.race([started.promise, pending]);
+    activity.cancel();
+    await t.throwsAsync(pending, { instanceOf: CancelledFailure });
+    t.deepEqual(await new MockActivityEnvironment().run(callTool, request('fast')), response(3));
+    t.is(factoryCalls, 1);
+  });
+});
+
+for (const { title, error, reconnect } of [
+  {
+    title: 'a transport timeout still retires the session if the Activity is also cancelled',
+    error: () => new McpError(ErrorCode.RequestTimeout, 'Request timed out', { timeout: 1 }),
+    reconnect: true,
+  },
+  {
+    title: 'cancelling between MCP task polls preserves the session',
+    error: (reason: unknown) => new McpError(ErrorCode.InternalError, String(reason)),
+    reconnect: false,
+  },
+]) {
+  test(title, async (t) => {
+    const activity = new MockActivityEnvironment();
+    const { factory, state } = fakeMcpClients({
+      callTool: async (clientId, toolName) => {
+        if (toolName === 'cancel') {
+          activity.cancel();
+          throw error(activity.context.cancellationSignal.reason);
+        }
+        return { handledBy: clientId };
+      },
+    });
+    const connections = new McpConnections();
+    const callTool = buildCallToolActivity('cancellationServer', legacy(factory), connections);
+    await connections.use(async () => {
+      await t.throwsAsync(activity.run(callTool, input('cancel')), { instanceOf: CancelledFailure });
+      await flush();
+      t.deepEqual(state.disconnects, reconnect ? ['client-1'] : []);
+      const next = await new MockActivityEnvironment().run(callTool, input('fast'));
+      t.deepEqual(next, { handledBy: reconnect ? 'client-2' : 'client-1' });
+    });
+  });
+}
 
 test('the last Worker to stop closes a connection only after its in-flight call finishes', async (t) => {
   const server = 'lastWorkerServer';

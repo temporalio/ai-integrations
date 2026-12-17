@@ -415,7 +415,7 @@ Use JSON data such as a string ID or a plain object. Both `TemporalMCPClient` an
 
 With `factoryArgument`, the Worker reuses one connection per server, Workflow Run, and JSON-encoded argument. A different Run (including Continue-As-New) or argument opens its own connection. The connection lives in the plugin's Worker process and follows `mcpConnectionIdleTimeout`. If an MCP session expires, a call fails, or an Activity lands on another Worker process, the factory can open a new session. Applications that add `factoryArgument` to an existing Workflow should deploy that Workflow change with patching or Worker Versioning if in-flight runs need to retain their original MCP configuration.
 
-Set `activityOptions.heartbeatTimeout` to let a running remote MCP Activity receive cancellation through its heartbeats. The Worker passes its cancellation signal to MCP tool calls. If the request rejects on abort, the Activity reports Temporal's cancellation reason.
+Set `activityOptions.heartbeatTimeout` to let a running remote MCP Activity receive cancellation through its heartbeats. The Worker passes its cancellation signal to MCP tool calls. If the request rejects on abort, the Activity reports Temporal's cancellation reason and leaves a healthy connection available for subsequent Activities.
 
 ## Observability
 
