@@ -55,7 +55,9 @@ const entries = ${serializedEntries};
   assert.equal(require.resolve(resolved.specifier),
     resolve('node_modules', ${JSON.stringify(pkg.name)}, resolved.require.default));
   const { default: integration, ...named } = entry;
-  assert.deepEqual(Object.keys(named).sort(), Object.keys(require(resolved.specifier)).sort());
+  const commonJs = require(resolved.specifier);
+  assert.equal(Object.getPrototypeOf(integration), Object.getPrototypeOf(commonJs));
+  assert.deepEqual(Object.keys(named).sort(), Object.keys(commonJs).sort());
   assert.deepEqual(Object.keys(integration).sort(), Object.keys(named).sort());
   for (const [name, value] of Object.entries(named)) assert.equal(integration[name], value);
 });

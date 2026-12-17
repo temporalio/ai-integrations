@@ -19,7 +19,7 @@ for (const conditions of Object.values(exports ?? {})) {
   if (!entry?.default?.endsWith('.mjs') || !conditions.require) continue;
 
   const implementation = JSON.stringify(`./${basename(entry.default, '.mjs')}.js`);
-  const facade = `export * from ${implementation};\nexport * as default from ${implementation};\n`;
-  writeFileSync(entry.default, facade);
-  writeFileSync(entry.types, facade);
+  const facade = `import * as integration from ${implementation};\nexport * from ${implementation};\n`;
+  writeFileSync(entry.default, `${facade}export default { ...integration };\n`);
+  writeFileSync(entry.types, `${facade}export default integration;\n`);
 }
