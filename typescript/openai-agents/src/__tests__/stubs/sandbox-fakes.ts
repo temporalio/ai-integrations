@@ -160,10 +160,11 @@ export class FakeSandboxClient implements SandboxClient {
   async create(args?: SandboxClientCreateArgs | Manifest): Promise<SandboxSession> {
     const createArgs = args instanceof Manifest ? { manifest: args } : args ?? {};
     this.createCalls.push(createArgs);
-    if (createArgs.manifest instanceof Manifest) {
-      this.session.state.manifest = createArgs.manifest;
+    if (createArgs.manifest) {
+      const manifest = createArgs.manifest instanceof Manifest ? createArgs.manifest : new Manifest(createArgs.manifest);
+      this.session.state.manifest = manifest;
       // create resolves the manifest's environment, ephemeral values included.
-      this.session.state.environment = await createArgs.manifest.resolveEnvironment();
+      this.session.state.environment = await manifest.resolveEnvironment();
     }
     return this.session;
   }

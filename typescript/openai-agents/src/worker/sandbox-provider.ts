@@ -86,13 +86,16 @@ import {
   type SerializedSandboxSessionState,
 } from '../common/sandbox-activity-types.js';
 import { loadEsmErrorTypes } from './sandbox-error-types.mjs';
+import { registerWorkerEnvValueTypes } from './sandbox-env-value-types.mjs';
 
 export type ActivityFunction = (...args: any[]) => Promise<any>;
 
 /** The `backendId`s of the backends that run the sandbox on the Worker's own machine. */
 const ON_HOST_BACKEND_IDS = new Set(['docker', 'unix_local']);
 
-const workerEnvVarStorage = new AsyncLocalStorage<readonly string[]>();
+const workerEnvVarStorageKey = Symbol.for('@temporalio/openai-agents.workerEnvVarStorage');
+const scope = globalThis as typeof globalThis & { [workerEnvVarStorageKey]?: AsyncLocalStorage<readonly string[]> };
+const workerEnvVarStorage = (scope[workerEnvVarStorageKey] ??= new AsyncLocalStorage());
 registerWorkerEnvVarContext(() => workerEnvVarStorage.getStore());
 
 /**
@@ -297,8 +300,13 @@ export abstract class SandboxProviderBase {
         input: SandboxCreateSessionInput
       ): Promise<SandboxSessionResult> => {
         if (!this.client.create) unsupportedOperation(n, 'create');
+        // Pass ManifestInit so the backend hydrates environment entries using its own SDK registry.
+        const manifest = input.manifest && {
+          ...decodeManifest(input.manifest),
+          environment: input.manifest.environment,
+        };
         const session = await this.client.create({
-          manifest: input.manifest && decodeManifest(input.manifest, this._resolvableWorkerEnvVars),
+          manifest,
           snapshot: input.snapshot,
           options: input.options,
           concurrencyLimits: input.concurrencyLimits,
@@ -475,7 +483,10 @@ export abstract class SandboxProviderBase {
         name,
         this.withSpan(
           name,
-          translateSandboxErrors((...args) => workerEnvVarStorage.run(this._resolvableWorkerEnvVars, () => fn(...args)))
+          translateSandboxErrors(async (...args) => {
+            await registerWorkerEnvValueTypes();
+            return workerEnvVarStorage.run(this._resolvableWorkerEnvVars, () => fn(...args));
+          })
         ),
       ])
     );
