@@ -13,6 +13,7 @@ import type {
   SandboxClientOptions,
   SandboxClientResumeOptions,
   SandboxSession,
+  SandboxSessionSerializationOptions,
   SandboxSessionState,
 } from '@openai/agents-core/sandbox';
 import * as sandboxSdk from '@openai/agents-core/sandbox';
@@ -51,6 +52,7 @@ import {
   decodeManifest,
   encodeManifest,
   encodeToolOutputImage,
+  sandboxManifestFailure,
   sandboxSpanName,
   serializeSessionEnvelope,
   toSdkStateRecord,
@@ -78,7 +80,13 @@ import {
   type SerializedSandboxSessionState,
 } from '../common/sandbox-activity-types.js';
 import { loadEsmErrorTypes } from './sandbox-error-types.mjs';
-import { findSandboxSdkForManifest, loadSandboxSdkBuilds } from './sandbox-sdk.mjs';
+import {
+  findOtherSandboxSdk,
+  findSandboxSdkByFormat,
+  findSandboxSdkForManifest,
+  isUnregisteredSandboxReference,
+  loadSandboxSdkBuilds,
+} from './sandbox-sdk.mjs';
 
 export type ActivityFunction = (...args: any[]) => Promise<any>;
 
@@ -91,6 +99,9 @@ function sandboxSdkForManifest(manifest: sandboxSdk.Manifest) {
 
 /** The `backendId`s of the backends that run the sandbox on the Worker's own machine. */
 const ON_HOST_BACKEND_IDS = new Set(['docker', 'unix_local']);
+
+// Plugin metadata carried in the session's providerState across Workflow serialization.
+const MANIFEST_SDK_FORMAT_KEY = '__temporal_openai_agents_manifest_sdk_format';
 
 const workerEnvVarStorageKey = Symbol.for('@temporalio/openai-agents.workerEnvVarStorage');
 const scope = globalThis as typeof globalThis & { [workerEnvVarStorageKey]?: AsyncLocalStorage<readonly string[]> };
@@ -107,6 +118,7 @@ function translateSandboxErrors(fn: ActivityFunction): ActivityFunction {
     try {
       return await fn(...args);
     } catch (err: unknown) {
+      if (isUnregisteredSandboxReference(err)) throw sandboxManifestFailure(err);
       if (err instanceof Error) {
         const type = await nonRetryableSandboxErrorType(err);
         if (type !== undefined) {
@@ -219,9 +231,12 @@ export abstract class SandboxProviderBase {
     return session;
   }
 
-  protected async providerState(state: SandboxSessionState): Promise<Record<string, unknown>> {
+  protected async providerState(
+    state: SandboxSessionState,
+    options?: SandboxSessionSerializationOptions
+  ): Promise<Record<string, unknown>> {
     if (this.client.serializeSessionState) {
-      return await this.client.serializeSessionState(state);
+      return await this.client.serializeSessionState(state, options);
     }
     // The envelope carries these fields itself; what is left is what the backend added.
     const {
@@ -327,9 +342,7 @@ export abstract class SandboxProviderBase {
         input: SandboxSerializeSessionStateInput
       ): Promise<SerializedSandboxSessionState> => {
         const session = await this.session(input.state);
-        const providerState = this.client.serializeSessionState
-          ? await this.client.serializeSessionState(session.state, input.options)
-          : await this.providerState(session.state);
+        const providerState = await this.providerState(session.state, input.options);
         return serializeSessionEnvelope(input.state.sessionId, session.state, providerState, {
           defaultWorkspaceReady: false,
           taskQueue: input.state.taskQueue,
@@ -566,22 +579,47 @@ export class SandboxClientProvider extends SandboxProviderBase {
     super(name, client);
   }
 
+  protected override async providerState(
+    state: SandboxSessionState,
+    options?: SandboxSessionSerializationOptions
+  ): Promise<Record<string, unknown>> {
+    const serialized = await super.providerState(state, options);
+    if (this.client.deserializeSessionState) return serialized;
+    const sdk = findSandboxSdkForManifest(state.manifest);
+    return sdk ? { ...serialized, [MANIFEST_SDK_FORMAT_KEY]: sdk.format } : serialized;
+  }
+
+  private decodeSavedManifest(encoded: EncodedManifest, sdkFormat: unknown): sandboxSdk.Manifest {
+    const savedSdk = findSandboxSdkByFormat(sdkFormat);
+    const { sandbox } = savedSdk ?? localSandboxSdk;
+    try {
+      return decodeManifest(encoded, this._resolvableWorkerEnvVars, sandbox.Manifest);
+    } catch (err) {
+      // Older session state has no format. Try the other registry only when the local registry lacks the reference.
+      if (savedSdk || !(err instanceof ApplicationFailure) || !isUnregisteredSandboxReference(err.cause)) throw err;
+      const other = findOtherSandboxSdk(sandbox.Manifest);
+      if (!other) throw err;
+      return decodeManifest(encoded, this._resolvableWorkerEnvVars, other.sandbox.Manifest);
+    }
+  }
+
   private async rehydrateState(payload: SerializedSandboxSessionState): Promise<SandboxSessionState> {
-    const record = toSdkStateRecord(payload);
+    const { [MANIFEST_SDK_FORMAT_KEY]: sdkFormat, ...record } = toSdkStateRecord(payload);
     if (this.client.deserializeSessionState) {
       return await this.client.deserializeSessionState(record);
     }
     // Mirrors `deserializeLocalSandboxSessionStateValues`: Worker-injected keys are not
     // in the manifest and cannot be re-derived, so they sit under the rehydrated set.
-    const manifest = decodeManifest(payload.manifest, this._resolvableWorkerEnvVars);
-    const persisted = sandboxInternalSdk.isStringRecord(record.environment) ? { ...record.environment } : {};
+    const manifest = this.decodeSavedManifest(payload.manifest, sdkFormat);
+    const { internal } = sandboxSdkForManifest(manifest);
+    const persisted = internal.isStringRecord(record.environment) ? { ...record.environment } : {};
     const injected = Object.fromEntries(
       Object.entries(persisted).filter(([key]) => !Object.hasOwn(manifest.environment, key))
     );
     return {
       ...record,
       manifest,
-      environment: { ...injected, ...(await sandboxInternalSdk.rehydratePersistedEnvironmentForRuntime(manifest, persisted)) },
+      environment: { ...injected, ...(await internal.rehydratePersistedEnvironmentForRuntime(manifest, persisted)) },
     } as SandboxSessionState;
   }
 
