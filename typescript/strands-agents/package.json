@@ -7,8 +7,8 @@
   "exports": {
     ".": {
       "import": {
-        "types": "./esm/index.d.ts",
-        "default": "./esm/index.js"
+        "types": "./esm/index.d.mts",
+        "default": "./esm/index.mjs"
       },
       "require": {
         "types": "./lib/index.d.ts",

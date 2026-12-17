@@ -30,9 +30,9 @@
  * Node's CommonJS loader is absent. The Workflow bundler resolves the adapter
  * directly to ADK's sandbox-compatible build.
  *
- * The ESM adapter uses a scoped Node module hook while linking ADK's native
- * ESM build. Applications that import ADK directly from ESM should declare
- * the missing dependency under a strict package layout, as shown in the README.
+ * The ESM adapter installs an ADK-scoped resolver through Node's module hooks
+ * before loading the native ESM build. Under a strict layout, applications that
+ * import ADK directly from ESM should declare the missing dependency as shown in the README.
  */
 
 import Module, { createRequire } from 'node:module';

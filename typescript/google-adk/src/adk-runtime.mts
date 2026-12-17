@@ -1,4 +1,5 @@
-import { registerHooks } from 'node:module';
+import * as nodeModule from 'node:module';
+import { isMissingAdkUuid } from './adk-uuid-esm-hooks.mjs';
 // Supply ADK's UUID import when an ESM consumer also loads a CommonJS helper.
 import './adk-uuid-resolution.cjs';
 import { requireFromPlugin } from './node-require.cjs';
@@ -6,23 +7,20 @@ import type { AlternateAdk } from './load-esm-adk.mjs';
 
 async function loadAdk(): Promise<typeof import('@google/adk')> {
   const adkRoot = new URL('.', import.meta.resolve('@google/adk/package.json')).href;
-  // ADK 2.1–2.3 import uuid without declaring it. Scope the fallback to this
-  // ADK installation while Node links the native ESM build.
-  const hook = registerHooks({
+  // ADK 2.1–2.3 import uuid without declaring it. Both hooks scope the
+  // fallback to this ADK installation and preserve normal Node resolution.
+  const uuidURL = import.meta.resolve('uuid');
+  if (typeof nodeModule.registerHooks !== 'function') {
+    nodeModule.register('./adk-uuid-esm-hooks.mjs', import.meta.url, { data: { adkRoot, uuidURL } });
+    return import('@google/adk');
+  }
+  const hook = nodeModule.registerHooks({
     resolve(specifier, context, nextResolve) {
       try {
         return nextResolve(specifier, context);
       } catch (error) {
-        if (
-          specifier !== 'uuid' ||
-          !context.parentURL?.startsWith(adkRoot) ||
-          !(error instanceof Error) ||
-          !('code' in error) ||
-          error.code !== 'ERR_MODULE_NOT_FOUND'
-        ) {
-          throw error;
-        }
-        return nextResolve(import.meta.resolve('uuid'), context);
+        if (!isMissingAdkUuid(specifier, context.parentURL, error, adkRoot)) throw error;
+        return nextResolve(uuidURL, context);
       }
     },
   });

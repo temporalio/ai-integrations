@@ -35,6 +35,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -284,6 +285,37 @@ try {
 writeFileSync(output, JSON.stringify(report));
 `;
 
+// Exercise the asynchronous resolver even when the test runner has registerHooks.
+const ASYNC_HOOKS_PROBE_SOURCE = `
+import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { writeFileSync } from 'node:fs';
+const [entry, output, format] = process.argv.slice(2);
+const require = createRequire(import.meta.url);
+require('node:module').registerHooks = undefined;
+syncBuiltinESMExports();
+
+const load = format === 'esm' ? (name) => import(name) : require;
+const report = {};
+try {
+  const { GoogleAdkPlugin } = await load(entry);
+  const { Gemini } = await load('@google/adk');
+  const { MockActivityEnvironment } = await import('@temporalio/testing');
+  process.env.GOOGLE_GENAI_API_KEY = 'strict-layout-test';
+  Gemini.prototype.generateContentAsync = async function* () {
+    yield { content: { role: 'model', parts: [{ text: 'built-in via async hooks' }] } };
+  };
+  const { activities } = new GoogleAdkPlugin().configureWorker({ taskQueue: 'test' });
+  const responses = await new MockActivityEnvironment().run(activities['adk-invokeModel'], {
+    model: 'gemini-2.5-flash',
+    request: { contents: [] },
+  });
+  report.builtInReply = responses[0]?.content?.parts?.[0]?.text;
+} catch (err) {
+  report.error = { code: err.code, message: err.message };
+}
+writeFileSync(output, JSON.stringify(report));
+`;
+
 interface ProbeReport {
   exports?: string[];
   adkLoaded?: boolean;
@@ -311,9 +343,9 @@ function consumerEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-function probe(layout: StrictLayout, entry: string, script = 'probe.cjs'): ProbeReport {
-  const output = path.join(layout.root, `${entry.replace(/[^a-z]+/gi, '-')}-${script.replace('.', '-')}.json`);
-  const result = spawnSync(process.execPath, [path.join(layout.root, script), entry, output], {
+function probe(layout: StrictLayout, entry: string, script = 'probe.cjs', format = ''): ProbeReport {
+  const output = path.join(layout.root, `${entry.replace(/[^a-z]+/gi, '-')}-${script.replace('.', '-')}${format}.json`);
+  const result = spawnSync(process.execPath, [path.join(layout.root, script), entry, output, format], {
     cwd: layout.root,
     env: consumerEnv(),
     encoding: 'utf8',
@@ -334,12 +366,13 @@ test.before(() => {
   layout = buildStrictLayout(path.join(workspace, 'consumer'), extracted);
   writeFileSync(path.join(layout.root, 'probe.cjs'), PROBE_SOURCE);
   writeFileSync(path.join(layout.root, 'probe.mjs'), ESM_PROBE_SOURCE);
+  writeFileSync(path.join(layout.root, 'probe-async-hooks.mjs'), ASYNC_HOOKS_PROBE_SOURCE);
 });
 
 test.after.always(() => {
   // The links lead into the plugin checkout: each goes as a link first, so
   // that the removal of the workspace has none left to follow.
-  for (const link of links) rmSync(link, { force: true });
+  for (const link of links) unlinkSync(link);
   if (workspace) rmSync(workspace, { recursive: true, force: true });
 });
 
@@ -412,5 +445,13 @@ for (const [label, entry, exported] of [
     } else {
       t.true(report.nativeModel);
     }
+  });
+}
+
+for (const format of ['esm', 'cjs']) {
+  test(`strictLayoutLoads${format.toUpperCase()}WorkerWithoutSyncHooks`, (t) => {
+    const report = probe(layout, PLUGIN_PACKAGE, 'probe-async-hooks.mjs', format);
+    t.is(report.error, undefined, report.error?.message);
+    t.is(report.builtInReply, 'built-in via async hooks');
   });
 }
