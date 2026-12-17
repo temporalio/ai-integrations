@@ -9,12 +9,13 @@ const tarballs = readdirSync('dist').filter((name) => name.endsWith('.tgz'));
 if (tarballs.length !== 1) throw new Error('Expected exactly one npm tarball in dist');
 const tarball = resolve('dist', tarballs[0]);
 const workflowSmoke = resolve('tests/smoke');
+const hasWorkflowSmoke = existsSync(workflowSmoke);
 const registryVersion = process.env.NPM_REGISTRY_VERSION;
 const dependencies = [registryVersion ? `${pkg.name}@${registryVersion}` : tarball, 'typescript@5.9.3'];
 for (const [dependency, { optional }] of Object.entries(pkg.peerDependenciesMeta ?? {})) {
   if (optional) dependencies.push(`${dependency}@${pkg.peerDependencies[dependency]}`);
 }
-if (existsSync(workflowSmoke)) {
+if (hasWorkflowSmoke) {
   for (const dependency of ['@temporalio/worker', '@temporalio/testing']) {
     dependencies.push(`${dependency}@${pkg.dependencies[dependency] ?? pkg.devDependencies[dependency]}`);
   }
@@ -58,15 +59,22 @@ const entries = ${serializedEntries};
 `);
   execFileSync(process.execPath, ['check.mjs'], { cwd: consumer, stdio: 'inherit' });
 
+  const smokeDir = join(consumer, 'smoke');
+  const smokeTypes = [];
+  if (hasWorkflowSmoke) {
+    cpSync(workflowSmoke, smokeDir, { recursive: true });
+    for (const file of readdirSync(smokeDir)) {
+      if (/\.[cm]ts$/.test(file)) smokeTypes.push(join(smokeDir, file));
+    }
+  }
   const typeImports = `${imports.join('\n')}\nexport { ${exportNames.join(', ')} };\n`;
   for (const extension of ['mts', 'cts']) writeFileSync(join(consumer, `check.${extension}`), typeImports);
   execFileSync(process.execPath, [
     'node_modules/typescript/bin/tsc', '--noEmit', '--strict', '--skipLibCheck', '--module', 'NodeNext',
-    'check.mts', 'check.cts',
+    'check.mts', 'check.cts', ...smokeTypes,
   ], { cwd: consumer, stdio: 'inherit' });
   console.log(`OK: clean consumer resolves JavaScript and declarations for both formats of ${pkg.name}`);
-  if (existsSync(workflowSmoke)) {
-    cpSync(workflowSmoke, join(consumer, 'smoke'), { recursive: true });
+  if (hasWorkflowSmoke) {
     cpSync(new URL('./workflow-smoke.mjs', import.meta.url), join(consumer, 'smoke', 'run.mjs'));
     execFileSync(process.execPath, ['smoke/run.mjs', pkg.name, installed.version], {
       cwd: consumer,

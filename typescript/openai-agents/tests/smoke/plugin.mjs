@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { DefaultLogger, NativeConnection, Worker } from '@temporalio/worker';
-import { Usage } from '@openai/agents-core';
+import { setTraceProcessors, Usage } from '@openai/agents-core';
+import { trace } from '@opentelemetry/api';
+import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
+
+// Load both Agents builds before clearing their default exporters for the smoke process.
+createRequire(import.meta.url)('@openai/agents-core');
+setTraceProcessors([]);
 
 export function createOptions() {
   return {
@@ -30,7 +37,66 @@ export async function createPlugin(load, options = createOptions()) {
   return new OpenAIAgentsPlugin(options);
 }
 
+async function verifyModelErrors(load, loadOther) {
+  const { OpenAIAgentsPlugin } = await load('@temporalio/openai-agents');
+  const { AuthenticationError, RateLimitError } = await loadOther('openai');
+  const env = new MockActivityEnvironment({}, { logger: new DefaultLogger('ERROR') });
+  const cases = [
+    [new AuthenticationError(401, undefined, 'invalid key', new Headers()), 'Authentication', undefined],
+    [
+      new RateLimitError(
+        429,
+        undefined,
+        'quota exceeded',
+        new Headers({ 'x-should-retry': 'false', 'retry-after': '2' })
+      ),
+      'RateLimit',
+      2000,
+    ],
+  ];
+  for (const [error, type, delay] of cases) {
+    const plugin = new OpenAIAgentsPlugin({
+      modelProvider: {
+        getModel: () => ({
+          async getResponse() {
+            throw error;
+          },
+        }),
+      },
+    });
+    const { activities } = plugin.configureWorker({ taskQueue: 'smoke-model-errors' });
+    await assert.rejects(
+      env.run(activities.invokeModelActivity, {
+        modelName: 'smoke',
+        request: { input: 'smoke', modelSettings: {}, tools: [], outputType: 'text', handoffs: [], tracing: false },
+      }),
+      { type: `ModelInvocationError.${type}`, nonRetryable: true, nextRetryDelay: delay, cause: error }
+    );
+  }
+}
+
+async function verifyActivityTracing(load, workerFormat) {
+  const { dispatchTrace, getGlobalTraceProvider } = await load('@openai/agents-core');
+  const { createTracerProvider } = await load('@temporalio/openai-agents/otel');
+  const exporter = new InMemorySpanExporter();
+  const provider = createTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+  trace.setGlobalTracerProvider(provider);
+  try {
+    const agents = getGlobalTraceProvider();
+    agents.setDisabled(false);
+    const name = `mixed-loader-${workerFormat}`;
+    await dispatchTrace(agents.createTrace({ name }));
+    assert.deepEqual(exporter.getFinishedSpans().map((span) => span.name), [name]);
+  } finally {
+    trace.disable();
+    await provider.shutdown();
+  }
+}
+
 export async function verifyMixedFormat(load, loadOther, env, workerFormat) {
+  await verifyModelErrors(load, loadOther);
+  await verifyActivityTracing(load, workerFormat);
+
   const { OpenAIAgentsPlugin, SandboxClientProvider } = await load('@temporalio/openai-agents');
   const { OpenAIAgentsPlugin: ConnectionPlugin, OnHostSandboxClientProvider } =
     await loadOther('@temporalio/openai-agents');

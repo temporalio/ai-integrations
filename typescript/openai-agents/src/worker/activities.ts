@@ -7,7 +7,6 @@ import {
   type ModelSettings,
   type StreamEvent,
 } from '@openai/agents-core';
-import { APIError } from 'openai';
 import { Context } from '@temporalio/activity';
 import { ApplicationFailure, type Duration } from '@temporalio/common';
 import { WorkflowStreamClient } from '@temporalio/workflow-streams/client';
@@ -22,6 +21,7 @@ import {
 } from '../common/serialized-model.js';
 import { startAdaptiveHeartbeat } from './heartbeat.js';
 import { injectHostedToolCredentials, type HostedToolCredentialsResolver } from './hosted-tool-credentials.js';
+import { asOpenAIAPIError } from './openai-api-error.mjs';
 
 export function toSerializedModelResponse(response: ModelResponse): SerializedModelResponse {
   return {
@@ -104,10 +104,10 @@ async function fromSerializedModelRequest(
   };
 }
 
-function toModelInvocationFailure(error: unknown): ApplicationFailure {
-  if (error instanceof APIError) {
-    const status = error.status;
-    const headers = error.headers;
+async function toModelInvocationFailure(error: unknown): Promise<ApplicationFailure> {
+  const apiError = await asOpenAIAPIError(error);
+  if (apiError) {
+    const { status, headers } = apiError;
 
     // Prefer retry-after-ms (ms precision) over Retry-After (seconds).
     let nextRetryDelay: number | undefined;
@@ -149,10 +149,10 @@ function toModelInvocationFailure(error: unknown): ApplicationFailure {
     else type = 'ModelInvocationError';
 
     return ApplicationFailure.create({
-      message: `Model invocation failed: ${error.message}`,
+      message: `Model invocation failed: ${apiError.message}`,
       type,
       nonRetryable,
-      cause: error,
+      cause: apiError,
       ...(nextRetryDelay !== undefined ? { nextRetryDelay } : {}),
     });
   }
@@ -171,9 +171,11 @@ function toModelInvocationFailure(error: unknown): ApplicationFailure {
  * After the Activity is cancelled the model client aborts with its own error, which Temporal
  * would record as a retryable failure. Throw the signal's `CancelledFailure` instead.
  */
-function failureOrCancellation(error: unknown): unknown {
+async function failureOrCancellation(error: unknown): Promise<unknown> {
   const signal = Context.current().cancellationSignal;
-  return signal.aborted ? signal.reason : toModelInvocationFailure(error);
+  if (signal.aborted) return signal.reason;
+  const failure = await toModelInvocationFailure(error);
+  return signal.aborted ? signal.reason : failure;
 }
 
 /**
@@ -207,7 +209,7 @@ export function createModelActivity(
           request.signal.throwIfAborted();
           return toSerializedModelResponse(response);
         } catch (error) {
-          throw failureOrCancellation(error);
+          throw await failureOrCancellation(error);
         }
       } finally {
         stopHeartbeat();
@@ -257,7 +259,7 @@ export function createModelActivity(
           request.signal.throwIfAborted();
           return events;
         } catch (error) {
-          throw failureOrCancellation(error);
+          throw await failureOrCancellation(error);
         }
       } finally {
         stopHeartbeat();

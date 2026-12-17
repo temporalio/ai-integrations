@@ -68,7 +68,11 @@ export interface OnHostSandboxClientProviderOptions {
  * @experimental Sandbox support is experimental and may change without notice.
  */
 export class OnHostSandboxClientProvider extends SandboxProviderBase {
-  readonly [providerBrand] = true;
+  static {
+    // The marker is shared across loaders and stays out of the class's declaration.
+    Object.defineProperty(this.prototype, providerBrand, { value: true });
+  }
+
   private readonly workerName: string;
 
   constructor(

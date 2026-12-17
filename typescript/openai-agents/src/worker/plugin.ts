@@ -14,7 +14,7 @@ import { makeAgentTracingSink } from './agent-sink-bridge.js';
 import type { HostedToolCredentialsResolver } from './hosted-tool-credentials.js';
 import type { StatelessMCPServerProvider } from './mcp-provider.js';
 import { isOnHostSandboxClientProvider, type OnHostSandboxClientProvider } from './on-host-sandbox-provider.js';
-import type { ActivityFunction, SandboxClientProvider } from './sandbox-provider.js';
+import type { ActivityFunction, SandboxProviderBase } from './sandbox-provider.js';
 import { StatefulMCPServerProvider } from './stateful-mcp-provider.js';
 import {
   OpenAIAgentsTraceActivityInboundInterceptor,
@@ -80,6 +80,12 @@ function sameSources(a: object, b: object): boolean {
 // would otherwise configure as a main Worker.
 const ON_HOST_WORKER_OPTIONS = Symbol.for('@temporalio/openai-agents.onHostWorkerOptions');
 
+// The plugin uses the same provider methods in both builds. Their classes have different private declarations.
+type WorkerSandboxClientProvider = Pick<
+  SandboxProviderBase,
+  'name' | '_getActivities' | '_setResolvableWorkerEnvVars' | '_addTemporalSpans'
+>;
+
 /** An `OnHostSandboxClientProvider` and the Activities its Worker registers. */
 interface OnHostProvider {
   provider: OnHostSandboxClientProvider;
@@ -135,7 +141,7 @@ export interface OpenAIAgentsPluginOptions {
    *
    * @experimental Sandbox support is experimental and may change without notice.
    */
-  sandboxClientProviders?: Array<SandboxClientProvider | OnHostSandboxClientProvider>;
+  sandboxClientProviders?: WorkerSandboxClientProvider[];
   /**
    * Resolves credentials for the hosted tools an Agent declares — a hosted MCP
    * tool's `authorization` and `headers`, a shell or code interpreter tool's
