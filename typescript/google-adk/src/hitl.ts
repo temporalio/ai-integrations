@@ -40,15 +40,13 @@
  * Signal/Update.
  */
 
+import type { Event, UserInputKind, UserInputRequest } from '@google/adk';
 import type { Part } from '@google/genai';
 import { z } from 'zod/v4';
 import {
   getPendingUserInputRequests,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   REQUEST_INPUT_FUNCTION_CALL_NAME,
-  type Event,
-  type UserInputKind,
-  type UserInputRequest,
 } from '#google-adk-runtime';
 import { ApplicationFailure } from '@temporalio/common';
 

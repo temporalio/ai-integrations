@@ -1,5 +1,6 @@
+import type { BaseTool, Context, RunAsyncToolRequest } from '@google/adk';
 import { type FunctionDeclaration, type Schema, Type } from '@google/genai';
-import { BaseTool, type Context, type RunAsyncToolRequest } from '#google-adk-runtime';
+import { BaseTool as RuntimeBaseTool } from '#google-adk-runtime';
 import { ApplicationFailure } from '@temporalio/common';
 import { type ActivityOptions, inWorkflowContext, proxyActivities } from '@temporalio/workflow';
 
@@ -55,7 +56,7 @@ export interface ActivityAsToolOptions {
 /**
  * A {@link BaseTool} that dispatches a registered Temporal Activity.
  */
-class ActivityTool extends BaseTool {
+class ActivityTool extends RuntimeBaseTool {
   private readonly parameters?: Schema;
   private readonly activityOptions?: ActivityOptions;
   private readonly requireConfirmation?: ActivityRequireConfirmation;

@@ -236,6 +236,9 @@ export class StrandsPlugin extends SimplePlugin {
   /**
    * Extend the bundler config so workflow code can bundle `@strands-agents/sdk`:
    *
+   * - Resolve imports and requires of the plugin to the same Workflow implementation.
+   *   That keeps the agent and its tools on one set of class constructors.
+   *
    * - Ignore worker-only / non-workflow-safe modules that the SDK index
    *   transitively pulls in but that are unreachable from workflow code.
    *   This covers:
@@ -294,7 +297,7 @@ export class StrandsPlugin extends SimplePlugin {
         (config.optimization ??= {}).splitChunks = false;
 
         const plugins = [...(config.plugins ?? [])];
-        plugins.push(emptyModuleRewritesPlugin() as (typeof plugins)[number]);
+        plugins.push(workflowModuleRewritesPlugin() as (typeof plugins)[number]);
         const merged = { ...config, plugins };
 
         return prevHook ? prevHook(merged) : merged;
@@ -305,7 +308,7 @@ export class StrandsPlugin extends SimplePlugin {
 
 /**
  * The slice of webpack's runtime API these rewrites use, read off the running
- * compiler (see {@link emptyModuleRewritesPlugin}).
+ * compiler (see {@link workflowModuleRewritesPlugin}).
  */
 interface WebpackApi {
   NormalModuleReplacementPlugin: new (
@@ -324,10 +327,9 @@ interface WebpackCompiler {
 }
 
 /**
- * A webpack plugin that stubs out `@strands-agents/sdk`'s worker-only static and
- * dynamic imports — `node:*` builtins and the MCP client transports — with an
- * empty module, so they never reach the Workflow isolate. Paired with the
- * `ignoreModules` whitelist (see {@link StrandsPlugin.configureBundler}).
+ * Shares the CommonJS implementation across both Workflow import styles and
+ * stubs the SDK's worker-only builtins and MCP transports with an empty module.
+ * Paired with the `ignoreModules` list in {@link StrandsPlugin.configureBundler}.
  *
  * webpack is taken from `compiler.webpack` rather than imported or borrowed off
  * another plugin's constructor: `@temporalio/strands-agents` doesn't depend on
@@ -335,13 +337,17 @@ interface WebpackCompiler {
  * instance running the bundle regardless of how the SDK orders its own bundler
  * plugins — never a second copy.
  */
-function emptyModuleRewritesPlugin(): WebpackPlugin {
+function workflowModuleRewritesPlugin(): WebpackPlugin {
+  const workflowEntry = requireFromPlugin.resolve('../lib/index.js');
   const empty = requireFromPlugin.resolve('./empty-module.js');
   const ignorePattern =
     /^(?:node:(?:crypto|fs\/promises|os|path|process|stream)|@modelcontextprotocol\/sdk\/client\/(?:stdio|sse|streamableHttp)\.js|eventsource|eventsource-parser\/stream)$/;
   return {
     apply(compiler) {
       const { NormalModuleReplacementPlugin } = compiler.webpack;
+      new NormalModuleReplacementPlugin(/^@temporalio\/strands-agents$/, (resource) => {
+        resource.request = workflowEntry;
+      }).apply(compiler);
       new NormalModuleReplacementPlugin(ignorePattern, (resource) => {
         resource.request = empty;
       }).apply(compiler);

@@ -26,19 +26,19 @@
  * `undefined` in the sandbox.
  */
 
+import type {
+  BaseTool,
+  BaseToolset,
+  Context,
+  LlmRequest,
+  MCPConnectionParams,
+  ReadonlyContext,
+  RunAsyncToolRequest,
+  ToolProcessLlmRequest,
+} from '@google/adk';
 import type { FunctionDeclaration, Part } from '@google/genai';
 import { Type } from '@google/genai';
 import * as adk from '#google-adk-runtime';
-import {
-  BaseTool,
-  BaseToolset,
-  type Context,
-  type LlmRequest,
-  type MCPConnectionParams,
-  type ReadonlyContext,
-  type RunAsyncToolRequest,
-  type ToolProcessLlmRequest,
-} from '#google-adk-runtime';
 import { ActivityFailure, ApplicationFailure } from '@temporalio/common';
 import { type ActivityOptions, inWorkflowContext, isCancellation, log, proxyActivities } from '@temporalio/workflow';
 
@@ -46,6 +46,8 @@ import { underAbortSignal } from './abort.js';
 import { gateOnConfirmation } from './confirmation.js';
 import { MCP_TOOLSET_OUTSIDE_WORKFLOW_FAILURE_TYPE } from './error-types.js';
 import { activityOptionsFrom, withDefaultHeartbeatTimeout } from './model.js';
+
+const MCPToolsetBase: typeof BaseToolset = adk.BaseToolset;
 
 /**
  * A worker-side factory that produces a real MCP toolset (or connection
@@ -228,7 +230,7 @@ function mcpToolsetCtor(name: string): MCPToolsetCtor {
 /**
  * A {@link BaseToolset} whose MCP traffic is durable under Temporal.
  */
-export class TemporalMCPToolset extends BaseToolset {
+export class TemporalMCPToolset extends MCPToolsetBase {
   private readonly options: TemporalMCPToolsetOptions;
 
   /**
@@ -352,7 +354,7 @@ export class TemporalMCPToolset extends BaseToolset {
  * `runAsync` to the `<name>-callTool` Activity, stripping any advertised
  * prefix to recover the original server-side tool name.
  */
-class TemporalMCPTool extends BaseTool {
+class TemporalMCPTool extends adk.BaseTool {
   private readonly declaration: FunctionDeclaration;
   private readonly originalName: string;
   private readonly toolsetOptions: TemporalMCPToolsetOptions;
@@ -414,7 +416,7 @@ class TemporalMCPTool extends BaseTool {
  * applies `prefix` when it constructs them), so a predicate sees the same name
  * here as it does inside a Workflow.
  */
-class GatedMCPTool extends BaseTool {
+class GatedMCPTool extends adk.BaseTool {
   constructor(
     private readonly tool: BaseTool,
     private readonly gate: MCPRequireConfirmation
@@ -467,7 +469,7 @@ const LOAD_MCP_RESOURCE_TOOL_NAME = 'load_mcp_resource';
  * aborted run (a failing sibling node in a `Workflow` graph) cancels them; a
  * cancellation is raised, never logged and skipped.
  */
-class TemporalLoadMcpResourceTool extends BaseTool {
+class TemporalLoadMcpResourceTool extends adk.BaseTool {
   private readonly toolset: TemporalMCPToolset;
   private readonly options: LoadMcpResourceToolOptions;
   private resourceNames?: Promise<string[]>;

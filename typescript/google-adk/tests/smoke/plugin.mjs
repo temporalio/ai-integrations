@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { dirname, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { MockActivityEnvironment } from '@temporalio/testing';
+import ts from 'typescript';
 
 export function createOptions() {
   return { modelProvider: () => { throw new Error('Registration does not invoke the model'); } };
@@ -21,7 +24,32 @@ export async function createPlugin(load, options) {
   return new GoogleAdkPlugin();
 }
 
-export async function verifyMixedFormat(load, loadOther) {
+function verifyLegacyDeclarations(require) {
+  const fixture = fileURLToPath(new URL('./legacy-types.cts', import.meta.url));
+  const lib = dirname(require.resolve('@temporalio/google-adk')) + sep;
+  const program = ts.createProgram([fixture], {
+    noEmit: true,
+    strict: true,
+    esModuleInterop: true,
+    module: ts.ModuleKind.CommonJS,
+    moduleResolution: ts.ModuleResolutionKind.Node10,
+    target: ts.ScriptTarget.ES2022,
+  });
+  // Some upstream packages declare optional dependencies that the smoke consumer does not install.
+  const files = program.getSourceFiles().filter(({ fileName }) => {
+    const path = resolve(fileName);
+    return path === fixture || path.startsWith(lib);
+  });
+  const diagnostics = files.flatMap((file) => program.getSemanticDiagnostics(file));
+  assert.equal(diagnostics.length, 0, ts.formatDiagnostics(diagnostics, {
+    getCanonicalFileName: (path) => path,
+    getCurrentDirectory: () => process.cwd(),
+    getNewLine: () => '\n',
+  }));
+}
+
+export async function verifyMixedFormat(load, loadOther, _env, workerFormat) {
+  if (workerFormat === 'esm') verifyLegacyDeclarations(loadOther);
   const { GoogleAdkPlugin } = await load('@temporalio/google-adk');
   const { GoogleAdkPlugin: ConnectionPlugin } = await loadOther('@temporalio/google-adk');
   const worker = new GoogleAdkPlugin().configureWorker({ taskQueue: 'smoke-adk' });
