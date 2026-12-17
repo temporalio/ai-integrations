@@ -43,12 +43,12 @@ ADK 2.1 through 2.3 also import the `uuid` package without declaring it. The
 plugin depends on `uuid`, the Workflow bundle resolves ADK's import to that
 copy, and on the Worker the plugin resolves it to the same copy whenever Node
 cannot resolve it on its own. Under a hoisting layout (npm, Yarn, pnpm's
-default) Node finds a copy anyway. Under a strict layout such as pnpm with
-`hoist=false`, the plugin loads ADK through its CommonJS build in either
-plugin format. For direct CommonJS imports of ADK, load any plugin entry
-point before `@google/adk`. For direct ES module imports of ADK in Node,
-including when a client imports a Workflow module, declare ADK’s missing
-dependency in your package manager configuration:
+default) Node finds a copy anyway. The plugin loads ADK in the same module
+format as the plugin entry point, so an ESM Worker can register models in ADK's
+native `LLMRegistry`. Under a strict layout such as pnpm with `hoist=false`,
+load the plugin before requiring ADK from CommonJS. For static ESM imports of
+ADK in Node, including when a client imports a Workflow module, declare ADK's
+missing dependency in your package manager configuration:
 
 ```yaml
 # pnpm-workspace.yaml
@@ -879,12 +879,10 @@ Cautions:
   means a `BaseLlm` performed I/O inside the Workflow — for instance
   `autoRouteModels: false` with a raw Gemini string, or a custom `BaseLlm`
   instance placed directly on an agent. Route it through `TemporalModel`.
-- `Cannot find module 'uuid'` from inside `@google/adk`, on the Worker or in a
-  client that imports its Workflow module, means ADK was loaded under a strict
-  package layout before the plugin could answer that import. `Cannot find
-  package 'uuid' imported from …/@google/adk/…` (`ERR_MODULE_NOT_FOUND`) means
-  an ES module imported ADK, whose loader the plugin does not hook. See
-  [Install](#install) for the import order and for the layout fix.
+- `Cannot find module 'uuid'` or `Cannot find package 'uuid' imported from
+  …/@google/adk/…` means Node reached ADK's undeclared dependency before the
+  plugin could resolve it. See [Install](#install) for the import order and
+  the package manager configuration for strict layouts.
 
 ## License
 

@@ -182,6 +182,10 @@ function buildStrictLayout(root: string, packedPlugin: string): StrictLayout {
   // hoisted fallback (`node_modules/.pnpm/node_modules`).
   linkDirectory(plugin, path.join(root, 'node_modules', manifest.name));
   linkDirectory(adk, path.join(root, 'node_modules', ADK_PACKAGE));
+  linkDirectory(
+    realpathSync(path.join(pluginDir, 'node_modules', '@temporalio/testing')),
+    path.join(root, 'node_modules', '@temporalio/testing'),
+  );
   writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'consumer', private: true }));
   return { root, plugin, adk, adkManifest };
 }
@@ -214,29 +218,39 @@ writeFileSync(output, JSON.stringify(report));
 `;
 
 /**
- * The same probe as an ES module of the consumer: Node's ESM loader hands the
- * plugin's CommonJS entry to its CommonJS loader, whose resolutions the hook
- * sees, so the plugin loads, and ADK's own ES module build, imported directly
- * afterwards, is resolved by the ESM loader alone, which the hook does not
- * reach.
+ * Load both native ESM entries and exercise the plugin's default model provider
+ * against the registry the consumer uses.
  */
 const ESM_PROBE_SOURCE = `
-import { createRequire } from 'node:module';
 import { writeFileSync } from 'node:fs';
 const [entry, output] = process.argv.slice(2);
 const report = {};
 try {
   const loaded = await import(entry);
   report.exports = Object.keys(loaded).sort();
-  const require = createRequire(import.meta.url);
-  report.adkLoaded = typeof require('@google/adk').LlmAgent === 'function';
-  report.adkUuid = createRequire(require.resolve('@google/adk')).resolve('uuid');
-  report.pluginUuid = createRequire(require.resolve('@temporalio/google-adk')).resolve('uuid');
-  try {
-    await import('@google/adk');
-    report.adkAsEsm = 'loaded';
-  } catch (err) {
-    report.adkAsEsm = err.code;
+  const { BaseLlm, LlmAgent, LLMRegistry } = await import('@google/adk');
+  report.adkLoaded = typeof LlmAgent === 'function';
+  if (loaded.TemporalModel) {
+    report.nativeModel = new loaded.TemporalModel('strict-layout-model') instanceof BaseLlm;
+  }
+  if (loaded.FakeLlm) {
+    report.nativeModel = new loaded.FakeLlm() instanceof BaseLlm;
+  }
+  if (loaded.GoogleAdkPlugin) {
+    class RegisteredModel extends BaseLlm {
+      static supportedModels = ['strict-layout-model'];
+      async *generateContentAsync() {
+        yield { content: { role: 'model', parts: [{ text: 'native registry' }] } };
+      }
+    }
+    LLMRegistry.register(RegisteredModel);
+    const { MockActivityEnvironment } = await import('@temporalio/testing');
+    const { activities } = new loaded.GoogleAdkPlugin().configureWorker({ taskQueue: 'test' });
+    const responses = await new MockActivityEnvironment().run(activities['adk-invokeModel'], {
+      model: 'strict-layout-model',
+      request: { contents: [] },
+    });
+    report.modelReply = responses[0]?.content?.parts?.[0]?.text;
   }
 } catch (err) {
   report.error = { code: err.code, message: err.message };
@@ -250,7 +264,8 @@ interface ProbeReport {
   adkUuid?: string;
   pluginUuid?: string;
   aliases?: Record<string, string>;
-  adkAsEsm?: string;
+  nativeModel?: boolean;
+  modelReply?: string;
   error?: { code?: string; message: string };
 }
 
@@ -360,10 +375,10 @@ for (const [label, entry, exported] of [
     t.is(report.error, undefined, report.error && `${report.error.code}: ${report.error.message}`);
     t.true(report.exports?.includes(exported));
     t.true(report.adkLoaded);
-    const pluginUuid = createRequire(path.join(layout.plugin, 'package.json')).resolve('uuid');
-    t.is(report.pluginUuid, pluginUuid);
-    t.is(report.adkUuid, pluginUuid);
-    const adkImportsUuid = layout.adkManifest.dependencies?.uuid === undefined && adkRequiresUuid(layout.adk);
-    t.is(report.adkAsEsm, adkImportsUuid ? 'ERR_MODULE_NOT_FOUND' : 'loaded');
+    if (label === 'Main') {
+      t.is(report.modelReply, 'native registry');
+    } else {
+      t.true(report.nativeModel);
+    }
   });
 }
