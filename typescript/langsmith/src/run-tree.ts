@@ -21,9 +21,9 @@ import { __version__ } from 'langsmith';
 import { RunTree, type RunTreeConfig } from 'langsmith/run_trees';
 import { ApplicationFailure, ApplicationFailureCategory, CancelledFailure } from '@temporalio/common';
 
-import type { LangSmithTraceContext } from './propagation';
-import type { EmitterConfig, SerializedRun } from './sinks';
-import { destination, normalizeReplicaHeaders, replicaHeaders, replicaRouting } from './routing';
+import type { LangSmithTraceContext } from './propagation.js';
+import type { EmitterConfig, SerializedRun } from './sinks.js';
+import { destination, normalizeReplicaHeaders, replicaHeaders, replicaRouting } from './routing.js';
 
 /** LangSmith run-type constants used for Temporal-operation runs. */
 export const RUN_TYPE = {

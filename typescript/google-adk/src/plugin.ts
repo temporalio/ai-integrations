@@ -6,9 +6,10 @@ import type { BaseLlm } from '@google/adk';
 import { SimplePlugin } from '@temporalio/plugin';
 import type { BundleOptions, Worker, WorkerOptions } from '@temporalio/worker';
 
-import { createModelActivities, createMCPActivities } from './activities';
-import { refuseLaterReplacement, refuseReplacedActivities } from './activity-sources';
-import { type MCPToolsetFactory } from './mcp';
+import { requireFromPlugin } from './node-require.cjs';
+import { createModelActivities, createMCPActivities } from './activities.js';
+import { refuseLaterReplacement, refuseReplacedActivities } from './activity-sources.js';
+import { type MCPToolsetFactory } from './mcp.js';
 
 /** The webpack `Configuration` object the bundler hands to `webpackConfigHook`. */
 type WebpackConfig = Parameters<NonNullable<BundleOptions['webpackConfigHook']>>[0];
@@ -70,7 +71,7 @@ const UUID_PACKAGE = 'uuid';
  * `node:crypto` and `node:async_hooks`, which the shims below answer.
  */
 function adkWorkflowEntry(): string {
-  const packageRoot = path.dirname(require.resolve(`${ADK_PACKAGE}/package.json`));
+  const packageRoot = path.dirname(requireFromPlugin.resolve(`${ADK_PACKAGE}/package.json`));
   const entry = path.join(packageRoot, 'dist', 'esm', 'common.js');
   if (!existsSync(entry)) {
     throw new Error(
@@ -117,7 +118,7 @@ const CRYPTO_SHIM_ISSUER_PATTERN = /[\\/](?:@google[\\/]adk|node_modules[\\/]uui
  * through ordinary Node resolution from ADK's entry point.
  */
 function adkOtelApiEntry(): string {
-  return createRequire(require.resolve('@google/adk')).resolve(OTEL_API_PACKAGE);
+  return createRequire(requireFromPlugin.resolve('@google/adk')).resolve(OTEL_API_PACKAGE);
 }
 
 /**
@@ -520,9 +521,9 @@ function googleAdkSandboxCompatPlugin(): unknown {
   const shimByRequest = new Map<string, string>(shimUris);
   const processShimUri = toDataUri(PROCESS_SHIM_SOURCE);
   const apigeeShimUri = toDataUri(APIGEE_LLM_SHIM_SOURCE);
-  const cryptoShimPath = require.resolve('./crypto-shim');
+  const cryptoShimPath = requireFromPlugin.resolve('./crypto-shim.js');
   // Use Node's resolved entry across webpack targets and browserslist settings.
-  const uuidEntry = require.resolve(UUID_PACKAGE);
+  const uuidEntry = requireFromPlugin.resolve(UUID_PACKAGE);
   return {
     name: 'google-adk-sandbox-compat',
     apply(compiler: WebpackCompilerLike): void {
@@ -564,7 +565,7 @@ function googleAdkSandboxCompatPlugin(): unknown {
 }
 
 /**
- * Adds the sandbox-compat webpack plugin and two single-instance aliases to a
+ * Adds the sandbox-compat webpack plugin and single-instance aliases to a
  * bundler `Configuration`, composing after any user-supplied hook so their
  * customizations are preserved.
  *
@@ -576,8 +577,8 @@ function googleAdkSandboxCompatPlugin(): unknown {
  *  - `@opentelemetry/api` → the copy `@google/adk` resolves
  *    ({@link adkOtelApiEntry}); two api copies in one bundle silently drop
  *    every ADK span. `@opentelemetry/api-logs` is untouched.
- *  - `@google/adk` → ADK's per-file `common` surface ({@link adkWorkflowEntry}),
- *    so the sandbox surface does not depend on the consumer's webpack target.
+ *  - `@google/adk` and the plugin's private ADK import → ADK's per-file
+ *    `common` surface ({@link adkWorkflowEntry}), independent of the webpack target.
  *
  * Precedence is identical in both `resolve.alias` forms: alias entries
  * resolve first-match-first, the pins are placed first, so they win the bare
@@ -593,9 +594,11 @@ function addSandboxCompat(
     type PluginElement = NonNullable<WebpackConfig['plugins']>[number];
     cfg.plugins = [...plugins, googleAdkSandboxCompatPlugin() as PluginElement];
     const alias = cfg.resolve?.alias;
+    const adkEntry = adkWorkflowEntry();
     const pins: ReadonlyArray<readonly [string, string]> = [
       [OTEL_API_PACKAGE, adkOtelApiEntry()],
-      [ADK_PACKAGE, adkWorkflowEntry()],
+      [ADK_PACKAGE, adkEntry],
+      ['#google-adk-runtime', adkEntry],
     ];
     if (Array.isArray(alias)) {
       alias.unshift(...pins.map(([name, target]) => ({ name, onlyModule: true, alias: target })));
@@ -654,8 +657,7 @@ export interface GoogleAdkPluginOptions {
 /** Reads this package's version, which worker heartbeats report. Empty if it can't be read. */
 function packageVersion(): string {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return (require('../package.json') as { version?: string }).version ?? '';
+    return (requireFromPlugin('../package.json') as { version?: string }).version ?? '';
   } catch {
     return '';
   }
@@ -798,13 +800,13 @@ export class GoogleAdkPlugin extends SimplePlugin {
       ...base,
       ignoreModules,
       workflowInterceptorModules: [
-        require.resolve('./load-polyfills'),
+        requireFromPlugin.resolve('./load-polyfills.js'),
         // Registers the Temporal-routed model for ADK's built-in model patterns
         // in this Workflow's registry — after the polyfills (it imports ADK)
         // and before any user module resolves a model name.
-        ...(this.autoRouteModels ? [require.resolve('./auto-route')] : []),
+        ...(this.autoRouteModels ? [requireFromPlugin.resolve('./auto-route.js')] : []),
         ...(base.workflowInterceptorModules ?? []),
-        require.resolve('./absorbed-failure'),
+        requireFromPlugin.resolve('./absorbed-failure.js'),
       ],
       webpackConfigHook: addSandboxCompat(base.webpackConfigHook),
     };

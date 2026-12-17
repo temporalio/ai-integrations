@@ -2,25 +2,26 @@ import { trace } from '@opentelemetry/api';
 import type { ModelProvider } from '@openai/agents-core';
 import { SimplePlugin } from '@temporalio/plugin';
 import type { BundleOptions, InjectedSinks, ReplayWorkerOptions, Worker, WorkerOptions } from '@temporalio/worker';
-import { OpenAIAgentsTraceClientInterceptor } from '../client/trace-interceptor';
-import { AGENT_TRACING_SINK_NAME, type AgentTracingSinks } from '../common/agent-sink-types';
-import { MCP_STATEFUL_SUFFIX } from '../common/mcp-types';
-import type { SerializableModelActivityOptions } from '../common/model-activity-options';
-import { isReplaySafeTracerProvider } from '../common/tracing-bridge';
-import { createModelActivity } from './activities';
-import { ensureActivityTracingProcessorRegistered } from './activity-tracing';
-import { makeAgentTracingSink } from './agent-sink-bridge';
-import type { HostedToolCredentialsResolver } from './hosted-tool-credentials';
-import type { StatelessMCPServerProvider } from './mcp-provider';
-import { OnHostSandboxClientProvider } from './on-host-sandbox-provider';
-import type { ActivityFunction, SandboxClientProvider } from './sandbox-provider';
-import { StatefulMCPServerProvider } from './stateful-mcp-provider';
+import { requireFromPlugin } from '../node-require.cjs';
+import { OpenAIAgentsTraceClientInterceptor } from '../client/trace-interceptor.js';
+import { AGENT_TRACING_SINK_NAME, type AgentTracingSinks } from '../common/agent-sink-types.js';
+import { MCP_STATEFUL_SUFFIX } from '../common/mcp-types.js';
+import type { SerializableModelActivityOptions } from '../common/model-activity-options.js';
+import { isReplaySafeTracerProvider } from '../common/tracing-bridge.js';
+import { createModelActivity } from './activities.js';
+import { ensureActivityTracingProcessorRegistered } from './activity-tracing.js';
+import { makeAgentTracingSink } from './agent-sink-bridge.js';
+import type { HostedToolCredentialsResolver } from './hosted-tool-credentials.js';
+import type { StatelessMCPServerProvider } from './mcp-provider.js';
+import { OnHostSandboxClientProvider } from './on-host-sandbox-provider.js';
+import type { ActivityFunction, SandboxClientProvider } from './sandbox-provider.js';
+import { StatefulMCPServerProvider } from './stateful-mcp-provider.js';
 import {
   OpenAIAgentsTraceActivityInboundInterceptor,
   OpenAIAgentsTraceNexusInboundInterceptor,
   type OpenAIAgentsTraceInterceptorOptions,
   type TracingApiKeyResolver,
-} from './trace-interceptor';
+} from './trace-interceptor.js';
 
 export type MCPServerProvider = StatelessMCPServerProvider | StatefulMCPServerProvider;
 
@@ -164,8 +165,7 @@ export interface OpenAIAgentsPluginOptions {
 /** Reads this package's version, which worker heartbeats report. Empty if it can't be read. */
 function packageVersion(): string {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return (require('../../package.json') as { version?: string }).version ?? '';
+    return (requireFromPlugin('../package.json') as { version?: string }).version ?? '';
   } catch {
     return '';
   }
@@ -263,7 +263,7 @@ export class OpenAIAgentsPlugin extends SimplePlugin {
         ],
       },
       workerInterceptors: {
-        workflowModules: [require.resolve('../workflow/trace-interceptor')],
+        workflowModules: [requireFromPlugin.resolve('./workflow/trace-interceptor.js')],
         activity: [
           (ctx) => ({ inbound: new OpenAIAgentsTraceActivityInboundInterceptor(ctx, activityInterceptorOptions) }),
         ],
@@ -414,7 +414,17 @@ export class OpenAIAgentsPlugin extends SimplePlugin {
     // so this guarantees `globalThis.ReadableStream` (and the other Web-API
     // shims) are populated before agents-core's browser shim captures them
     // into module-level constants.
-    const polyfillPath = require.resolve('../workflow/preload-polyfills');
+    const polyfillPath = requireFromPlugin.resolve('./workflow/preload-polyfills.js');
+    // The interceptor and Workflow must share one graph for registration in agents-core.
+    const workflowEntries = [
+      { name: '@temporalio/openai-agents/workflow', alias: requireFromPlugin.resolve('./workflow.js'), onlyModule: true },
+      {
+        name: '@temporalio/openai-agents/workflow-interceptor',
+        alias: requireFromPlugin.resolve('./workflow/trace-interceptor.js'),
+        onlyModule: true,
+      },
+    ];
+    const workflowAliases = Object.fromEntries(workflowEntries.map(({ name, alias }) => [`${name}$`, alias]));
     const baseOptions = super.configureBundler(options);
     const existingHook = baseOptions.webpackConfigHook;
     return {
@@ -431,12 +441,19 @@ export class OpenAIAgentsPlugin extends SimplePlugin {
         // Keep the worker-side client out of the bundle while preserving subpath helpers.
         const aliases = cfg.resolve?.alias;
         const alias = Array.isArray(aliases)
-          ? aliases.some(({ name, onlyModule }) => name === 'openai' && onlyModule)
-            ? aliases
-            : [...aliases, { name: 'openai', alias: false as const, onlyModule: true }]
-          : aliases?.openai$ === undefined
-            ? { ...aliases, openai$: false as const }
-            : aliases;
+          ? [
+            ...workflowEntries,
+            ...aliases,
+            ...(aliases.some(({ name, onlyModule }) => name === 'openai' && onlyModule)
+              ? []
+              : [{ name: 'openai', alias: false as const, onlyModule: true }]),
+          ]
+          : {
+            ...workflowAliases,
+            openai$: false as const,
+            ...aliases,
+            ...workflowAliases,
+          };
         return { ...cfg, entry: [polyfillPath, ...entries], plugins, resolve: { ...cfg.resolve, alias } };
       },
     };

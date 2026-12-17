@@ -16,13 +16,13 @@
  * imports.
  */
 
-import { BaseLlm, LLMRegistry, type BaseLlmConnection, type LlmRequest, type LlmResponse } from '@google/adk';
+import { BaseLlm, LLMRegistry, type BaseLlmConnection, type LlmRequest, type LlmResponse } from '#google-adk-runtime';
 import { ApplicationFailure, type Duration } from '@temporalio/common';
 import { type ActivityOptions, inWorkflowContext, proxyActivities } from '@temporalio/workflow';
 
-import { underAbortSignal } from './abort';
-import { recordAbsorbedFailure, recordModelSuccess, startModelCall } from './absorbed-failure';
-import { STREAMING_TOPIC_REQUIRED_FAILURE_TYPE, UNSUPPORTED_FAILURE_TYPE } from './error-types';
+import { underAbortSignal } from './abort.js';
+import { recordAbsorbedFailure, recordModelSuccess, startModelCall } from './absorbed-failure.js';
+import { STREAMING_TOPIC_REQUIRED_FAILURE_TYPE, UNSUPPORTED_FAILURE_TYPE } from './error-types.js';
 
 export interface TemporalModelOptions {
   /**

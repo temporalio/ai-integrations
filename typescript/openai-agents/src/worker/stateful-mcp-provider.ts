@@ -15,8 +15,8 @@ import {
   MCP_SERVER_SESSION_SUFFIX,
   MCP_STATEFUL_SUFFIX,
   type StatefulMcpServerSessionArgs,
-} from '../common/mcp-types';
-import { startAdaptiveHeartbeat } from './heartbeat';
+} from '../common/mcp-types.js';
+import { startAdaptiveHeartbeat } from './heartbeat.js';
 import {
   assertMCPServer,
   assertMCPServerFactory,
@@ -24,7 +24,7 @@ import {
   filterListedTools,
   rejectCallableToolFilter,
   rejectToolMetaResolver,
-} from './mcp-provider';
+} from './mcp-provider.js';
 
 export function registerCancelShutdown(ctx: Context, dedicatedWorker: { shutdown: () => void }): void {
   ctx.cancelled.catch(() => {
@@ -379,7 +379,7 @@ export class StatefulMCPServerProvider {
           // this session, so it stays out of Activity arguments. Lazy import to
           // avoid pulling the Worker package unnecessarily.
           const { OpenAIAgentsTraceActivityInboundInterceptor, tracingApiKeyResolverFor } =
-            await import('./trace-interceptor');
+            await import('./trace-interceptor.js');
           const interceptorOpts = {
             ...input?.activityInterceptorOptions,
             tracingApiKey: tracingApiKeyResolverFor(Context.current()),

@@ -28,23 +28,23 @@ import {
   injectAgentsConfigHeader,
   injectAgentsTraceHeader,
   injectAgentsTraceHeaderNexus,
-} from '../common/headers';
+} from '../common/headers.js';
 import {
   withRestoredAgentsTraceContext,
   withIsolatedAgentsTraceContext,
   withSpanAsCurrent,
-} from '../common/trace-context';
+} from '../common/trace-context.js';
 import {
   captureHeaderUnderMaybeInstantSpan,
   isFireAndForgetActivity,
   shouldAddTemporalSpans,
   maybeTemporalSpan,
   withInjectedHeader,
-} from './span-helpers';
-import { getCurrentPluginConfig, setPluginConfig, clearPluginConfig, type PluginConfig } from './plugin-config-store';
-import { ensureTracingProcessorRegistered, runWithTracingRandom } from './tracing';
-import { clearOpenSpans, flushOpenSpans } from './agent-sink-processor';
-import { installAgentToolInterception } from './agent-tools';
+} from './span-helpers.js';
+import { getCurrentPluginConfig, setPluginConfig, clearPluginConfig, type PluginConfig } from './plugin-config-store.js';
+import { ensureTracingProcessorRegistered, runWithTracingRandom } from './tracing.js';
+import { clearOpenSpans, flushOpenSpans } from './agent-sink-processor.js';
+import { installAgentToolInterception } from './agent-tools.js';
 
 // The Worker loads interceptor modules before the Workflow module, so agent.asTool() tools that
 // Workflow code creates at module scope are recorded too.

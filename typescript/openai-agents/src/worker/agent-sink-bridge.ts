@@ -10,8 +10,8 @@ import {
 } from '@openai/agents-core';
 import type { InjectedSink } from '@temporalio/worker';
 import type { WorkflowInfo } from '@temporalio/workflow';
-import type { AgentTracingSink, AgentTracingSinkEvent } from '../common/agent-sink-types';
-import type { TracingApiKeyResolver } from './trace-interceptor';
+import type { AgentTracingSink, AgentTracingSinkEvent } from '../common/agent-sink-types.js';
+import type { TracingApiKeyResolver } from './trace-interceptor.js';
 
 const SUPPRESS_OTEL_BRIDGE = Symbol('@temporalio/openai-agents/suppress-otel-bridge');
 

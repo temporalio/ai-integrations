@@ -10,7 +10,10 @@ if (tarballs.length !== 1) throw new Error('Expected exactly one npm tarball in 
 const tarball = resolve('dist', tarballs[0]);
 const workflowSmoke = resolve('tests/smoke');
 const registryVersion = process.env.NPM_REGISTRY_VERSION;
-const dependencies = [registryVersion ? `${pkg.name}@${registryVersion}` : tarball];
+const dependencies = [registryVersion ? `${pkg.name}@${registryVersion}` : tarball, 'typescript@5.9.3'];
+for (const [dependency, { optional }] of Object.entries(pkg.peerDependenciesMeta ?? {})) {
+  if (optional) dependencies.push(`${dependency}@${pkg.peerDependencies[dependency]}`);
+}
 if (existsSync(workflowSmoke)) {
   for (const dependency of ['@temporalio/worker', '@temporalio/testing']) {
     dependencies.push(`${dependency}@${pkg.dependencies[dependency] ?? pkg.devDependencies[dependency]}`);
@@ -24,16 +27,48 @@ try {
     stdio: 'inherit',
     shell: process.platform === 'win32',
   });
-  execFileSync(process.execPath, ['-e', `require(${JSON.stringify(pkg.name)})`], {
-    cwd: consumer,
-    stdio: 'inherit',
-  });
   const installed = JSON.parse(readFileSync(join(consumer, 'node_modules', pkg.name, 'package.json'), 'utf8'));
   if (installed.version !== (registryVersion || pkg.version)) throw new Error('Installed version differs from release');
-  console.log(`OK: clean consumer imports ${pkg.name}`);
+  const entries = Object.entries(installed.exports)
+    .filter(([, entry]) => entry.import && entry.require)
+    .map(([subpath, entry]) => ({
+      specifier: subpath === '.' ? pkg.name : `${pkg.name}/${subpath.slice(2)}`,
+      ...entry,
+    }));
+  if (entries.length === 0) throw new Error(`${pkg.name} has no dual-format exports`);
+  const imports = entries.map(({ specifier }, index) => `import * as entry${index} from ${JSON.stringify(specifier)};`);
+  const exportNames = entries.map((_, index) => `entry${index}`);
+  const serializedEntries = JSON.stringify(entries);
+  writeFileSync(join(consumer, 'check.mjs'), `
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
+${imports.join('\n')}
+const require = createRequire(import.meta.url);
+const entries = ${serializedEntries};
+[ ${exportNames.join(', ')} ].forEach((entry, index) => {
+  const resolved = entries[index];
+  assert.equal(fileURLToPath(import.meta.resolve(resolved.specifier)),
+    resolve('node_modules', ${JSON.stringify(pkg.name)}, resolved.import.default));
+  assert.equal(require.resolve(resolved.specifier),
+    resolve('node_modules', ${JSON.stringify(pkg.name)}, resolved.require.default));
+  assert.deepEqual(Object.keys(entry).sort(), Object.keys(require(resolved.specifier)).sort());
+});
+`);
+  execFileSync(process.execPath, ['check.mjs'], { cwd: consumer, stdio: 'inherit' });
+
+  const typeImports = `${imports.join('\n')}\nexport { ${exportNames.join(', ')} };\n`;
+  for (const extension of ['mts', 'cts']) writeFileSync(join(consumer, `check.${extension}`), typeImports);
+  execFileSync(process.execPath, [
+    'node_modules/typescript/bin/tsc', '--noEmit', '--strict', '--skipLibCheck', '--module', 'NodeNext',
+    'check.mts', 'check.cts',
+  ], { cwd: consumer, stdio: 'inherit' });
+  console.log(`OK: clean consumer resolves JavaScript and declarations for both formats of ${pkg.name}`);
   if (existsSync(workflowSmoke)) {
     cpSync(workflowSmoke, join(consumer, 'smoke'), { recursive: true });
-    execFileSync(process.execPath, ['smoke/index.cjs'], {
+    cpSync(new URL('./workflow-smoke.mjs', import.meta.url), join(consumer, 'smoke', 'run.mjs'));
+    execFileSync(process.execPath, ['smoke/run.mjs', pkg.name, installed.version], {
       cwd: consumer,
       stdio: 'inherit',
     });

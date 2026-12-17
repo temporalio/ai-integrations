@@ -9,11 +9,6 @@
  *     '@temporalio/google-adk/testing';
  */
 
-// Side-effect import, first: answers ADK's undeclared `uuid` import before
-// this entry reaches `@google/adk`.
-// eslint-disable-next-line import/no-unassigned-import
-import './adk-uuid-resolution';
-
 import type { FunctionDeclaration } from '@google/genai';
 import {
   BaseLlm,
@@ -24,9 +19,9 @@ import {
   type LlmResponse,
   type ReadonlyContext,
   type RunAsyncToolRequest,
-} from '@google/adk';
+} from '#google-adk-runtime';
 
-import type { MCPResourceContents, MCPToolsetFactory } from './mcp';
+import type { MCPResourceContents, MCPToolsetFactory } from './mcp.js';
 
 /**
  * A deterministic {@link BaseLlm} test double. Yields the provided

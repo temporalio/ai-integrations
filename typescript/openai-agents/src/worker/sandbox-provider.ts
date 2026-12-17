@@ -26,7 +26,7 @@ import {
   sanitizeEnvironmentForPersistence,
 } from '@openai/agents-core/sandbox/internal';
 import { ApplicationFailure } from '@temporalio/common';
-import { registerWorkerEnvVarContext } from '../common/worker-env-vars';
+import { registerWorkerEnvVarContext } from '../common/worker-env-vars.js';
 import {
   SANDBOX_CLIENT_CAN_REUSE_PRESERVED_OWNED_SESSION_SUFFIX,
   SANDBOX_CLIENT_CREATE_SUFFIX,
@@ -83,7 +83,7 @@ import {
   type SandboxViewImageInput,
   type SandboxWriteStdinInput,
   type SerializedSandboxSessionState,
-} from '../common/sandbox-activity-types';
+} from '../common/sandbox-activity-types.js';
 
 export type ActivityFunction = (...args: any[]) => Promise<any>;
 

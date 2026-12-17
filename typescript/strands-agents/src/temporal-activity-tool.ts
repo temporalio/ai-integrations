@@ -13,8 +13,8 @@ import type { z } from 'zod';
 import * as workflow from '@temporalio/workflow';
 import type { ActivityOptions } from '@temporalio/workflow';
 import { ActivityFailure, ApplicationFailure } from '@temporalio/common';
-import { type InterruptDetails, STRANDS_INTERRUPT_TYPE } from './strands-errors';
-import { toJsonSchema } from './json-schema';
+import { type InterruptDetails, STRANDS_INTERRUPT_TYPE } from './strands-errors.js';
+import { toJsonSchema } from './json-schema.js';
 
 /**
  * Options accepted by {@link activityAsTool}.

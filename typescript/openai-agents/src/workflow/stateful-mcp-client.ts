@@ -7,7 +7,7 @@ import {
   type Duration,
   type RetryPolicy,
 } from '@temporalio/common';
-import { msOptionalToNumber } from '@temporalio/common/lib/time';
+import { msOptionalToNumber } from '#temporal-time';
 import {
   type ActivityOptions,
   CancellationScope,
@@ -24,8 +24,8 @@ import {
   type McpServerHandleOptions,
   type StatefulMcpServerSessionArgs,
   type StatefulTemporalMCPServer,
-} from '../common/mcp-types';
-import { getCurrentPluginConfig } from './plugin-config-store';
+} from '../common/mcp-types.js';
+import { getCurrentPluginConfig } from './plugin-config-store.js';
 
 export interface StatefulMcpServerOptions extends McpServerHandleOptions {
   /** Activity options for tool operation Activities on the dedicated Worker. */

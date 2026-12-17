@@ -94,7 +94,7 @@ jobs:
       - name: Lint and test
         run: cd "$PLUGIN_DIR" && make lint && make test
       - name: Build and verify npm package
-        if: matrix.dist
+        if: matrix.os == 'ubuntu-latest'
         run: |
           cd "$PLUGIN_DIR"
           make build

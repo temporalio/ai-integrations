@@ -25,7 +25,7 @@ import {
   STREAMING_TOPIC_NOT_CONFIGURED,
   type ModelActivityOptions,
   type ModelSummaryProvider,
-} from '../common/model-activity-options';
+} from '../common/model-activity-options.js';
 import {
   fromSerializedStreamEvent,
   type InvokeModelActivityInput,
@@ -34,7 +34,7 @@ import {
   type SerializedModelRequest,
   type SerializedModelResponse,
   type SerializedStreamEvent,
-} from '../common/serialized-model';
+} from '../common/serialized-model.js';
 
 export function toSerializedModelRequest(request: ModelRequest): SerializedModelRequest {
   return {

@@ -2,8 +2,8 @@ import { ContextWindowOverflowError, Model } from '@strands-agents/sdk';
 import type { BaseModelConfig, Message, ModelStreamEvent, StreamOptions } from '@strands-agents/sdk';
 import * as workflow from '@temporalio/workflow';
 import type { ActivityOptions } from '@temporalio/workflow';
-import type { Duration } from '@temporalio/common/lib/time';
-import { applicationFailureType, CONTEXT_WINDOW_OVERFLOW_TYPE } from './strands-errors';
+import type { Duration } from '@temporalio/common';
+import { applicationFailureType, CONTEXT_WINDOW_OVERFLOW_TYPE } from './strands-errors.js';
 import type {
   GetModelConfigInput,
   InvokeModelInput,
@@ -12,7 +12,7 @@ import type {
   InvokeStatefulModelResult,
   InvokeStatefulModelStreamingInput,
   ModelConfigInfo,
-} from './model-activity';
+} from './model-activity.js';
 
 /** Name of the activity that returns the worker model's {@link ModelConfigInfo}. */
 export const GET_MODEL_CONFIG_ACTIVITY = 'strandsGetModelConfig';

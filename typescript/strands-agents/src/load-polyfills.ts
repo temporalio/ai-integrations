@@ -1,5 +1,6 @@
 import { Headers } from 'headers-polyfill';
 import { DeterminismViolationError, inWorkflowContext, uuid4 } from '@temporalio/workflow';
+import { installStreamsPolyfill, loadStructuredClone } from './web-polyfills.cjs';
 
 if (inWorkflowContext()) {
   // Strands composes the parent's cancellation signal with the subagent's via AbortSignal.any().
@@ -25,13 +26,10 @@ if (inWorkflowContext()) {
     globalThis.Headers = Headers;
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-require-imports,import/no-unassigned-import
-  require('web-streams-polyfill/polyfill');
+  installStreamsPolyfill();
 
   if (!('structuredClone' in globalThis)) {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const structuredClone = require('@ungap/structured-clone');
-    globalThis.structuredClone = structuredClone.default;
+    globalThis.structuredClone = loadStructuredClone();
   }
 
   // `@ungap/structured-clone` calls `crypto.randomUUID()` internally, but the

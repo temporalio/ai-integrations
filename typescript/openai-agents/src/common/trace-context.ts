@@ -8,8 +8,8 @@ import {
   type Span as AgentSpan,
   type SpanError,
 } from '@openai/agents-core';
-import { markTracingApiKeyResolved, type AgentsSpanHeader } from './headers';
-import { agentTraceIdToOtelTraceId } from './tracing-bridge';
+import { markTracingApiKeyResolved, type AgentsSpanHeader } from './headers.js';
+import { agentTraceIdToOtelTraceId } from './tracing-bridge.js';
 
 export function withSpanAsCurrent<T>(span: unknown, fn: () => T): T {
   const trace = getCurrentTrace();
