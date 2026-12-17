@@ -51,17 +51,19 @@ def check_package(plugin_dir: Path, license_bytes: bytes) -> list[str]:
     dual_format = any(target.startswith("./esm/") for target in targets(expected.get("exports")))
     if dual_format and json.loads(files.get("package/esm/package.json", b"{}")).get("type") != "module":
         errors.append("missing ESM package type in esm/package.json")
-    output_roots = ("lib", "esm") if dual_format else ("lib",)
+    extensions = {".ts": ".js", ".cts": ".cjs", ".mts": ".mjs"}
     for source in (plugin_dir / "src").rglob("*"):
-        if source.suffix not in (".ts", ".cts") or not source.is_file():
+        if source.suffix not in extensions or not source.is_file():
             continue
         if "__tests__" in source.parts:
             continue
         relative = source.relative_to(plugin_dir).as_posix()
         if files.get(f"package/{relative}") != source.read_bytes():
             errors.append(f"packaged source differs from checkout: {relative}")
-        extension = ".cjs" if source.suffix == ".cts" else ".js"
-        compiled = source.relative_to(plugin_dir / "src").with_suffix(extension).as_posix()
+        compiled = source.relative_to(plugin_dir / "src").with_suffix(extensions[source.suffix]).as_posix()
+        output_roots = ("lib",)
+        if dual_format:
+            output_roots = ("esm",) if source.suffix == ".mts" else ("lib", "esm")
         for output in output_roots:
             if f"package/{output}/{compiled}" not in files:
                 errors.append(f"missing compiled source: {output}/{compiled}")

@@ -30,13 +30,9 @@
  * Node's CommonJS loader is absent. The Workflow bundler resolves the adapter
  * directly to ADK's sandbox-compatible build.
  *
- * The ES module loader is not hooked: it does not consult
- * `Module._resolveFilename`, and the API that reaches both loaders
- * (`module.registerHooks`, Node 22.15 and later) is still experimental, so an
- * ES module of the application that imports `@google/adk` itself still needs
- * `uuid` reachable from ADK's directory (the README documents the layout fix).
- * The plugin never loads ADK that way; its own imports are CommonJS, which
- * ADK's `exports` map serves from `dist/cjs`.
+ * The ESM adapter uses a scoped Node module hook while linking ADK's native
+ * ESM build. Applications that import ADK directly from ESM should declare
+ * the missing dependency under a strict package layout, as shown in the README.
  */
 
 import Module, { createRequire } from 'node:module';
