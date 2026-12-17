@@ -48,6 +48,8 @@ export interface SerializedModelResponse {
 export interface InvokeModelActivityInput {
   modelName: string;
   request: SerializedModelRequest;
+  /** Set by the Workflow patch. Activities already scheduled by 2.0 have no flag. */
+  propagateCancellation?: boolean;
 }
 
 export type SerializedStreamEvent = JsonValue;
@@ -62,9 +64,7 @@ export function fromSerializedStreamEvent(event: SerializedStreamEvent): StreamE
   return event as unknown as StreamEvent;
 }
 
-export interface InvokeModelStreamActivityInput {
-  modelName: string;
-  request: SerializedModelRequest;
+export interface InvokeModelStreamActivityInput extends InvokeModelActivityInput {
   streamingTopic: string;
   /** Stream publisher batch flush interval, as a Duration string. */
   streamingBatchInterval?: string;

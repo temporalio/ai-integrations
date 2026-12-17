@@ -80,7 +80,8 @@ function withDefaultModelSettings(
 
 async function fromSerializedModelRequest(
   wire: SerializedModelRequest,
-  hostedToolCredentials: HostedToolCredentialsResolver | undefined
+  hostedToolCredentials: HostedToolCredentialsResolver | undefined,
+  signal: AbortSignal | undefined
 ): Promise<ModelRequest> {
   const { modelSettings, reasoningEffortImplicit } = wire.implicitModelSettings
     ? withDefaultModelSettings(wire.modelSettings, wire.clearedModelSettings)
@@ -101,6 +102,7 @@ async function fromSerializedModelRequest(
     conversationId: wire.conversationId,
     tracing: wire.tracing as ModelRequest['tracing'],
     overridePromptModel: wire.overridePromptModel,
+    ...(signal && { signal }),
   };
 }
 
@@ -171,11 +173,10 @@ async function toModelInvocationFailure(error: unknown): Promise<ApplicationFail
  * After the Activity is cancelled the model client aborts with its own error, which Temporal
  * would record as a retryable failure. Throw the signal's `CancelledFailure` instead.
  */
-async function failureOrCancellation(error: unknown): Promise<unknown> {
-  const signal = Context.current().cancellationSignal;
-  if (signal.aborted) return signal.reason;
+async function failureOrCancellation(error: unknown, signal: AbortSignal | undefined): Promise<unknown> {
+  if (signal?.aborted) return signal.reason;
   const failure = await toModelInvocationFailure(error);
-  return signal.aborted ? signal.reason : failure;
+  return signal?.aborted ? signal.reason : failure;
 }
 
 /**
@@ -198,18 +199,16 @@ export function createModelActivity(
       try {
         // Outside the inner catch: toModelInvocationFailure would rewrap a
         // credential-injection failure as a retryable ModelInvocationError.
-        const request = {
-          ...(await fromSerializedModelRequest(input.request, hostedToolCredentials)),
-          signal: Context.current().cancellationSignal,
-        };
+        const signal = input.propagateCancellation ? Context.current().cancellationSignal : undefined;
+        const request = await fromSerializedModelRequest(input.request, hostedToolCredentials, signal);
 
         try {
           const model = await Promise.resolve(modelProvider.getModel(input.modelName));
           const response = await model.getResponse(request);
-          request.signal.throwIfAborted();
+          signal?.throwIfAborted();
           return toSerializedModelResponse(response);
         } catch (error) {
-          throw await failureOrCancellation(error);
+          throw await failureOrCancellation(error, signal);
         }
       } finally {
         stopHeartbeat();
@@ -220,10 +219,8 @@ export function createModelActivity(
       const stopHeartbeat = startAdaptiveHeartbeat();
 
       try {
-        const request = {
-          ...(await fromSerializedModelRequest(input.request, hostedToolCredentials)),
-          signal: Context.current().cancellationSignal,
-        };
+        const signal = input.propagateCancellation ? Context.current().cancellationSignal : undefined;
+        const request = await fromSerializedModelRequest(input.request, hostedToolCredentials, signal);
 
         try {
           const model = await Promise.resolve(modelProvider.getModel(input.modelName));
@@ -256,10 +253,10 @@ export function createModelActivity(
           if (modelError !== undefined) throw modelError;
 
           // Some providers end iteration normally on abort.
-          request.signal.throwIfAborted();
+          signal?.throwIfAborted();
           return events;
         } catch (error) {
-          throw await failureOrCancellation(error);
+          throw await failureOrCancellation(error, signal);
         }
       } finally {
         stopHeartbeat();
