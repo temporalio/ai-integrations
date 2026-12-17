@@ -104,11 +104,6 @@ Differences from the upstream runner:
 
 ### Upgrading open runs
 
-Version 3 reports a cancelled model Activity as cancelled even when the provider
-returns a normal response or ends a stream after cancellation. If a Workflow uses
-`WAIT_CANCELLATION_COMPLETED` and can observe this outcome, let affected runs
-finish on their version 2 Workers or pin them there with Worker Versioning.
-
 The runner now runs your agents as written. Runs started on an earlier version pick up these changes as they continue, most with no replay error:
 
 - `runConfig.model` applies only to agents that set no model of their own. Agents that set one switch to it from their next model call.
@@ -199,7 +194,7 @@ Pass `{ stream: true }` to `run()` to stream incremental events as the model res
 
 External consumers (UIs, tracing pipelines) observe events as they arrive by hosting a [`WorkflowStream`](../workflow-streams/README.md) in the Workflow and subscribing with `WorkflowStreamClient`. The streaming Activity publishes each event to the topic configured on `modelParams.streamingTopic`. The topic is required for streaming runs; calling `run(agent, input, { stream: true })` without a configured topic throws before any Activity is scheduled.
 
-Model Activities pass their cancellation signal to the provider. Once an Activity observes cancellation, it throws `CancelledFailure` even if the provider returns normally or closes its stream without throwing. External subscribers may already have received partial events. With `WAIT_CANCELLATION_COMPLETED`, a cancelled model Activity that previously returned a result can now record `ActivityTaskCanceled` instead of `ActivityTaskCompleted`, changing the branch an in-flight Workflow takes. Let affected runs finish on their existing Workers before upgrading, or keep them pinned to those Workers with Worker Versioning.
+Model Activities scheduled after the Workflow applies the cancellation patch pass their cancellation signal to the provider. Once such an Activity observes cancellation, it throws `CancelledFailure` even if the provider returns normally or closes its stream without throwing. External subscribers may already have received partial events. Model Activities already scheduled by version 2.0 keep the cancellation behavior recorded in their input, including when Temporal retries them.
 
 Streaming requires a `streamingTopic`. Set it on the `modelParams` of the plugin registered on the **Client** — the Client interceptor injects the config header into every Workflow-starting call:
 

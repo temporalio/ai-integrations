@@ -15,7 +15,8 @@ export function createOptions() {
   return {
     modelProvider: {
       getModel: () => ({
-        async getResponse() {
+        async getResponse({ signal }) {
+          assert.ok(signal instanceof AbortSignal);
           return {
             usage: new Usage({ requests: 1, inputTokens: 1, outputTokens: 1, totalTokens: 2 }),
             output: [{

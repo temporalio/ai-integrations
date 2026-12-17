@@ -74,27 +74,35 @@ test('invokeModelStreamActivity publishes each event and returns the collected l
   t.is(totalPublished, events.length, 'publishes every event live to the stream topic');
 });
 
-test('invokeModelStreamActivity reports cancellation when the provider ends normally after a partial event', async (t) => {
-  const env = new MockActivityEnvironment(undefined, { client: recordingClient([]) });
-  const { invokeModelStreamActivity } = createModelActivity({
-    getModel: () => ({
-      async getResponse() {
-        throw new Error('unused');
-      },
-      async *getStreamedResponse() {
-        yield { type: 'output_text_delta', delta: 'partial' } satisfies StreamEvent;
-        env.cancel();
-      },
-    }),
-  });
+for (const propagateCancellation of [true, undefined] as const) {
+  const outcome = propagateCancellation ? 'reports cancellation' : 'returns the partial events on a 2.0 input';
+  test(`invokeModelStreamActivity ${outcome} when the provider ends normally after a partial event`, async (t) => {
+    const env = new MockActivityEnvironment(undefined, { client: recordingClient([]) });
+    const partialEvent = { type: 'output_text_delta', delta: 'partial' } satisfies StreamEvent;
+    const { invokeModelStreamActivity } = createModelActivity({
+      getModel: () => ({
+        async getResponse() {
+          throw new Error('unused');
+        },
+        async *getStreamedResponse(request) {
+          t.is(request.signal, propagateCancellation ? env.context.cancellationSignal : undefined);
+          yield partialEvent;
+          env.cancel();
+        },
+      }),
+    });
 
-  await t.throwsAsync(
-    env.run(invokeModelStreamActivity, {
+    const result = env.run(invokeModelStreamActivity, {
       modelName: 'test-model',
       request: minimalRequest(),
+      ...(propagateCancellation && { propagateCancellation }),
       streamingTopic: 'events',
       streamingBatchInterval: '10ms',
-    }),
-    { instanceOf: CancelledFailure }
-  );
-});
+    });
+    if (propagateCancellation) {
+      await t.throwsAsync(result, { instanceOf: CancelledFailure });
+    } else {
+      t.deepEqual(await result, [partialEvent]);
+    }
+  });
+}
