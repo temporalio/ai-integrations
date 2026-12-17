@@ -1,75 +1,10 @@
 import { Message, StateStore } from '@strands-agents/sdk';
 import type { JSONValue, Model, ModelStreamEvent, StreamOptions } from '@strands-agents/sdk';
 import { Context } from '@temporalio/activity';
-import type { Info } from '@temporalio/activity';
-import { ApplicationFailure, CancelledFailure, TemporalFailure } from '@temporalio/common';
+import { ApplicationFailure } from '@temporalio/common';
 import { WorkflowStreamClient } from '@temporalio/workflow-streams/client';
 import type { Duration } from '@temporalio/common/lib/time';
 import { autoHeartbeat } from './heartbeat';
-
-/** Observes the model events produced during one Activity attempt. */
-export interface StreamHandler {
-  /** Fail the Activity on a handler error. Defaults to false, which logs the error. */
-  raiseError?: boolean;
-  /** Observe a model event as it arrives. The event also goes to Strands. */
-  onEvent(event: Readonly<ModelStreamEvent>): void | Promise<void>;
-  /** Flush or release resources when the attempt ends. */
-  close?(): void | Promise<void>;
-}
-
-/** Worker-side context for one model Activity attempt. */
-export interface StreamHandlerContext {
-  readonly modelName: string;
-  readonly activityInfo: Info;
-  readonly cancellationSignal: AbortSignal;
-}
-
-/** Create a handler inside the Activity. Return undefined to skip this attempt. */
-export type StreamHandlerFactory = (
-  context: StreamHandlerContext
-) => StreamHandler | undefined | Promise<StreamHandler | undefined>;
-
-function streamHandlerFailure(error: unknown, context: Context, operation: string): Error {
-  if (context.cancellationSignal.aborted) return context.cancellationSignal.reason;
-  if (error instanceof TemporalFailure) return error;
-  return ApplicationFailure.create({
-    message: `Strands stream handler failed during ${operation}`,
-    type: 'StrandsStreamHandlerError',
-    cause: error instanceof Error ? error : ApplicationFailure.fromError(error),
-  });
-}
-
-function shouldRaiseHandlerError(handler: StreamHandler, error: unknown, context: Context): boolean {
-  return handler.raiseError === true || error instanceof CancelledFailure || context.cancellationSignal.aborted;
-}
-
-async function closeStreams(
-  handlers: StreamHandler[],
-  stream: WorkflowStreamClient | undefined,
-  context: Context,
-  failed: boolean
-): Promise<void> {
-  let failure: Error | undefined;
-  for (const handler of handlers.reverse()) {
-    try {
-      await handler.close?.();
-    } catch (error) {
-      if (!failed && failure === undefined && shouldRaiseHandlerError(handler, error, context)) {
-        failure = streamHandlerFailure(error, context, 'close');
-      } else {
-        context.log.warn('Strands stream handler close failed', { error });
-      }
-    }
-  }
-
-  try {
-    await stream?.[Symbol.asyncDispose]();
-  } catch (error) {
-    if (!failed && failure === undefined) throw error;
-    context.log.warn('Strands workflow stream close failed', { error });
-  }
-  if (failure !== undefined) throw failure;
-}
 
 /**
  * Reconstruct Strands `Message` instances from the wire data the workflow
@@ -184,8 +119,9 @@ export interface ModelConfigInfo {
  * Holds the model factory map and exposes the model activities.
  *
  * Models are constructed lazily on first use and cached for the worker's
- * lifetime. `defaultName` is the implicit Bedrock fallback or the name of
- * the only configured factory.
+ * lifetime. `defaultName` is only set by the plugin's own implicit
+ * default-Bedrock fallback; user-supplied factories force `model: 'name'`
+ * on every {@link TemporalAgent}.
  *
  * The model activities heartbeat at half the configured `heartbeatTimeout` via
  * {@link autoHeartbeat} so long model calls don't stall the worker's view
@@ -196,8 +132,7 @@ export class ModelActivity {
 
   constructor(
     private readonly factories: Record<string, () => Model>,
-    private readonly defaultName?: string,
-    private readonly streamHandlerFactories: readonly StreamHandlerFactory[] = []
+    private readonly defaultName?: string
   ) {
     this.invokeModel = autoHeartbeat(this.invokeModel.bind(this));
     this.invokeModelStreaming = autoHeartbeat(this.invokeModelStreaming.bind(this));
@@ -205,7 +140,7 @@ export class ModelActivity {
     this.invokeStatefulModelStreaming = autoHeartbeat(this.invokeStatefulModelStreaming.bind(this));
   }
 
-  private resolveModelName(name?: string): string {
+  private getModel(name?: string): Model {
     const resolved = name ?? this.defaultName;
     if (resolved === undefined) {
       throw new Error(
@@ -214,34 +149,30 @@ export class ModelActivity {
           `Known: ${Object.keys(this.factories).sort().join(', ')}`
       );
     }
-    return resolved;
-  }
-
-  private getModel(name: string): Model {
-    let model = this.models.get(name);
+    let model = this.models.get(resolved);
     if (model === undefined) {
-      const factory = this.factories[name];
+      const factory = this.factories[resolved];
       if (factory === undefined) {
-        throw new Error(`Unknown model name '${name}'. Known: ${Object.keys(this.factories).sort().join(', ')}`);
+        throw new Error(`Unknown model name '${resolved}'. Known: ${Object.keys(this.factories).sort().join(', ')}`);
       }
       model = factory();
-      this.models.set(name, model);
+      this.models.set(resolved, model);
     }
     return model;
   }
 
   async getModelConfig(input: GetModelConfigInput): Promise<ModelConfigInfo> {
-    const model = this.getModel(this.resolveModelName(input.modelName));
+    const model = this.getModel(input.modelName);
     const { modelId, contextWindowLimit } = model.getConfig();
     return { modelId, contextWindowLimit, stateful: model.stateful };
   }
 
   async invokeModel(input: InvokeModelInput): Promise<ModelStreamEvent[]> {
-    return this.runModel(input);
+    return this.runModel(this.getStatelessModel(input.modelName), input);
   }
 
   async invokeModelStreaming(input: InvokeModelStreamingInput): Promise<ModelStreamEvent[]> {
-    return this.runModel(input, { streaming: input });
+    return this.runModelStreaming(this.getStatelessModel(input.modelName), input);
   }
 
   /**
@@ -251,14 +182,14 @@ export class ModelActivity {
    * stateful later, or because `TemporalModel` runs without `TemporalAgent` and never read the
    * config.
    */
-  private getStatelessModel(name: string): Model {
+  private getStatelessModel(name?: string): Model {
     const model = this.getModel(name);
     if (model.stateful) {
       throw ApplicationFailure.create({
         type: 'StatefulModelOnStatelessPath',
         nonRetryable: true,
         message:
-          `The worker model ${JSON.stringify(name)} is stateful, but the workflow ` +
+          `The worker model ${JSON.stringify(name ?? this.defaultName)} is stateful, but the workflow ` +
           `called it without its model state. Its config was read from a worker without stateful ` +
           `support, the worker model became stateful after the run read its config, or ` +
           `TemporalModel runs without TemporalAgent and did not read it. Reset or terminate the run.`,
@@ -273,14 +204,14 @@ export class ModelActivity {
    * would see only each turn's new message: the worker model became stateless after the run read
    * its config.
    */
-  private getStatefulModel(name: string): Model {
+  private getStatefulModel(name?: string): Model {
     const model = this.getModel(name);
     if (!model.stateful) {
       throw ApplicationFailure.create({
         type: 'StatelessModelOnStatefulPath',
         nonRetryable: true,
         message:
-          `The worker model ${JSON.stringify(name)} is not stateful, but the run ` +
+          `The worker model ${JSON.stringify(name ?? this.defaultName)} is not stateful, but the run ` +
           `read a stateful config, so its agent does not keep the messages this model needs. The ` +
           `worker model became stateless after the run read its config. Reset or terminate the run.`,
       });
@@ -288,52 +219,31 @@ export class ModelActivity {
     return model;
   }
 
-  private async runModel(
-    input: InvokeModelInput,
-    { stateful, streaming }: { stateful?: boolean; streaming?: InvokeModelStreamingInput } = {}
-  ): Promise<ModelStreamEvent[]> {
-    const modelName = this.resolveModelName(input.modelName);
-    const model = stateful ? this.getStatefulModel(modelName) : this.getStatelessModel(modelName);
+  private async runModel(model: Model, input: InvokeModelInput): Promise<ModelStreamEvent[]> {
     const messages = rebuildMessages(input.messages);
-    const stream =
-      streaming && WorkflowStreamClient.fromWithinActivity({ batchInterval: streaming.streamingBatchInterval });
-    const context = Context.current();
-    const handlerContext: StreamHandlerContext = {
-      modelName,
-      activityInfo: context.info,
-      cancellationSignal: context.cancellationSignal,
-    };
-    const handlers: StreamHandler[] = [];
     const events: ModelStreamEvent[] = [];
-    let failed = true;
-    try {
-      const topic = streaming && stream?.topic(streaming.streamingTopic);
-      for (const factory of this.streamHandlerFactories) {
-        try {
-          const handler = await factory(handlerContext);
-          if (handler !== undefined) handlers.push(handler);
-        } catch (error) {
-          throw streamHandlerFailure(error, context, 'setup');
-        }
-      }
+    for await (const event of streamWithActivityCancellation(model, messages, input.options)) {
+      events.push(event);
+    }
+    return events;
+  }
 
+  private async runModelStreaming(model: Model, input: InvokeModelStreamingInput): Promise<ModelStreamEvent[]> {
+    const messages = rebuildMessages(input.messages);
+    const stream = WorkflowStreamClient.fromWithinActivity({
+      batchInterval: input.streamingBatchInterval,
+    });
+    const topic = stream.topic(input.streamingTopic);
+    const events: ModelStreamEvent[] = [];
+    try {
       for await (const event of streamWithActivityCancellation(model, messages, input.options)) {
         events.push(event);
-        topic?.publish(event);
-        for (const handler of handlers) {
-          try {
-            await handler.onEvent(event);
-          } catch (error) {
-            if (shouldRaiseHandlerError(handler, error, context)) throw streamHandlerFailure(error, context, 'onEvent');
-            context.log.warn('Strands stream handler onEvent failed', { error });
-          }
-        }
+        topic.publish(event);
       }
-      failed = false;
-      return events;
     } finally {
-      await closeStreams(handlers, stream, context, failed);
+      await stream[Symbol.asyncDispose]();
     }
+    return events;
   }
 
   // Stateful calls use their own activity types. A worker without stateful support does not
@@ -344,17 +254,16 @@ export class ModelActivity {
   /** Run a stateful model with the agent's model state; return its events and the updated state. */
   async invokeStatefulModel(input: InvokeStatefulModelInput): Promise<InvokeStatefulModelResult> {
     const modelState = new StateStore(input.modelState);
-    const events = await this.runModel({ ...input, options: { ...input.options, modelState } }, { stateful: true });
+    const model = this.getStatefulModel(input.modelName);
+    const events = await this.runModel(model, { ...input, options: { ...input.options, modelState } });
     return { events, modelState: modelState.getAll() };
   }
 
   /** As {@link invokeStatefulModel}, publishing each event as {@link invokeModelStreaming} does. */
   async invokeStatefulModelStreaming(input: InvokeStatefulModelStreamingInput): Promise<InvokeStatefulModelResult> {
     const modelState = new StateStore(input.modelState);
-    const events = await this.runModel(
-      { ...input, options: { ...input.options, modelState } },
-      { stateful: true, streaming: input }
-    );
+    const model = this.getStatefulModel(input.modelName);
+    const events = await this.runModelStreaming(model, { ...input, options: { ...input.options, modelState } });
     return { events, modelState: modelState.getAll() };
   }
 }

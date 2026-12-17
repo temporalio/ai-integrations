@@ -43,15 +43,6 @@ test('StrandsPlugin refuses to replace a different Activity with the same name',
   const otherTimeout = new StrandsPlugin({ mcpClients: { beta }, mcpConnectionIdleTimeout: '1 minute' });
   t.throws(() => otherTimeout.configureWorker(withBeta), duplicate('beta-listTools'));
 
-  const firstHandler = (): undefined => undefined;
-  const lastHandler = (): undefined => undefined;
-  const withHandlers = new StrandsPlugin({ streamHandlers: [firstHandler, lastHandler] }).configureWorker(base);
-  t.notThrows(() => new StrandsPlugin({ streamHandlers: [firstHandler, lastHandler] }).configureWorker(withHandlers));
-  t.throws(
-    () => new StrandsPlugin({ streamHandlers: [lastHandler, firstHandler] }).configureWorker(withHandlers),
-    duplicate('invokeModel')
-  );
-
   // Caller Activities with other names stay beside the plugin's.
   const once = plugin.configureWorker({ ...base, activities: { lookUp: callerActivity } });
   t.is((once.activities as Activities).lookUp, callerActivity);
