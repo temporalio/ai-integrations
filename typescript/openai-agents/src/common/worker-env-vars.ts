@@ -40,8 +40,7 @@ export function registerWorkerEnvValueType({
     static readonly type = 'temporal.worker-env-value';
 
     constructor(readonly name: string) {
-      // SDK persistence also excludes ephemeral entries when it cannot recognize the reference class.
-      super({ ephemeral: true });
+      super();
       state.allowlists.set(this, state.context?.() ?? []);
     }
 
@@ -80,13 +79,9 @@ export function registerWorkerEnvValueType({
 
 const WorkerEnvValue = registerWorkerEnvValueType({ EnvValueReference, registerEnvValueReference });
 
-export function isWorkerEnvValue(value: Environment): value is EnvValueReference {
-  return state.allowlists.has(value);
-}
-
 export function bindWorkerEnvVarReferences(environment: Record<string, Environment>, names: readonly string[]): void {
   for (const value of Object.values(environment)) {
-    if (isWorkerEnvValue(value)) state.allowlists.set(value, names);
+    if (state.allowlists.has(value)) state.allowlists.set(value, names);
   }
 }
 

@@ -93,9 +93,10 @@ test.serial('encode -> decode reconstructs a reference that resolves to the real
   const reference = decoded.environment.API_KEY!;
 
   t.true(isEnvValueReference(reference));
-  // The SDK can exclude this value from persistence, including when it sees a foreign reference class.
+  // A reference is not resolver-backed, so it does not trip the resolver guard,
+  // and it needs no `ephemeral` flag to stay out of persisted state.
   t.is(reference.resolver, undefined);
-  t.true(reference.ephemeral);
+  t.false(reference.ephemeral);
   t.notThrows(() => encodeManifest(decoded));
 
   await withEnv(SECRET, async () => {

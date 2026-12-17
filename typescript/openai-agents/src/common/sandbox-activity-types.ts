@@ -21,7 +21,7 @@ import type {
 } from '@openai/agents-core/sandbox';
 import { Manifest, isEnvValueReference, serializeEnvValueReference } from '@openai/agents-core/sandbox';
 import { ApplicationFailure } from '@temporalio/common';
-import { bindWorkerEnvVarReferences, isWorkerEnvValue } from './worker-env-vars.js';
+import { bindWorkerEnvVarReferences } from './worker-env-vars.js';
 
 /** The `ApplicationFailure` type of an operation on a sandbox whose Worker process is gone. */
 export const SANDBOX_LOST_FAILURE_TYPE = 'SandboxLost';
@@ -283,18 +283,25 @@ function decodeEntries(entries: Record<string, unknown>): Record<string, Entry> 
   return Object.fromEntries(Object.entries(entries).map(([path, entry]) => [path, decodeEntry(entry)]));
 }
 
+type ManifestReferences = Pick<
+  typeof import('@openai/agents-core/sandbox'),
+  'isEnvValueReference' | 'serializeEnvValueReference'
+>;
+
 /**
  * Used instead of the SDK's own serializer because the SDK's
  * `@openai/agents-core/sandbox/internal` barrel imports Node built-ins and
  * cannot be bundled into the Workflow isolate.
  */
-export function encodeManifest(manifest: Manifest): EncodedManifest {
+export function encodeManifest(
+  manifest: Manifest,
+  references: ManifestReferences = { isEnvValueReference, serializeEnvValueReference }
+): EncodedManifest {
   const environment: Record<string, EncodedEnvValue | SerializedEnvValueReference> = {};
   for (const [key, env] of Object.entries(manifest.environment)) {
-    const workerReference = isWorkerEnvValue(env);
-    if (workerReference || isEnvValueReference(env)) {
+    if (references.isEnvValueReference(env)) {
       try {
-        environment[key] = workerReference ? env.toJSON() : serializeEnvValueReference(env);
+        environment[key] = references.serializeEnvValueReference(env);
       } catch (err) {
         // A bare throw on the Workflow thread retries the Workflow Task forever.
         throw ApplicationFailure.create({
@@ -337,9 +344,13 @@ export function encodeManifest(manifest: Manifest): EncodedManifest {
   };
 }
 
-export function decodeManifest(encoded: EncodedManifest, resolvableWorkerEnvVars?: readonly string[]): Manifest {
+export function decodeManifest(
+  encoded: EncodedManifest,
+  resolvableWorkerEnvVars?: readonly string[],
+  ManifestType = Manifest
+): Manifest {
   try {
-    const manifest = new Manifest({
+    const manifest = new ManifestType({
       version: encoded.version,
       root: encoded.root,
       entries: decodeEntries(encoded.entries),
@@ -370,6 +381,8 @@ export interface SessionEnvelopeOptions {
   defaultWorkspaceReady?: boolean;
   /** The Task Queue of the Worker process that holds the session. */
   taskQueue?: string;
+  /** The SDK registry that hydrated the session manifest. */
+  references?: ManifestReferences;
 }
 
 /** Builds the transported session handle, with the manifest encoded via {@link encodeManifest}. */
@@ -377,11 +390,11 @@ export function serializeSessionEnvelope(
   sessionId: string,
   state: SandboxSessionState,
   providerState: Record<string, unknown>,
-  { defaultWorkspaceReady = true, taskQueue }: SessionEnvelopeOptions = {}
+  { defaultWorkspaceReady = true, taskQueue, references }: SessionEnvelopeOptions = {}
 ): SerializedSandboxSessionState {
   return {
     sessionId,
-    manifest: encodeManifest(state.manifest),
+    manifest: encodeManifest(state.manifest, references),
     ...(state.snapshot !== undefined ? { snapshot: state.snapshot } : {}),
     ...(state.snapshotFingerprint !== undefined ? { snapshotFingerprint: state.snapshotFingerprint } : {}),
     ...(state.snapshotFingerprintVersion !== undefined
