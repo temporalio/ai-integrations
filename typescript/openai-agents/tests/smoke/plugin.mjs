@@ -114,7 +114,60 @@ async function verifyActivityTracing(load, workerFormat) {
   }
 }
 
+async function verifySandboxEnvironment(load, loadOther) {
+  const { OpenAIAgentsPlugin, SandboxClientProvider } = await load('@temporalio/openai-agents');
+  const { workerEnvValue } = await load('@temporalio/openai-agents/workflow');
+  const { serializeEnvValueReference } = await load('@openai/agents-core/sandbox');
+  const { cloneManifest, isEnvValueReference } = await loadOther('@openai/agents-core/sandbox');
+  const name = 'TEMPORAL_OPENAI_AGENTS_SMOKE_SANDBOX_ENV';
+  const sentinel = 'worker-only-value';
+  const input = {
+    manifest: {
+      version: 1,
+      root: '/workspace',
+      entries: {},
+      environment: { TEST_VALUE: serializeEnvValueReference(workerEnvValue(name)), PLAIN: { value: 'plain' } },
+      users: [],
+      groups: [],
+      extraPathGrants: [],
+      remoteMountCommandAllowlist: [],
+    },
+  };
+  const backend = {
+    async create({ manifest }) {
+      const copied = cloneManifest(manifest);
+      assert.ok(isEnvValueReference(copied.environment.TEST_VALUE));
+      const environment = await copied.resolveEnvironment();
+      assert.deepEqual(environment, { TEST_VALUE: sentinel, PLAIN: 'plain' });
+      return { state: { manifest: copied, environment } };
+    },
+  };
+  const activity = new MockActivityEnvironment({}, { logger: new DefaultLogger('ERROR') });
+  const runCreate = (resolvableWorkerEnvVars) => {
+    const plugin = new OpenAIAgentsPlugin({
+      ...createOptions(),
+      sandboxClientProviders: [new SandboxClientProvider('smoke', backend)],
+      resolvableWorkerEnvVars,
+    });
+    const { activities } = plugin.configureWorker({ taskQueue: 'smoke-sandbox-environment' });
+    return activity.run(activities['smoke-sandbox-client-create'], input);
+  };
+
+  const previous = process.env[name];
+  process.env[name] = sentinel;
+  try {
+    const { state } = await runCreate([name]);
+    assert.deepEqual(state.manifest.environment, input.manifest.environment);
+    assert.deepEqual(state.providerState.environment, { PLAIN: 'plain' });
+    await assert.rejects(runCreate([]), { type: 'WorkerEnvValueError', nonRetryable: true });
+  } finally {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  }
+}
+
 export async function verifyMixedFormat(load, loadOther, env, workerFormat) {
+  await verifySandboxEnvironment(load, loadOther);
   await verifyModelErrors(load, loadOther);
   await verifyActivityTracing(load, workerFormat);
 

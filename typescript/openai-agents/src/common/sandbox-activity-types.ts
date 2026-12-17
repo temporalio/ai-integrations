@@ -21,7 +21,7 @@ import type {
 } from '@openai/agents-core/sandbox';
 import { Manifest, isEnvValueReference, serializeEnvValueReference } from '@openai/agents-core/sandbox';
 import { ApplicationFailure } from '@temporalio/common';
-import { bindWorkerEnvVarReferences } from './worker-env-vars.js';
+import { bindWorkerEnvVarReferences, isWorkerEnvValue } from './worker-env-vars.js';
 
 /** The `ApplicationFailure` type of an operation on a sandbox whose Worker process is gone. */
 export const SANDBOX_LOST_FAILURE_TYPE = 'SandboxLost';
@@ -291,9 +291,10 @@ function decodeEntries(entries: Record<string, unknown>): Record<string, Entry> 
 export function encodeManifest(manifest: Manifest): EncodedManifest {
   const environment: Record<string, EncodedEnvValue | SerializedEnvValueReference> = {};
   for (const [key, env] of Object.entries(manifest.environment)) {
-    if (isEnvValueReference(env)) {
+    const workerReference = isWorkerEnvValue(env);
+    if (workerReference || isEnvValueReference(env)) {
       try {
-        environment[key] = serializeEnvValueReference(env);
+        environment[key] = workerReference ? env.toJSON() : serializeEnvValueReference(env);
       } catch (err) {
         // A bare throw on the Workflow thread retries the Workflow Task forever.
         throw ApplicationFailure.create({
