@@ -18,7 +18,7 @@ classifiers = [
 ]
 dependencies = [
   "temporalio>=1.36.0,<2",
-  "openai-codex>=0.161.0,<0.164.0",
+  "openai-codex>=0.161.0,<0.179.0",
   "pydantic>=2.12,<3",
 ]
 
