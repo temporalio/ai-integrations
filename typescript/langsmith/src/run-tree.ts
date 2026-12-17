@@ -84,10 +84,10 @@ export interface RunTreeOverrides {
   methods: Record<string, (original: RunTreeMember) => RunTreeMember>;
 }
 
-const runTreeOwners = (overrides: RunTreeOverrides) =>
+const runTreeOwners = (runTree: typeof RunTree, overrides: RunTreeOverrides) =>
   [
-    ['RunTree.', RunTree as unknown as Record<string, RunTreeMember>, overrides.statics],
-    ['RunTree.prototype.', RunTree.prototype as unknown as Record<string, RunTreeMember>, overrides.methods],
+    ['RunTree.', runTree as unknown as Record<string, RunTreeMember>, overrides.statics],
+    ['RunTree.prototype.', runTree.prototype as unknown as Record<string, RunTreeMember>, overrides.methods],
   ] as const;
 
 /**
@@ -95,9 +95,13 @@ const runTreeOwners = (overrides: RunTreeOverrides) =>
  * different LangSmith copy than the Worker, so both check.
  */
 export function requireRunTreeMembers(...overrides: RunTreeOverrides[]): void {
+  validateRunTreeMembers(RunTree, overrides);
+}
+
+function validateRunTreeMembers(runTree: typeof RunTree, overrides: RunTreeOverrides[]): void {
   const missing = new Set(
     overrides.flatMap((override) =>
-      runTreeOwners(override).flatMap(([label, owner, members]) =>
+      runTreeOwners(runTree, override).flatMap(([label, owner, members]) =>
         Object.keys(members)
           .filter((name) => typeof owner[name] !== 'function')
           .map((name) => `${label}${name}`)
@@ -110,11 +114,13 @@ export function requireRunTreeMembers(...overrides: RunTreeOverrides[]): void {
 }
 
 /** Replace the overridden RunTree members, or none if any is missing. */
-export function patchRunTree(overrides: RunTreeOverrides): void {
-  requireRunTreeMembers(overrides);
-  for (const [, owner, members] of runTreeOwners(overrides)) {
-    for (const [name, override] of Object.entries(members)) {
-      owner[name] = override(owner[name]!);
+export function patchRunTree(overrides: RunTreeOverrides, runTrees: readonly (typeof RunTree)[] = [RunTree]): void {
+  for (const runTree of runTrees) validateRunTreeMembers(runTree, [overrides]);
+  for (const runTree of runTrees) {
+    for (const [, owner, members] of runTreeOwners(runTree, overrides)) {
+      for (const [name, override] of Object.entries(members)) {
+        owner[name] = override(owner[name]!);
+      }
     }
   }
 }

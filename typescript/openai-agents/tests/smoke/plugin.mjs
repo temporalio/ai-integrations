@@ -77,7 +77,7 @@ async function verifyModelErrors(load, loadOther) {
 }
 
 async function verifyActivityTracing(load, workerFormat) {
-  const { dispatchTrace, getGlobalTraceProvider } = await load('@openai/agents-core');
+  const { dispatchTrace, generateSpanId, generateTraceId, getGlobalTraceProvider } = await load('@openai/agents-core');
   const { createTracerProvider } = await load('@temporalio/openai-agents/otel');
   const exporter = new InMemorySpanExporter();
   const provider = createTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
@@ -87,7 +87,27 @@ async function verifyActivityTracing(load, workerFormat) {
     agents.setDisabled(false);
     const name = `mixed-loader-${workerFormat}`;
     await dispatchTrace(agents.createTrace({ name }));
-    assert.deepEqual(exporter.getFinishedSpans().map((span) => span.name), [name]);
+    const { OpenAIAgentsPlugin } = await load('@temporalio/openai-agents');
+    const { sinks } = new OpenAIAgentsPlugin(createOptions()).configureWorker({ taskQueue: 'smoke-tracing' });
+    const dispatch = sinks.__temporal_openai_agents_tracing.dispatch.fn;
+    for (const forwardToOtel of [false, true]) {
+      const trace = { type: 'trace', traceId: generateTraceId(), name: `workflow-${forwardToOtel}`, groupId: null };
+      const span = {
+        type: 'trace.span',
+        spanId: generateSpanId(),
+        traceId: trace.traceId,
+        parentId: null,
+        spanData: { type: 'custom', name: `child-${forwardToOtel}`, data: {} },
+        startedAt: '2026-01-01T00:00:00Z',
+        endedAt: '2026-01-01T00:00:01Z',
+        error: null,
+      };
+      await dispatch({}, { kind: 'trace_start', trace, forwardToOtel });
+      await dispatch({}, { kind: 'span_started', span, forwardToOtel });
+      await dispatch({}, { kind: 'span_complete', span, forwardToOtel });
+      await dispatch({}, { kind: 'trace_end', trace, forwardToOtel });
+    }
+    assert.deepEqual(exporter.getFinishedSpans().map((span) => span.name), [name, 'child-true', 'workflow-true']);
   } finally {
     trace.disable();
     await provider.shutdown();
@@ -99,11 +119,32 @@ export async function verifyMixedFormat(load, loadOther, env, workerFormat) {
   await verifyActivityTracing(load, workerFormat);
 
   const { OpenAIAgentsPlugin, SandboxClientProvider } = await load('@temporalio/openai-agents');
-  const { OpenAIAgentsPlugin: ConnectionPlugin, OnHostSandboxClientProvider } =
-    await loadOther('@temporalio/openai-agents');
+  const {
+    OpenAIAgentsPlugin: ConnectionPlugin,
+    OnHostSandboxClientProvider,
+    StatefulMCPServerProvider,
+    StatelessMCPServerProvider,
+  } = await loadOther('@temporalio/openai-agents');
   const { UserError } = await loadOther('@openai/agents-core');
   const { Manifest, SandboxError } = await loadOther('@openai/agents-core/sandbox');
   const options = createOptions();
+
+  const serverFactory = () => { throw new Error('Registration does not call the server factory'); };
+  const mcp = new OpenAIAgentsPlugin({
+    ...options,
+    mcpServerProviders: [
+      new StatefulMCPServerProvider('smoke', serverFactory, env.nativeConnection),
+      new StatelessMCPServerProvider('smoke', serverFactory),
+    ],
+  });
+  const activityName = 'smoke-stateful-server-session';
+  const { activities } = mcp.configureWorker({ taskQueue: 'smoke-mcp' });
+  assert.equal(typeof activities[activityName], 'function');
+  assert.equal(typeof activities['smoke-stateless-list-tools'], 'function');
+  assert.throws(() => mcp.configureWorker({
+    taskQueue: 'smoke-mcp',
+    activities: { [activityName]: async () => {} },
+  }), /OpenAIAgentsPlugin provider 'smoke' would replace/);
 
   const errors = [
     [new UserError('invalid sandbox options'), 'UserError'],
