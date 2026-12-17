@@ -61,6 +61,16 @@ def request(cli: LocalCli, script: str) -> ConnectActivityInput:
     return ConnectActivityInput([], {}, cli_path=str(cli.cli_path))
 
 
+async def exited(cli: LocalCli, script: str) -> TemporalTransportActivities:
+    """Connection ``a``, whose CLI ran ``script`` and has exited."""
+    run = ActivityEnvironment().run
+    connection = activities()
+    await run(connection.reserve_private_task_queue, "a")
+    await run(connection.connect, "a", request(cli, script))
+    await until(lambda: cli.cli_pids() and not cli.running())
+    return connection
+
+
 async def test_a_reservation_returns_the_private_task_queue_up_to_the_limit() -> None:
     run = ActivityEnvironment().run
     reserving = activities()
@@ -204,10 +214,7 @@ async def test_a_write_that_sees_claude_code_fail_on_its_own_is_not_retried(
 ) -> None:
     """Claude Code's own exit isn't retried, even when the write sees it before the read does."""
     run = ActivityEnvironment().run
-    connection = activities()
-    await run(connection.reserve_private_task_queue, "a")
-    await run(connection.connect, "a", request(cli, "exit 1"))
-    await until(lambda: cli.cli_pids() and not cli.running())
+    connection = await exited(cli, "exit 1")
 
     with pytest.raises(ApplicationError) as raised:
         await run(connection.write, "a", WriteActivityInput('{"n": 1}\n'))
@@ -221,10 +228,7 @@ async def test_a_write_that_sees_claude_code_killed_can_be_retried(
     cli: LocalCli,
 ) -> None:
     run = ActivityEnvironment().run
-    connection = activities()
-    await run(connection.reserve_private_task_queue, "a")
-    await run(connection.connect, "a", request(cli, "kill -KILL $$"))
-    await until(lambda: cli.cli_pids() and not cli.running())
+    connection = await exited(cli, "kill -KILL $$")
 
     with pytest.raises(CLIConnectionError):
         await run(connection.write, "a", WriteActivityInput('{"n": 1}\n'))
@@ -236,10 +240,7 @@ async def test_a_write_that_sees_claude_code_fail_on_windows_can_be_retried(
     """On Windows a kill exits with 1 too, so no exit code says Claude Code failed on its own."""
     monkeypatch.setattr(_activities, "sys", SimpleNamespace(platform="win32"))
     run = ActivityEnvironment().run
-    connection = activities()
-    await run(connection.reserve_private_task_queue, "a")
-    await run(connection.connect, "a", request(cli, "exit 1"))
-    await until(lambda: cli.cli_pids() and not cli.running())
+    connection = await exited(cli, "exit 1")
 
     with pytest.raises(CLIConnectionError):
         await run(connection.write, "a", WriteActivityInput('{"n": 1}\n'))
