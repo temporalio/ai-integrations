@@ -10,7 +10,8 @@ import type {
 import { optionalTsToMs } from '@temporalio/common/lib/time';
 import { temporal } from '@temporalio/proto';
 import { helpers } from '@temporalio/test-helpers';
-import { AiSdkPlugin } from '..';
+import { MockActivityEnvironment } from '@temporalio/testing';
+import { AiSdkPlugin, createActivities } from '..';
 import { makeAiSdkTestFunction } from './helpers/ai-sdk';
 import { createFinishReason, createUsage, embeddingResponse, textResponse } from './stubs/ai-sdk';
 import { slowModelWorkflow } from './workflows/ai-sdk';
@@ -103,3 +104,23 @@ for (const [call, expected] of [
     });
   });
 }
+
+test('Model activity heartbeats every heartbeatInterval, independent of the timeout', async (t) => {
+  type Activity = (args: unknown) => Promise<unknown>;
+  const prompt = [{ role: 'user' as const, content: [{ type: 'text' as const, text: 'test' }] }];
+  const countHeartbeats = async (heartbeatInterval?: number): Promise<number> => {
+    const activities = createActivities(new SlowTestProvider(), undefined, { heartbeatInterval }) as Record<
+      string,
+      Activity
+    >;
+    const env = new MockActivityEnvironment({ heartbeatTimeoutMs: 10_000 });
+    let heartbeats = 0;
+    env.on('heartbeat', () => heartbeats++);
+    await env.run(activities.invokeModel!, { modelId: 'slow-model', options: { prompt } });
+    return heartbeats;
+  };
+
+  // The call takes 2 seconds: half the 10-second timeout sends none, a 200 ms interval about ten.
+  t.is(await countHeartbeats(), 0);
+  t.true((await countHeartbeats(200)) >= 5);
+});

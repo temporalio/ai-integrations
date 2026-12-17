@@ -30,6 +30,12 @@ export interface AiSdkPluginOptions {
   mcpConnectionIdleTimeout?: Duration;
 
   /**
+   * How often the model and embedding Activities heartbeat while they call the model. See
+   * {@link CreateActivitiesOptions.heartbeatInterval}.
+   */
+  heartbeatInterval?: Duration;
+
+  /**
    * Downloads a prompt file or image URL that the model does not support, before the
    * model activity calls the model. Defaults to `createDownload()` from `ai`.
    */
@@ -63,6 +69,7 @@ export class AiSdkPlugin extends SimplePlugin {
     const mcpServerNames = Object.keys(options.mcpClientFactories ?? {});
     const activities = createActivities(options.modelProvider, options.mcpClientFactories, {
       mcpConnectionIdleTimeout: options.mcpConnectionIdleTimeout,
+      heartbeatInterval: options.heartbeatInterval,
       download: options.download,
     });
     super({

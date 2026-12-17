@@ -111,6 +111,18 @@ heartbeat. Set `heartbeatTimeout: 0` to turn heartbeats off. Then a lost Worker
 is noticed only at `startToCloseTimeout`, and a cancellation request does not
 reach the Activity.
 
+Since the interval follows the timeout, one value sets both how fast a
+cancellation reaches the call and how long a stall the Activity survives before
+it is retried. For an interactive app with a Stop button, set the plugin's
+`heartbeatInterval` to heartbeat more often and keep the timeout:
+
+```ts
+new AiSdkPlugin({ modelProvider, heartbeatInterval: '1 second' });
+```
+
+The Worker sends heartbeats at most every `maxHeartbeatThrottleInterval`, which
+defaults to 80% of the timeout, so set it to the same interval.
+
 Workers on 1.0.0 don't heartbeat on a timer. While both versions run, a call
 that this version schedules and a 1.0.0 Worker runs fails after 10 seconds
 without a heartbeat, and so does each retry.

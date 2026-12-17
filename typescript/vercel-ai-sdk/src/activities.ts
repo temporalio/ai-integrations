@@ -29,12 +29,13 @@ const encoder = new TextEncoder();
 
 // A slow provider call must not look like a lost Worker, and a cancellation request
 // reaches the Activity only through heartbeats. This timer sends the only heartbeats, the
-// first one half the timeout in, so a shorter call sends none.
-function heartbeatUntilDisposed(): Disposable {
+// first one an interval in (half the timeout by default), so a shorter call sends none.
+function heartbeatUntilDisposed(heartbeatInterval: Duration | undefined): Disposable {
   const ctx = Context.current();
   const timeoutMs = ctx.info.heartbeatTimeoutMs;
   if (!timeoutMs) return { [Symbol.dispose]: () => {} };
-  const timer = setInterval(() => ctx.heartbeat(), timeoutMs / 2);
+  const intervalMs = msOptionalToNumber(heartbeatInterval) ?? timeoutMs / 2;
+  const timer = setInterval(() => ctx.heartbeat(), intervalMs);
   timer.unref();
   return { [Symbol.dispose]: () => clearInterval(timer) };
 }
@@ -133,6 +134,15 @@ export interface CallToolArgs {
  * Options controlling MCP connection reuse for {@link createActivities}.
  */
 export interface CreateActivitiesOptions {
+  /**
+   * How often the model and embedding Activities heartbeat while they call the model. A
+   * cancellation request reaches an Activity only with a heartbeat, so this bounds how long
+   * a cancellation takes to stop the call, separately from the `heartbeatTimeout` that
+   * notices a lost Worker. Accepts a millisecond number or a duration string. Defaults to
+   * half the Activity's heartbeat timeout. Has no effect when the heartbeat timeout is 0.
+   */
+  heartbeatInterval?: Duration;
+
   /**
    * How long an idle MCP client connection is kept open (and reused across
    * `listTools`/`callTool` activity invocations) before it's closed. The timer
@@ -321,7 +331,7 @@ export function createActivities(
   const download = options?.download ?? createDownload();
   let activities = {
     async invokeModel(args: InvokeModelArgs): Promise<InvokeModelResult> {
-      using _heartbeat = heartbeatUntilDisposed();
+      using _heartbeat = heartbeatUntilDisposed(options?.heartbeatInterval);
       const model = provider.languageModel(args.modelId);
       await prepareFileUrls(args.options, model, download);
       const result = await callProvider(() =>
@@ -346,7 +356,7 @@ export function createActivities(
      */
     async invokeModelStreaming(args: InvokeModelStreamingArgs): Promise<InvokeModelResult> {
       // Declared first so it is disposed last, after the stream flush.
-      using _heartbeat = heartbeatUntilDisposed();
+      using _heartbeat = heartbeatUntilDisposed(options?.heartbeatInterval);
       await using stream = WorkflowStreamClient.fromWithinActivity({
         batchInterval: args.streamingBatchInterval ?? '100 milliseconds',
       });
@@ -504,7 +514,7 @@ export function createActivities(
     },
 
     async invokeEmbeddingModel(args: InvokeEmbeddingModelArgs): Promise<InvokeEmbeddingModelResult> {
-      using _heartbeat = heartbeatUntilDisposed();
+      using _heartbeat = heartbeatUntilDisposed(options?.heartbeatInterval);
       const model = provider.embeddingModel(args.modelId);
       const result = await callProvider(() =>
         model.doEmbed({
