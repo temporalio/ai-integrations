@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import create_autospec
 
 import pytest
-from claude_agent_sdk import CLIConnectionError, CLINotFoundError
+from claude_agent_sdk import CLIConnectionError, CLINotFoundError, ProcessError
 
 from temporalio.claude_agent_sdk import (
     ConnectActivityInput,
     ConnectionHooks,
+    Output,
     SubprocessConnector,
+    _activities,
 )
 from temporalio.claude_agent_sdk._activities import TemporalTransportActivities
 from temporalio.claude_agent_sdk._types import ReadActivityInput, WriteActivityInput
@@ -39,13 +43,15 @@ def cli(tmp_path: Path) -> LocalCli:
 
 
 def activities(
-    connector: Any = None, max_connections: int = 1
+    connector: Any = None,
+    max_connections: int = 1,
+    hooks: type[ConnectionHooks] = ConnectionHooks,
 ) -> TemporalTransportActivities:
     return TemporalTransportActivities(
         connector or SubprocessConnector(),
         PRIVATE_QUEUE,
         max_connections,
-        ConnectionHooks,
+        hooks,
     )
 
 
@@ -222,3 +228,90 @@ async def test_a_write_that_sees_claude_code_killed_can_be_retried(
 
     with pytest.raises(CLIConnectionError):
         await run(connection.write, "a", WriteActivityInput('{"n": 1}\n'))
+
+
+async def test_a_write_that_sees_claude_code_fail_on_windows_can_be_retried(
+    cli: LocalCli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On Windows a kill exits with 1 too, so no exit code says Claude Code failed on its own."""
+    monkeypatch.setattr(_activities, "sys", SimpleNamespace(platform="win32"))
+    run = ActivityEnvironment().run
+    connection = activities()
+    await run(connection.reserve_private_task_queue, "a")
+    await run(connection.connect, "a", request(cli, "exit 1"))
+    await until(lambda: cli.cli_pids() and not cli.running())
+
+    with pytest.raises(CLIConnectionError):
+        await run(connection.write, "a", WriteActivityInput('{"n": 1}\n'))
+
+
+async def test_a_write_to_a_closed_stdin_does_not_wait_for_claude_code_to_exit(
+    cli: LocalCli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_activities, "_EXIT_WAIT_SECONDS", 0.2)
+    run = ActivityEnvironment().run
+    connection = activities()
+    await run(connection.reserve_private_task_queue, "a")
+    closed = cli.root / "closed"
+    await run(
+        connection.connect,
+        "a",
+        request(cli, f'exec 0<&-; touch "{closed}"; exec sleep 30'),
+    )
+    await until(closed.exists)
+
+    started = time.monotonic()
+    with pytest.raises(CLIConnectionError):
+        await run(connection.write, "a", WriteActivityInput('{"n": 1}\n'))
+
+    assert time.monotonic() - started < 5
+    assert cli.running() != []
+    await run(connection.close, "a")
+
+
+async def test_a_failed_write_on_another_transport_keeps_its_error() -> None:
+    """A custom transport's private fields aren't read for an exit code."""
+
+    class Popen:
+        def wait(self) -> int:
+            return 1
+
+    class BrokenTransport:
+        _process = Popen()
+
+        async def write(self, data: str) -> None:  # pyright: ignore[reportUnusedParameter]
+            raise CLIConnectionError("stdin closed")
+
+    class Connector:
+        async def connect(self, request: ConnectActivityInput) -> Any:  # pyright: ignore[reportUnusedParameter]
+            return BrokenTransport()
+
+    run = ActivityEnvironment().run
+    connection = activities(Connector())
+    await run(connection.reserve_private_task_queue, "a")
+    await run(connection.connect, "a", ConnectActivityInput([], {}, cli_path="claude"))
+
+    with pytest.raises(CLIConnectionError, match="stdin closed"):
+        await run(connection.write, "a", WriteActivityInput('{"n": 1}\n'))
+
+
+async def test_a_process_error_from_a_hook_can_be_retried(cli: LocalCli) -> None:
+    """Only the transport's ProcessError says how Claude Code exited, not one a hook raises."""
+
+    class FailingHooks(ConnectionHooks):
+        async def on_message(self, message: Output, query_context: Any) -> None:  # pyright: ignore[reportUnusedParameter]
+            raise ProcessError("another Claude Code failed", exit_code=1)
+
+    run = ActivityEnvironment(client=create_autospec(Client, instance=True)).run
+    connection = activities(hooks=FailingHooks)
+    await run(connection.reserve_private_task_queue, "a")
+    await run(
+        connection.connect,
+        "a",
+        request(cli, """echo '{"type": "system"}'; exec cat > /dev/null"""),
+    )
+
+    with pytest.raises(ProcessError):
+        await run(connection.read, "a", ReadActivityInput("read"))
+
+    await run(connection.close, "a")
