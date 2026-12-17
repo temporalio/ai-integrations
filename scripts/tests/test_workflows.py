@@ -135,17 +135,22 @@ def test_tooling_installs_pnpm_for_cooldown_regressions() -> None:
     assert steps.index(setup) < steps.index(tests)
 
 
-def test_typescript_checks_tarball_after_testing() -> None:
+def test_typescript_checks_tarball_on_both_ubuntu_versions() -> None:
     workflow = yaml.safe_load((REPO / ".github/workflows/_typescript-plugin.yml").read_text())
     steps = workflow["jobs"]["test"]["steps"]
     setup_node = next(step for step in steps if step.get("uses", "").startswith("actions/setup-node@"))
     assert setup_node["with"]["check-latest"] is True
     test = next(step for step in steps if step.get("name") == "Lint and test")
     build = next(step for step in steps if step.get("name") == "Build and verify npm package")
-    assert steps.index(test) < steps.index(build)
+    smoke = next(step for step in steps if step.get("name") == "Smoke-test npm tarball")
+    upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
+    assert steps.index(test) < steps.index(build) < steps.index(smoke) < steps.index(upload)
     assert "make lint && make test" in test["run"]
     assert "check_npm_package.py" in build["run"]
-    assert build["if"] == "matrix.dist"
+    assert build["if"] == "matrix.os == 'ubuntu-latest'"
+    assert "smoke.mjs" in smoke["run"]
+    assert smoke["if"] == "matrix.os == 'ubuntu-latest' && (inputs.deps == 'latest' || inputs.version != '')"
+    assert upload["if"] == "matrix.dist && inputs.artifact-name != ''"
     sync = next(step for step in steps if step.get("name") == "Sync dependencies")
     assert "make sync-latest" in sync["run"] and "make sync" in sync["run"]
 
@@ -234,8 +239,9 @@ def test_artifact_smoke_runs_on_latest_and_release_builds(language: str, verify_
     smoke, = (step for step in steps if smoke_command in step.get("run", ""))
     upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@")
                   and "/dist" in step.get("with", {}).get("path", ""))
-    assert verify["if"] == "matrix.dist"
-    assert smoke["if"] == "matrix.dist && (inputs.deps == 'latest' || inputs.version != '')"
+    build_cell = "matrix.os == 'ubuntu-latest'" if language == "typescript" else "matrix.dist"
+    assert verify["if"] == build_cell
+    assert smoke["if"] == f"{build_cell} && (inputs.deps == 'latest' || inputs.version != '')"
     assert steps.index(verify) < steps.index(smoke) < steps.index(upload)
 
 
