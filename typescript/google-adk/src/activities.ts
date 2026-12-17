@@ -11,6 +11,7 @@
  * surface, which does not.
  */
 
+import type { BaseLlm, BaseToolset, Context as AdkToolContext, LlmRequest, LlmResponse } from '@google/adk';
 import type { FunctionDeclaration } from '@google/genai';
 import {
   LLMRegistry,
@@ -19,11 +20,6 @@ import {
   alternateMcpToolset,
   isBaseToolset,
   version as adkVersion,
-  type BaseLlm,
-  type BaseToolset,
-  type Context as AdkToolContext,
-  type LlmRequest,
-  type LlmResponse,
 } from '#google-adk-runtime';
 import type { Duration } from '@temporalio/common';
 import { ApplicationFailure, CancelledFailure } from '@temporalio/common';

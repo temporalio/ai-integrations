@@ -16,13 +16,16 @@
  * imports.
  */
 
-import { BaseLlm, LLMRegistry, type BaseLlmConnection, type LlmRequest, type LlmResponse } from '#google-adk-runtime';
+import type { BaseLlm, BaseLlmConnection, LlmRequest, LlmResponse } from '@google/adk';
+import { BaseLlm as RuntimeBaseLlm, LLMRegistry } from '#google-adk-runtime';
 import { ApplicationFailure, type Duration } from '@temporalio/common';
 import { type ActivityOptions, inWorkflowContext, proxyActivities } from '@temporalio/workflow';
 
 import { underAbortSignal } from './abort.js';
 import { recordAbsorbedFailure, recordModelSuccess, startModelCall } from './absorbed-failure.js';
 import { STREAMING_TOPIC_REQUIRED_FAILURE_TYPE, UNSUPPORTED_FAILURE_TYPE } from './error-types.js';
+
+const ModelBase: typeof BaseLlm = RuntimeBaseLlm;
 
 export interface TemporalModelOptions {
   /**
@@ -119,7 +122,7 @@ const ADK_AGENT_NAME_LABEL = 'adk_agent_name';
  * Workflow becomes a retryable, observable Activity, while the surrounding
  * ADK agent loop replays deterministically.
  */
-export class TemporalModel extends BaseLlm {
+export class TemporalModel extends ModelBase {
   private readonly options: TemporalModelOptions;
 
   /**
