@@ -2,6 +2,7 @@ import { registerHooks } from 'node:module';
 // Supply ADK's UUID import when an ESM consumer also loads a CommonJS helper.
 import './adk-uuid-resolution.cjs';
 import { requireFromPlugin } from './node-require.cjs';
+import type { AlternateAdk } from './load-esm-adk.mjs';
 
 async function loadAdk(): Promise<typeof import('@google/adk')> {
   const adkRoot = new URL('.', import.meta.resolve('@google/adk/package.json')).href;
@@ -40,6 +41,7 @@ export const {
   BaseNode,
   BaseTool,
   BaseToolset,
+  ChromeBuiltInLlm,
   FunctionNode,
   FunctionTool,
   Gemini,
@@ -59,8 +61,8 @@ export const {
   version,
 } = await loadAdk();
 
-export function loadAlternateAdk(): Pick<typeof import('@google/adk'), 'LLMRegistry' | 'MCPToolset'> {
-  return requireFromPlugin('./adk-runtime.cjs') as typeof import('@google/adk');
+export function loadAlternateAdk(): AlternateAdk {
+  return requireFromPlugin('./adk-runtime.cjs') as AlternateAdk;
 }
 
 export type BaseLlm = import('@google/adk').BaseLlm;

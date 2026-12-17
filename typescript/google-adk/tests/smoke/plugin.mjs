@@ -65,9 +65,27 @@ export async function verifyMixedFormat(load, loadOther, _env, workerFormat) {
   const sharedName = `smoke-${workerFormat}-both-registries`;
   await registerModel(loadOther, [alternateModel, sharedName], 'other registry');
   await registerModel(load, [sharedName], 'worker registry');
-  for (const [model, reply] of [[alternateModel, 'other registry'], [sharedName, 'worker registry']]) {
-    const responses = await new MockActivityEnvironment().run(invokeModel, { model, request: { contents: [] } });
-    assert.equal(responses[0]?.content?.parts[0]?.text, reply);
+  const replyFor = async (model) => {
+    const [response] = await new MockActivityEnvironment().run(invokeModel, { model, request: { contents: [] } });
+    return response?.content?.parts[0]?.text;
+  };
+  assert.equal(await replyFor(alternateModel), 'other registry');
+  assert.equal(await replyFor(sharedName), 'worker registry');
+
+  // Use a different built-in in each direction because ADK caches resolved names.
+  const builtIn = workerFormat === 'esm' ? 'Gemini' : 'ApigeeLlm';
+  const builtInModel = workerFormat === 'esm' ? 'gemini-2.5-flash' : 'apigee/gemini-2.5-flash';
+  const WorkerBuiltIn = (await load('@google/adk'))[builtIn];
+  const OtherBuiltIn = (await loadOther('@google/adk'))[builtIn];
+  const stockGenerate = WorkerBuiltIn.prototype.generateContentAsync;
+  WorkerBuiltIn.prototype.generateContentAsync = async function* () {
+    throw new Error('Smoke test reached the stock model');
+  };
+  try {
+    await registerModel(loadOther, OtherBuiltIn.supportedModels, 'built-in override from other registry');
+    assert.equal(await replyFor(builtInModel), 'built-in override from other registry');
+  } finally {
+    WorkerBuiltIn.prototype.generateContentAsync = stockGenerate;
   }
 
   const { MCPToolset } = await loadOther('@google/adk');

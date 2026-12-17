@@ -229,7 +229,7 @@ const report = {};
 try {
   const loaded = await import(entry);
   report.exports = Object.keys(loaded).sort();
-  const { BaseLlm, LlmAgent, LLMRegistry } = await import('@google/adk');
+  const { BaseLlm, Gemini, LlmAgent, LLMRegistry } = await import('@google/adk');
   report.adkLoaded = typeof LlmAgent === 'function';
   if (loaded.TemporalModel) {
     report.nativeModel = new loaded.TemporalModel('strict-layout-model') instanceof BaseLlm;
@@ -255,15 +255,28 @@ try {
       return responses[0]?.content?.parts?.[0]?.text;
     };
     report.modelReply = await invokeModel('strict-layout-model');
-    const { BaseLlm: CommonJsBaseLlm, LLMRegistry: commonJsRegistry } = createRequire(import.meta.url)('@google/adk');
+    const { BaseLlm: CommonJsBaseLlm, Gemini: CommonJsGemini, LLMRegistry: commonJsRegistry } =
+      createRequire(import.meta.url)('@google/adk');
+    // Construct both stock model classes without reaching a provider. Use a
+    // different name for the override because ADK caches resolved model names.
+    process.env.GOOGLE_GENAI_API_KEY = 'strict-layout-test';
+    Gemini.prototype.generateContentAsync = async function* () {
+      yield { content: { role: 'model', parts: [{ text: 'native built-in' }] } };
+    };
+    CommonJsGemini.prototype.generateContentAsync = async function* () {
+      yield { content: { role: 'model', parts: [{ text: 'commonjs built-in' }] } };
+    };
+    report.builtInReply = await invokeModel('gemini-2.5-pro');
+
     class CommonJsModel extends CommonJsBaseLlm {
-      static supportedModels = ['strict-layout-commonjs-model'];
+      static supportedModels = ['strict-layout-commonjs-model', ...CommonJsGemini.supportedModels];
       async *generateContentAsync() {
         yield { content: { role: 'model', parts: [{ text: 'commonjs registry' }] } };
       }
     }
     commonJsRegistry.register(CommonJsModel);
     report.commonJsModelReply = await invokeModel('strict-layout-commonjs-model');
+    report.builtInOverrideReply = await invokeModel('gemini-2.5-flash');
   }
 } catch (err) {
   report.error = { code: err.code, message: err.message };
@@ -280,6 +293,8 @@ interface ProbeReport {
   nativeModel?: boolean;
   modelReply?: string;
   commonJsModelReply?: string;
+  builtInReply?: string;
+  builtInOverrideReply?: string;
   error?: { code?: string; message: string };
 }
 
@@ -392,6 +407,8 @@ for (const [label, entry, exported] of [
     if (label === 'Main') {
       t.is(report.modelReply, 'native registry');
       t.is(report.commonJsModelReply, 'commonjs registry');
+      t.is(report.builtInReply, 'native built-in');
+      t.is(report.builtInOverrideReply, 'commonjs registry');
     } else {
       t.true(report.nativeModel);
     }
