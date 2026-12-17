@@ -223,6 +223,7 @@ writeFileSync(output, JSON.stringify(report));
  */
 const ESM_PROBE_SOURCE = `
 import { writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 const [entry, output] = process.argv.slice(2);
 const report = {};
 try {
@@ -246,11 +247,23 @@ try {
     LLMRegistry.register(RegisteredModel);
     const { MockActivityEnvironment } = await import('@temporalio/testing');
     const { activities } = new loaded.GoogleAdkPlugin().configureWorker({ taskQueue: 'test' });
-    const responses = await new MockActivityEnvironment().run(activities['adk-invokeModel'], {
-      model: 'strict-layout-model',
-      request: { contents: [] },
-    });
-    report.modelReply = responses[0]?.content?.parts?.[0]?.text;
+    const invokeModel = async (model) => {
+      const responses = await new MockActivityEnvironment().run(activities['adk-invokeModel'], {
+        model,
+        request: { contents: [] },
+      });
+      return responses[0]?.content?.parts?.[0]?.text;
+    };
+    report.modelReply = await invokeModel('strict-layout-model');
+    const { BaseLlm: CommonJsBaseLlm, LLMRegistry: commonJsRegistry } = createRequire(import.meta.url)('@google/adk');
+    class CommonJsModel extends CommonJsBaseLlm {
+      static supportedModels = ['strict-layout-commonjs-model'];
+      async *generateContentAsync() {
+        yield { content: { role: 'model', parts: [{ text: 'commonjs registry' }] } };
+      }
+    }
+    commonJsRegistry.register(CommonJsModel);
+    report.commonJsModelReply = await invokeModel('strict-layout-commonjs-model');
   }
 } catch (err) {
   report.error = { code: err.code, message: err.message };
@@ -266,6 +279,7 @@ interface ProbeReport {
   aliases?: Record<string, string>;
   nativeModel?: boolean;
   modelReply?: string;
+  commonJsModelReply?: string;
   error?: { code?: string; message: string };
 }
 
@@ -377,6 +391,7 @@ for (const [label, entry, exported] of [
     t.true(report.adkLoaded);
     if (label === 'Main') {
       t.is(report.modelReply, 'native registry');
+      t.is(report.commonJsModelReply, 'commonjs registry');
     } else {
       t.true(report.nativeModel);
     }

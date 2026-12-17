@@ -626,8 +626,9 @@ function addSandboxCompat(
 export interface GoogleAdkPluginOptions {
   /**
    * Reconstructs a `BaseLlm` from a model name inside the model Activities.
-   * Defaults to the ADK `LLMRegistry`. Use this to inject API keys, point at a
-   * proxy, or supply a test double.
+   * Defaults to the ADK `LLMRegistry` for the Worker's module format, then checks
+   * the other registry for names missing from the first. Use a model provider to
+   * inject API keys, point at a proxy, or supply a test double.
    */
   modelProvider?: (model: string) => BaseLlm;
   /**
@@ -707,8 +708,8 @@ export class GoogleAdkPlugin extends SimplePlugin {
   override configureWorker(options: WorkerOptions): WorkerOptions {
     const kept = equivalentActivities('GoogleAdkPlugin', options.activities, this.options.activities as object);
     const configured = super.configureWorker(options);
-    // The Worker plugin is applied first. Its default Activities must keep
-    // using the ADK registry of the Worker's module format.
+    // The Worker plugin is applied first. Its default Activities give
+    // precedence to the ADK registry of the Worker's module format.
     return { ...configured, activities: { ...configured.activities, ...kept } };
   }
 

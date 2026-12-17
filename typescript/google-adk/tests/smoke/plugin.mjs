@@ -11,17 +11,21 @@ export function createOptions() {
 export async function createPlugin(load, options) {
   const { GoogleAdkPlugin } = await load('@temporalio/google-adk');
   if (options) return new GoogleAdkPlugin(options);
+  await registerModel(load, ['smoke-model'], 'smoke reply');
+  return new GoogleAdkPlugin();
+}
+
+async function registerModel(load, modelNames, reply) {
   const { LLMRegistry } = await load('@google/adk');
   const { FakeLlm } = await load('@temporalio/google-adk/testing');
   class SmokeModel extends FakeLlm {
-    static supportedModels = ['smoke-model'];
+    static supportedModels = modelNames;
 
     constructor({ model }) {
-      super({ model, responses: [{ content: { role: 'model', parts: [{ text: 'smoke reply' }] } }] });
+      super({ model, responses: [{ content: { role: 'model', parts: [{ text: reply }] } }] });
     }
   }
   LLMRegistry.register(SmokeModel);
-  return new GoogleAdkPlugin();
 }
 
 function verifyLegacyDeclarations(require) {
@@ -54,7 +58,17 @@ export async function verifyMixedFormat(load, loadOther, _env, workerFormat) {
   const { GoogleAdkPlugin: ConnectionPlugin } = await loadOther('@temporalio/google-adk');
   const worker = new GoogleAdkPlugin().configureWorker({ taskQueue: 'smoke-adk' });
   const configured = new ConnectionPlugin().configureWorker(worker);
-  assert.equal(configured.activities['adk-invokeModel'], worker.activities['adk-invokeModel']);
+  const invokeModel = configured.activities['adk-invokeModel'];
+  assert.equal(invokeModel, worker.activities['adk-invokeModel']);
+
+  const alternateModel = `smoke-${workerFormat}-alternate`;
+  const sharedName = `smoke-${workerFormat}-both-registries`;
+  await registerModel(loadOther, [alternateModel, sharedName], 'other registry');
+  await registerModel(load, [sharedName], 'worker registry');
+  for (const [model, reply] of [[alternateModel, 'other registry'], [sharedName, 'worker registry']]) {
+    const responses = await new MockActivityEnvironment().run(invokeModel, { model, request: { contents: [] } });
+    assert.equal(responses[0]?.content?.parts[0]?.text, reply);
+  }
 
   const { MCPToolset } = await loadOther('@google/adk');
 
