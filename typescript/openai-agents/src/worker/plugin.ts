@@ -15,7 +15,7 @@ import type { HostedToolCredentialsResolver } from './hosted-tool-credentials.js
 import type { StatelessMCPServerProvider } from './mcp-provider.js';
 import { isOnHostSandboxClientProvider, type OnHostSandboxClientProvider } from './on-host-sandbox-provider.js';
 import type { ActivityFunction, SandboxProviderBase } from './sandbox-provider.js';
-import { StatefulMCPServerProvider } from './stateful-mcp-provider.js';
+import { isStatefulMCPServerProvider, type StatefulMCPServerProvider } from './stateful-mcp-provider.js';
 import {
   OpenAIAgentsTraceActivityInboundInterceptor,
   OpenAIAgentsTraceNexusInboundInterceptor,
@@ -81,6 +81,7 @@ function sameSources(a: object, b: object): boolean {
 const ON_HOST_WORKER_OPTIONS = Symbol.for('@temporalio/openai-agents.onHostWorkerOptions');
 
 // The plugin uses the same provider methods in both builds. Their classes have different private declarations.
+type WorkerMCPServerProvider = Pick<MCPServerProvider, 'name' | '_getActivities'>;
 type WorkerSandboxClientProvider = Pick<
   SandboxProviderBase,
   'name' | '_getActivities' | '_setResolvableWorkerEnvVars' | '_addTemporalSpans'
@@ -126,7 +127,7 @@ export interface OpenAIAgentsPluginOptions {
   /** Model provider used to resolve model names to Model instances. */
   modelProvider: ModelProvider;
   /** MCP server providers whose Activities will be auto-registered. */
-  mcpServerProviders?: MCPServerProvider[];
+  mcpServerProviders?: WorkerMCPServerProvider[];
   /**
    * Sandbox client providers whose Activities will be auto-registered.
    * Reference them from Workflows via `temporalSandboxClient(name)`.
@@ -221,7 +222,7 @@ export class OpenAIAgentsPlugin extends SimplePlugin {
       provider._addTemporalSpans = interceptorOpts?.addTemporalSpans === true;
     }
 
-    const providers: Array<{ name: string; _getActivities(): Record<string, (...args: any[]) => Promise<any>> }> = [
+    const providers: WorkerMCPServerProvider[] = [
       ...(options.mcpServerProviders ?? []),
       ...(options.sandboxClientProviders ?? []),
     ];
@@ -237,7 +238,7 @@ export class OpenAIAgentsPlugin extends SimplePlugin {
       seenNames.add(provider.name);
       // A stateful MCP server provider adds a suffix to the name the caller passed.
       const shownName =
-        provider instanceof StatefulMCPServerProvider ? provider.name.slice(0, -MCP_STATEFUL_SUFFIX.length) : provider.name;
+        isStatefulMCPServerProvider(provider) ? provider.name.slice(0, -MCP_STATEFUL_SUFFIX.length) : provider.name;
       const providerActivities = provider._getActivities();
       for (const [name, fn] of Object.entries(providerActivities)) {
         activitySources.set(fn, [name, provider]);

@@ -256,6 +256,12 @@ class SessionHeartbeats {
   }
 }
 
+const providerBrand = Symbol.for('@temporalio/openai-agents.statefulMcpServerProvider');
+
+export function isStatefulMCPServerProvider(provider: object): boolean {
+  return providerBrand in provider;
+}
+
 /**
  * Stateful MCP server provider. Maintains a persistent MCP connection per
  * Workflow run via a dedicated in-process Worker on a per-run Task Queue.
@@ -265,6 +271,10 @@ class SessionHeartbeats {
  * session Activity is retried after it may have opened a session.
  */
 export class StatefulMCPServerProvider {
+  static {
+    Object.defineProperty(this.prototype, providerBrand, { value: true });
+  }
+
   private readonly _name: string;
   private readonly _servers: Map<string, MCPServer> = new Map();
   private readonly _serverFactory: (factoryArgument?: unknown) => MCPServer;
