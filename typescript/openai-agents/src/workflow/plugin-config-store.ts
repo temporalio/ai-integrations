@@ -5,7 +5,7 @@
 // using the same V8 isolate — workflowId alone would let the old run's
 // dispose wipe the new run's entry.
 import { workflowInfo } from '@temporalio/workflow';
-import type { SerializableModelActivityOptions } from '../common/model-activity-options';
+import type { SerializableModelActivityOptions } from '../common/model-activity-options.js';
 
 export interface PluginConfig {
   addTemporalSpans: boolean;

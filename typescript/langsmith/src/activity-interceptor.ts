@@ -12,7 +12,7 @@ import { withRunTree } from 'langsmith/traceable';
 import type { Context as ActivityContext } from '@temporalio/activity';
 import type { ActivityInboundCallsInterceptorFactory, NexusInboundCallsInterceptor } from '@temporalio/worker';
 
-import { HEADER_KEY, decodeContextString, readContextHeader, type LangSmithTraceContext } from './propagation';
+import { HEADER_KEY, decodeContextString, readContextHeader, type LangSmithTraceContext } from './propagation.js';
 import {
   RUN_TYPE,
   buildRunTree,
@@ -21,10 +21,10 @@ import {
   runStartNexusHandlerRunName,
   runTreeFromContext,
   wrapWithRun,
-} from './run-tree';
-import type { EmitterConfig } from './sinks';
-import { bindReplicaCredentials, destination } from './routing';
-import { withRunTreeDefaults } from './worker-run-tree';
+} from './run-tree.js';
+import type { EmitterConfig } from './sinks.js';
+import { bindReplicaCredentials, destination } from './routing.js';
+import { withRunTreeDefaults } from './worker-run-tree.js';
 
 /**
  * Reconstruct the propagated parent run from a LangSmith trace context, wired to

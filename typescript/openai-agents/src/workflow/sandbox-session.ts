@@ -55,8 +55,8 @@ import {
   type SerializedSandboxSessionState,
   type SerializedToolOutputImage,
   type TemporalSandboxSessionState,
-} from '../common/sandbox-activity-types';
-import { maybeTemporalSpan } from './span-helpers';
+} from '../common/sandbox-activity-types.js';
+import { maybeTemporalSpan } from './span-helpers.js';
 
 /**
  * The Activity options for an operation on a session: `config`, sent to the Task Queue of the Worker

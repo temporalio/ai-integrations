@@ -27,10 +27,10 @@ import {
   type SandboxSessionResult,
   type SerializedSandboxSessionState,
   type TemporalSandboxSessionState,
-} from '../common/sandbox-activity-types';
-import { TemporalSandboxSession, sessionActivityOptions } from './sandbox-session';
-import { getCurrentPluginConfig, workspaceRoots } from './plugin-config-store';
-import { maybeTemporalSpan } from './span-helpers';
+} from '../common/sandbox-activity-types.js';
+import { TemporalSandboxSession, sessionActivityOptions } from './sandbox-session.js';
+import { getCurrentPluginConfig, workspaceRoots } from './plugin-config-store.js';
+import { maybeTemporalSpan } from './span-helpers.js';
 
 /**
  * Workflow-side sandbox client. Holds no connection to any sandbox backend —

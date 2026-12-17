@@ -1,7 +1,7 @@
-import { addTraceProcessor } from '@openai/agents-core';
+import { getGlobalTraceProvider } from '@openai/agents-core';
 import type { Span as AgentSpan, SpanData, Trace as AgentTrace } from '@openai/agents-core';
-import { BaseAgentTracingProcessor, type SpanEntry } from './base-tracing-processor';
-import { isSuppressOtelBridge } from './agent-sink-bridge';
+import { BaseAgentTracingProcessor, type SpanEntry } from './base-tracing-processor.js';
+import { isSuppressOtelBridge } from './agent-sink-bridge.js';
 
 export class ActivityTracingProcessor extends BaseAgentTracingProcessor {
   private readonly spans = new Map<string, SpanEntry>();
@@ -47,10 +47,14 @@ export class ActivityTracingProcessor extends BaseAgentTracingProcessor {
   }
 }
 
-let activityProcessorRegistered = false;
+// Both module formats register with the same Agents trace provider.
+const registeredProvidersKey = Symbol.for('@temporalio/openai-agents.activityTracingProviders');
+const scope = globalThis as typeof globalThis & { [registeredProvidersKey]?: WeakSet<object> };
+const registeredProviders = (scope[registeredProvidersKey] ??= new WeakSet());
 
 export function ensureActivityTracingProcessorRegistered(): void {
-  if (activityProcessorRegistered) return;
-  activityProcessorRegistered = true;
-  addTraceProcessor(new ActivityTracingProcessor());
+  const provider = getGlobalTraceProvider();
+  if (registeredProviders.has(provider)) return;
+  provider.registerProcessor(new ActivityTracingProcessor());
+  registeredProviders.add(provider);
 }

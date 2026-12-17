@@ -23,6 +23,8 @@ wrap an existing Temporal Activity with `activityAsTool`.
 npm install @temporalio/google-adk
 ```
 
+The package supports native ES module imports and CommonJS `require()`.
+
 The supported peer range is `@google/adk` `>=2.0.0 <2.4.0` and `@google/genai`
 `^2.9.0` (ADK 2.3 itself requires `@google/genai` 2.29.1 or newer; keep your own
 copy inside ADK's range so the Workflow bundle holds one). The ceiling is exact by
@@ -41,15 +43,14 @@ ADK 2.1 through 2.3 also import the `uuid` package without declaring it. The
 plugin depends on `uuid`, the Workflow bundle resolves ADK's import to that
 copy, and on the Worker the plugin resolves it to the same copy whenever Node
 cannot resolve it on its own. Under a hoisting layout (npm, Yarn, pnpm's
-default) Node finds a copy anyway. Under a strict layout such as pnpm with
-`hoist=false` the plugin's answer exists once the plugin is loaded, and for
-CommonJS modules only (what the plugin itself and a `tsconfig` with `module:
-commonjs` produce): import it (any entry point) before `@google/adk` in every
-process that loads ADK, the Worker, and a client that imports a Workflow module
-such as the one below. The plugin does not hook Node's ES module loader, so in
-an ES module project a module that imports `@google/adk`, the Workflow module
-included, still fails there (`Cannot find package 'uuid'`). Declaring the
-dependency for ADK fixes the layout for both, with no import order to mind:
+default) Node finds a copy anyway. By default, model Activities give custom
+registrations in either ADK `LLMRegistry` precedence over built-in models.
+When both registries resolve the name to a custom model or both resolve it to
+a built-in, the Worker's module format takes precedence. Under a strict layout
+such as pnpm with `hoist=false`, load the plugin before requiring ADK from
+CommonJS. For static ESM imports of ADK in Node, including when a client imports
+a Workflow module, declare ADK's missing dependency in your package manager
+configuration:
 
 ```yaml
 # pnpm-workspace.yaml
@@ -880,12 +881,10 @@ Cautions:
   means a `BaseLlm` performed I/O inside the Workflow — for instance
   `autoRouteModels: false` with a raw Gemini string, or a custom `BaseLlm`
   instance placed directly on an agent. Route it through `TemporalModel`.
-- `Cannot find module 'uuid'` from inside `@google/adk`, on the Worker or in a
-  client that imports its Workflow module, means ADK was loaded under a strict
-  package layout before the plugin could answer that import. `Cannot find
-  package 'uuid' imported from …/@google/adk/…` (`ERR_MODULE_NOT_FOUND`) means
-  an ES module imported ADK, whose loader the plugin does not hook. See
-  [Install](#install) for the import order and for the layout fix.
+- `Cannot find module 'uuid'` or `Cannot find package 'uuid' imported from
+  …/@google/adk/…` means Node reached ADK's undeclared dependency before the
+  plugin could resolve it. See [Install](#install) for the import order and
+  the package manager configuration for strict layouts.
 
 ## License
 

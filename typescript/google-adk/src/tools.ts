@@ -1,12 +1,13 @@
+import type { BaseTool, Context, RunAsyncToolRequest } from '@google/adk';
 import { type FunctionDeclaration, type Schema, Type } from '@google/genai';
-import { BaseTool, type Context, type RunAsyncToolRequest } from '@google/adk';
+import { BaseTool as RuntimeBaseTool } from '#google-adk-runtime';
 import { ApplicationFailure } from '@temporalio/common';
 import { type ActivityOptions, inWorkflowContext, proxyActivities } from '@temporalio/workflow';
 
-import { underAbortSignal } from './abort';
-import { evaluateRequireConfirmation, gateOnConfirmation, type RequireConfirmation } from './confirmation';
-import { ACTIVITY_TOOL_OUTSIDE_WORKFLOW_FAILURE_TYPE } from './error-types';
-import { activityOptionsFrom } from './model';
+import { underAbortSignal } from './abort.js';
+import { evaluateRequireConfirmation, gateOnConfirmation, type RequireConfirmation } from './confirmation.js';
+import { ACTIVITY_TOOL_OUTSIDE_WORKFLOW_FAILURE_TYPE } from './error-types.js';
+import { activityOptionsFrom } from './model.js';
 
 /**
  * Whether an Activity tool call needs human approval before it runs: a flag, or
@@ -55,7 +56,7 @@ export interface ActivityAsToolOptions {
 /**
  * A {@link BaseTool} that dispatches a registered Temporal Activity.
  */
-class ActivityTool extends BaseTool {
+class ActivityTool extends RuntimeBaseTool {
   private readonly parameters?: Schema;
   private readonly activityOptions?: ActivityOptions;
   private readonly requireConfirmation?: ActivityRequireConfirmation;

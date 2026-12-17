@@ -16,26 +16,49 @@
   },
   "exports": {
     ".": {
-      "types": "./lib/index.d.ts",
-      "import": "./lib/index.js",
-      "require": "./lib/index.js",
+      "import": {
+        "types": "./esm/index.d.mts",
+        "default": "./esm/index.mjs"
+      },
+      "require": {
+        "types": "./lib/index.d.ts",
+        "default": "./lib/index.js"
+      },
       "default": "./lib/index.js"
     },
     "./workflow": {
-      "types": "./lib/workflow.d.ts",
-      "import": "./lib/workflow.js",
-      "require": "./lib/workflow.js",
+      "import": {
+        "types": "./esm/workflow.d.mts",
+        "default": "./esm/workflow.mjs"
+      },
+      "require": {
+        "types": "./lib/workflow.d.ts",
+        "default": "./lib/workflow.js"
+      },
       "default": "./lib/workflow.js"
     },
     "./testing": {
-      "types": "./lib/testing.d.ts",
-      "import": "./lib/testing.js",
-      "require": "./lib/testing.js",
+      "import": {
+        "types": "./esm/testing.d.mts",
+        "default": "./esm/testing.mjs"
+      },
+      "require": {
+        "types": "./lib/testing.d.ts",
+        "default": "./lib/testing.js"
+      },
       "default": "./lib/testing.js"
     }
   },
+  "imports": {
+    "#google-adk-runtime": {
+      "import": "./esm/adk-runtime.mjs",
+      "require": "./lib/adk-runtime.cjs"
+    },
+    "#web-polyfills": "./lib/web-polyfills.cjs",
+    "#workflow-sdk-internals": "./lib/workflow-sdk-internals.cjs"
+  },
   "scripts": {
-    "build": "tsc --build",
+    "build": "tsc --build && tsc --build tsconfig.esm.json && node ../_shared/write-esm-package.mjs",
     "lint": "pnpm run build && eslint --config ../_shared/eslint.config.mjs src",
     "test": "ava",
     "pack": "pnpm pack --pack-destination dist"
@@ -91,7 +114,7 @@
     "@opentelemetry/sdk-trace-base": "^1.25.1",
     "@temporalio/interceptors-opentelemetry": "^1.24.0",
     "@temporalio/testing": "^1.24.0",
-    "@types/node": "^20.19.39",
+    "@types/node": "^22.17.0",
     "ava": "^5.3.1",
     "long": "^5.3.2",
     "protobufjs": "^8.7.1",
@@ -122,7 +145,9 @@
     "lib",
     "!src/__tests__",
     "!lib/__tests__",
-    "LICENSE"
+    "LICENSE",
+    "esm",
+    "!esm/__tests__"
   ],
   "peerDependenciesMeta": {
     "@modelcontextprotocol/sdk": {

@@ -1,10 +1,10 @@
 import { Agent, AfterToolsEvent } from '@strands-agents/sdk';
 import type { AgentConfig, AgentResult, AgentStreamEvent, InvokeArgs, InvokeOptions } from '@strands-agents/sdk';
 import type { ActivityOptions } from '@temporalio/workflow';
-import type { Duration } from '@temporalio/common/lib/time';
-import { TemporalModel } from './temporal-model';
-import { TemporalMCPClient } from './temporal-mcp-client';
-import { workflowErrorFor } from './strands-errors';
+import type { Duration } from '@temporalio/common';
+import { TemporalModel } from './temporal-model.js';
+import { TemporalMCPClient } from './temporal-mcp-client.js';
+import { workflowErrorFor } from './strands-errors.js';
 
 // Strands' own message, which its Agent throws at construction for a stateful model.
 const STATEFUL_MANAGER_REFUSED =

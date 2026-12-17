@@ -11,7 +11,9 @@ import type { Worker } from '@temporalio/worker';
  * followed by what it depends on. Two Activities with the same operation and
  * the same dependencies do the same thing, so one may replace the other.
  */
-const activitySources = new WeakMap<object, readonly unknown[]>();
+const activitySourcesKey = Symbol.for('@temporalio/vercel-ai-sdk.activitySources');
+const scope = globalThis as typeof globalThis & { [activitySourcesKey]?: WeakMap<object, readonly unknown[]> };
+const activitySources = (scope[activitySourcesKey] ??= new WeakMap());
 
 /**
  * Records, for every Activity in `activities`, its own key and `sources`, and

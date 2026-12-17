@@ -7,6 +7,7 @@ import argparse
 import json
 import sys
 import tarfile
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 
@@ -20,7 +21,7 @@ def check_package(plugin_dir: Path, license_bytes: bytes) -> list[str]:
                  for member in archive.getmembers() if member.isfile()}
     expected = json.loads((plugin_dir / "package.json").read_text())
     package = json.loads(files.get("package/package.json", b"{}"))
-    for key in ("name", "version", "dependencies", "peerDependencies", "exports"):
+    for key in ("name", "version", "main", "types", "typesVersions", "dependencies", "peerDependencies", "exports", "imports"):
         if package.get(key) != expected.get(key):
             errors.append(f"packaged {key} differs from the tested manifest")
     if files.get("package/LICENSE") != license_bytes:
@@ -38,18 +39,34 @@ def check_package(plugin_dir: Path, license_bytes: bytes) -> list[str]:
             return [target for entry in value for target in targets(entry)]
         return []
 
-    for target in targets([package.get("main"), package.get("types"), package.get("exports", {})]):
-        if f"package/{target.removeprefix('./')}" not in files:
+    exports = package.get("exports", {})
+    inputs = (package.get("main"), package.get("types"), package.get("typesVersions"), exports, package.get("imports"))
+    for target in targets(list(inputs)):
+        if not target.startswith("./") and target not in (package.get("main"), package.get("types")):
+            continue  # Package imports may also point to registry dependencies.
+        packed = f"package/{target.removeprefix('./')}"
+        if packed not in files and not ("*" in packed and any(fnmatchcase(path, packed) for path in files)):
             errors.append(f"missing compiled entrypoint: {target}")
-    for source in (plugin_dir / "src").rglob("*.ts"):
+
+    dual_format = any(target.startswith("./esm/") for target in targets(expected.get("exports")))
+    if dual_format and json.loads(files.get("package/esm/package.json", b"{}")).get("type") != "module":
+        errors.append("missing ESM package type in esm/package.json")
+    extensions = {".ts": ".js", ".cts": ".cjs", ".mts": ".mjs"}
+    for source in (plugin_dir / "src").rglob("*"):
+        if source.suffix not in extensions or not source.is_file():
+            continue
         if "__tests__" in source.parts:
             continue
         relative = source.relative_to(plugin_dir).as_posix()
         if files.get(f"package/{relative}") != source.read_bytes():
             errors.append(f"packaged source differs from checkout: {relative}")
-        compiled = source.relative_to(plugin_dir / "src").with_suffix(".js").as_posix()
-        if f"package/lib/{compiled}" not in files:
-            errors.append(f"missing compiled source: lib/{compiled}")
+        compiled = source.relative_to(plugin_dir / "src").with_suffix(extensions[source.suffix]).as_posix()
+        output_roots = ("lib",)
+        if dual_format:
+            output_roots = ("esm",) if source.suffix == ".mts" else ("lib", "esm")
+        for output in output_roots:
+            if f"package/{output}/{compiled}" not in files:
+                errors.append(f"missing compiled source: {output}/{compiled}")
     return errors
 
 

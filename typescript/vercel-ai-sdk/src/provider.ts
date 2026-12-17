@@ -13,8 +13,8 @@ import type {
 import * as workflow from '@temporalio/workflow';
 import type { ActivityOptions } from '@temporalio/workflow';
 import { ApplicationFailure } from '@temporalio/common';
-import type { Duration } from '@temporalio/common/lib/time';
-import { encodeCallOptionsFileData } from './file-data';
+import type { Duration } from '@temporalio/common';
+import { encodeCallOptionsFileData } from './file-data.js';
 
 // `ReadableStream` is a sandbox global; type-only import keeps `node:stream/web`
 // out of the workflow bundle (es2023 lib has no DOM types).

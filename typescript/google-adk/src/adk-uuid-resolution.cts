@@ -23,21 +23,16 @@
  * other failure is rethrown as is, and the answer is the copy the Workflow
  * bundle gives ADK, so both sides draw their ids from the same package.
  *
- * It is installed at load, from every entry that reaches ADK (`index`,
- * `workflow`, `testing`) ahead of that import, once per process (a second
+ * The Node adapter installs it before loading ADK, once per process (a second
  * copy of the plugin finds the marker and leaves the wrapper alone), and only
  * when it has an answer to give: a plugin install without its own `uuid` is
  * left alone, so ADK's failure is reported as it was. It does nothing where
- * Node's CommonJS loader is absent: the Workflow bundle resolves `node:module`
- * to an inert shim, and the hook has no role in the sandbox.
+ * Node's CommonJS loader is absent. The Workflow bundler resolves the adapter
+ * directly to ADK's sandbox-compatible build.
  *
- * The ES module loader is not hooked: it does not consult
- * `Module._resolveFilename`, and the API that reaches both loaders
- * (`module.registerHooks`, Node 22.15 and later) is still experimental, so an
- * ES module of the application that imports `@google/adk` itself still needs
- * `uuid` reachable from ADK's directory (the README documents the layout fix).
- * The plugin never loads ADK that way; its own imports are CommonJS, which
- * ADK's `exports` map serves from `dist/cjs`.
+ * The ESM adapter installs an ADK-scoped resolver through Node's module hooks
+ * before loading the native ESM build. Under a strict layout, applications that
+ * import ADK directly from ESM should declare the missing dependency as shown in the README.
  */
 
 import Module, { createRequire } from 'node:module';

@@ -17,8 +17,8 @@ import {
   injectAgentsConfigHeader,
   injectAgentsTraceHeader,
   type AgentsConfigHeader,
-} from '../common/headers';
-import type { SerializableModelActivityOptions } from '../common/model-activity-options';
+} from '../common/headers.js';
+import type { SerializableModelActivityOptions } from '../common/model-activity-options.js';
 
 export interface OpenAIAgentsTraceClientInterceptorOptions {
   /** Wrap client calls in `temporal:*` custom spans. @default false */

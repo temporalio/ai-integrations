@@ -1,5 +1,5 @@
 // Prepended to the Workflow bundle's webpack entry by OpenAIAgentsPlugin.configureBundler.
 
-import { installPolyfills } from './load-polyfills';
+import { installPolyfills } from './load-polyfills.js';
 
 installPolyfills();

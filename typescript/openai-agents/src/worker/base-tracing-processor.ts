@@ -8,8 +8,8 @@ import {
   agentTraceIdToOtelTraceId,
   agentSpanIdToOtelSpanId,
   agentTraceIdToOtelRootSpanId,
-} from '../common/tracing-bridge';
-import { withSeededIds } from './seeded-ids';
+} from '../common/tracing-bridge.js';
+import { withSeededIds } from './seeded-ids.js';
 
 export interface SpanEntry {
   span: otel.Span;

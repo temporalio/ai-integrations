@@ -4,6 +4,32 @@
   "description": "Temporal Strands Agents integration package",
   "main": "lib/index.js",
   "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./esm/index.d.mts",
+        "default": "./esm/index.mjs"
+      },
+      "require": {
+        "types": "./lib/index.d.ts",
+        "default": "./lib/index.js"
+      },
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json",
+    "./README.md": "./README.md",
+    "./LICENSE": "./LICENSE",
+    "./src/*": "./src/*",
+    "./lib": "./lib/index.js",
+    "./lib/*.js": "./lib/*.js",
+    "./lib/*.cjs": "./lib/*.cjs",
+    "./lib/*.d.ts": "./lib/*.d.ts",
+    "./lib/*.map": "./lib/*.map",
+    "./lib/*": "./lib/*.js"
+  },
+  "imports": {
+    "#temporal-time": "./lib/temporal-time.cjs"
+  },
   "keywords": [
     "temporal",
     "workflow",
@@ -16,7 +42,7 @@
   "author": "Temporal Technologies Inc. <sdk@temporal.io>",
   "license": "MIT",
   "scripts": {
-    "build": "tsc --build tests/helpers tsconfig.json",
+    "build": "tsc --build tests/helpers tsconfig.json && tsc --build tsconfig.esm.json && node ../_shared/write-esm-package.mjs",
     "lint": "pnpm run build && eslint --config ../_shared/eslint.config.mjs src",
     "test": "ava",
     "pack": "pnpm pack --pack-destination dist"
@@ -92,7 +118,9 @@
     "lib",
     "!src/__tests__",
     "!lib/__tests__",
-    "LICENSE"
+    "LICENSE",
+    "esm",
+    "!esm/__tests__"
   ],
   "packageManager": "pnpm@10.27.0"
 }

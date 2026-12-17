@@ -24,6 +24,8 @@ It handles the parts that are otherwise hard:
 npm install @temporalio/langsmith langsmith
 ```
 
+The package supports native ES module imports and CommonJS `require()`.
+
 `langsmith` is a peer dependency — install the version your project already uses.
 
 ## Enable tracing

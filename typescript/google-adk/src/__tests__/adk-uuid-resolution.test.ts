@@ -20,7 +20,7 @@ import path from 'node:path';
 
 import test from 'ava';
 
-import { installAdkUuidResolution } from '../adk-uuid-resolution';
+import { installAdkUuidResolution } from '../adk-uuid-resolution.cjs';
 
 /**
  * Resolves three requests through `Module._resolveFilename` after installing
@@ -61,7 +61,7 @@ interface ProbeReport {
   otherFromAdk: Resolution;
 }
 
-function probe(hook = require.resolve('../adk-uuid-resolution')): ProbeReport {
+function probe(hook = require.resolve('../adk-uuid-resolution.cjs')): ProbeReport {
   const env: NodeJS.ProcessEnv = { ...process.env, ADK_UUID_HOOK: hook };
   delete env.NODE_PATH;
   const result = spawnSync(process.execPath, ['-e', PROBE_SOURCE], { env, encoding: 'utf8' });
@@ -81,8 +81,8 @@ test('hookWithoutItsOwnUuidLeavesTheResolverAlone', (t) => {
   // The compiled hook on its own in a directory with no `uuid` in reach.
   const dir = mkdtempSync(path.join(tmpdir(), 'google-adk-hook-'));
   t.teardown(() => rmSync(dir, { recursive: true, force: true }));
-  const hook = path.join(dir, 'adk-uuid-resolution.js');
-  copyFileSync(require.resolve('../adk-uuid-resolution'), hook);
+  const hook = path.join(dir, 'adk-uuid-resolution.cjs');
+  copyFileSync(require.resolve('../adk-uuid-resolution.cjs'), hook);
   const report = probe(hook);
   t.false(report.installed);
   t.deepEqual(report.uuidFromAdk, { code: 'MODULE_NOT_FOUND' });
@@ -108,5 +108,5 @@ test('installsOncePerProcess', (t) => {
 
 // The test file itself is not what proves the hook: the module path it loads is
 test('probeLoadsTheCompiledHook', (t) => {
-  t.is(path.basename(require.resolve('../adk-uuid-resolution')), 'adk-uuid-resolution.js');
+  t.is(path.basename(require.resolve('../adk-uuid-resolution.cjs')), 'adk-uuid-resolution.cjs');
 });

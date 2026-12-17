@@ -1,24 +1,25 @@
 import type { McpClient } from '@strands-agents/sdk';
 import { BedrockModel, type Model } from '@strands-agents/sdk';
 import type { Duration } from '@temporalio/common';
-import { msOptionalToNumber } from '@temporalio/common/lib/time';
 import type { Context as ActivityContext } from '@temporalio/activity';
 import type { ActivityInboundCallsInterceptor, BundleOptions, Worker, WorkerOptions } from '@temporalio/worker';
 import { SimplePlugin } from '@temporalio/plugin';
-import { rewriteError } from './strands-errors';
-import { ModelActivity } from './model-activity';
+import { msOptionalToNumber } from '#temporal-time';
+import { requireFromPlugin } from './node-require.cjs';
+import { rewriteError } from './strands-errors.js';
+import { ModelActivity } from './model-activity.js';
 import type {
   GetModelConfigInput,
   InvokeModelInput,
   InvokeModelStreamingInput,
   InvokeStatefulModelInput,
   InvokeStatefulModelStreamingInput,
-} from './model-activity';
+} from './model-activity.js';
 import {
   GET_MODEL_CONFIG_ACTIVITY,
   INVOKE_STATEFUL_MODEL_ACTIVITY,
   INVOKE_STATEFUL_MODEL_STREAMING_ACTIVITY,
-} from './temporal-model';
+} from './temporal-model.js';
 import {
   buildCallToolActivity,
   buildListToolsActivity,
@@ -27,13 +28,15 @@ import {
   listToolsActivityName,
   MCP_CONNECTION_IDLE_MS,
   McpConnections,
-} from './temporal-mcp-client';
+} from './temporal-mcp-client.js';
 
 // What each Activity a StrandsPlugin builds was built from: its name, then what it depends on.
 // configureWorker lets one of these replace another with the same entries: that is the same
 // instance, or one built from the same options, registered twice (e.g. on the NativeConnection
 // and the Worker).
-const activitySources = new WeakMap<object, readonly unknown[]>();
+const activitySourcesKey = Symbol.for('@temporalio/strands-agents.activitySources');
+const scope = globalThis as typeof globalThis & { [activitySourcesKey]?: WeakMap<object, readonly unknown[]> };
+const activitySources = (scope[activitySourcesKey] ??= new WeakMap());
 
 function sameSources(a: object, b: object): boolean {
   const x = activitySources.get(a);
@@ -100,8 +103,7 @@ function strandsActivityInbound(ctx: ActivityContext): ActivityInboundCallsInter
 /** Reads this package's version, which worker heartbeats report. Empty if it can't be read. */
 function packageVersion(): string {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return (require('../package.json') as { version?: string }).version ?? '';
+    return (requireFromPlugin('../package.json') as { version?: string }).version ?? '';
   } catch {
     return '';
   }
@@ -234,6 +236,9 @@ export class StrandsPlugin extends SimplePlugin {
   /**
    * Extend the bundler config so workflow code can bundle `@strands-agents/sdk`:
    *
+   * - Resolve imports and requires of the plugin to the same Workflow implementation.
+   *   That keeps the agent and its tools on one set of class constructors.
+   *
    * - Ignore worker-only / non-workflow-safe modules that the SDK index
    *   transitively pulls in but that are unreachable from workflow code.
    *   This covers:
@@ -292,7 +297,7 @@ export class StrandsPlugin extends SimplePlugin {
         (config.optimization ??= {}).splitChunks = false;
 
         const plugins = [...(config.plugins ?? [])];
-        plugins.push(emptyModuleRewritesPlugin() as (typeof plugins)[number]);
+        plugins.push(workflowModuleRewritesPlugin() as (typeof plugins)[number]);
         const merged = { ...config, plugins };
 
         return prevHook ? prevHook(merged) : merged;
@@ -303,7 +308,7 @@ export class StrandsPlugin extends SimplePlugin {
 
 /**
  * The slice of webpack's runtime API these rewrites use, read off the running
- * compiler (see {@link emptyModuleRewritesPlugin}).
+ * compiler (see {@link workflowModuleRewritesPlugin}).
  */
 interface WebpackApi {
   NormalModuleReplacementPlugin: new (
@@ -322,10 +327,9 @@ interface WebpackCompiler {
 }
 
 /**
- * A webpack plugin that stubs out `@strands-agents/sdk`'s worker-only static and
- * dynamic imports — `node:*` builtins and the MCP client transports — with an
- * empty module, so they never reach the Workflow isolate. Paired with the
- * `ignoreModules` whitelist (see {@link StrandsPlugin.configureBundler}).
+ * Shares the CommonJS implementation across both Workflow import styles and
+ * stubs the SDK's worker-only builtins and MCP transports with an empty module.
+ * Paired with the `ignoreModules` list in {@link StrandsPlugin.configureBundler}.
  *
  * webpack is taken from `compiler.webpack` rather than imported or borrowed off
  * another plugin's constructor: `@temporalio/strands-agents` doesn't depend on
@@ -333,13 +337,17 @@ interface WebpackCompiler {
  * instance running the bundle regardless of how the SDK orders its own bundler
  * plugins — never a second copy.
  */
-function emptyModuleRewritesPlugin(): WebpackPlugin {
-  const empty = require.resolve('./empty-module');
+function workflowModuleRewritesPlugin(): WebpackPlugin {
+  const workflowEntry = requireFromPlugin.resolve('../lib/index.js');
+  const empty = requireFromPlugin.resolve('./empty-module.js');
   const ignorePattern =
     /^(?:node:(?:crypto|fs\/promises|os|path|process|stream)|@modelcontextprotocol\/sdk\/client\/(?:stdio|sse|streamableHttp)\.js|eventsource|eventsource-parser\/stream)$/;
   return {
     apply(compiler) {
       const { NormalModuleReplacementPlugin } = compiler.webpack;
+      new NormalModuleReplacementPlugin(/^@temporalio\/strands-agents$/, (resource) => {
+        resource.request = workflowEntry;
+      }).apply(compiler);
       new NormalModuleReplacementPlugin(ignorePattern, (resource) => {
         resource.request = empty;
       }).apply(compiler);
