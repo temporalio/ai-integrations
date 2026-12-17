@@ -4,6 +4,7 @@ import './load-polyfills';
 export { StrandsPlugin, type StrandsPluginOptions } from './plugin';
 export { TemporalAgent, type TemporalAgentOptions } from './temporal-agent';
 export { TemporalModel, type TemporalModelOptions } from './temporal-model';
+export type { StreamHandler, StreamHandlerContext, StreamHandlerFactory } from './model-activity';
 export {
   TemporalMCPClient,
   type TemporalMCPClientOptions,

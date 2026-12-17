@@ -71,8 +71,19 @@ test('a stateful worker model keeps the conversation server-side', async (t) => 
   t.timeout(60_000);
   const { createWorker, executeWorkflow, startWorkflow } = helpers(t);
   const calls: StatefulCall[] = [];
+  const observed: ModelStreamEvent['type'][] = [];
   const turns = [textTurn('one'), textTurn('two'), textTurn('three'), textTurn('four')];
-  const plugin = (): StrandsPlugin => new StrandsPlugin({ models: { stateful: () => new StatefulStub(turns, calls) } });
+  const plugin = (): StrandsPlugin =>
+    new StrandsPlugin({
+      models: { stateful: () => new StatefulStub(turns, calls) },
+      streamHandlers: [
+        () => ({
+          onEvent(event) {
+            observed.push(event.type);
+          },
+        }),
+      ],
+    });
 
   const worker = await createWorker({ plugins: [plugin()], maxCachedWorkflows: 0 });
   await worker.runUntil(async () => {
@@ -81,9 +92,11 @@ test('a stateful worker model keeps the conversation server-side', async (t) => 
       ['streaming', 'strandsInvokeStatefulModelStreaming'],
     ] as const) {
       calls.length = 0;
+      observed.length = 0;
       const handle = await startWorkflow(statefulAgent, { args: [mode] });
       t.deepEqual(await handle.result(), [0, 0]);
       t.deepEqual(calls, CHAINED_CALLS);
+      t.deepEqual(observed, [...textTurn('one'), ...textTurn('two')].map(({ type }) => type));
       const history = await handle.fetchHistory();
       t.deepEqual(scheduledActivities(history), ['strandsGetModelConfig', activityType, activityType]);
       await Worker.runReplayHistory({ workflowBundle: t.context.workflowBundle, plugins: [plugin()] }, history);

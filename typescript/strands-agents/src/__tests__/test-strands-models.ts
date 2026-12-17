@@ -171,6 +171,111 @@ test('invokeModel gives the model Message instances and an AbortSignal', async (
   t.true(receivedSignal instanceof AbortSignal, 'expected cancelSignal to be an AbortSignal');
 });
 
+test('stream handlers observe live model events in registration order', async (t) => {
+  t.timeout(60_000);
+  const { createWorker, startWorkflow } = helpers(t);
+  const events = textTurn('handled');
+  const observed: string[] = [];
+  const modelNames: string[] = [];
+  let handlerSignal: AbortSignal | undefined;
+  let modelSignal: AbortSignal | undefined;
+  let releaseModel!: () => void;
+  const modelCanFinish = new Promise<void>((resolve) => (releaseModel = resolve));
+  let markFirstEvent!: () => void;
+  const firstEvent = new Promise<void>((resolve) => (markFirstEvent = resolve));
+
+  class GatedModel extends StubModel {
+    override async *stream(messages: Message[], options?: StreamOptions): AsyncIterable<ModelStreamEvent> {
+      modelSignal = options?.cancelSignal;
+      for await (const event of super.stream(messages, options)) {
+        yield event;
+        if (event.type === 'modelMessageStartEvent') await modelCanFinish;
+      }
+    }
+  }
+
+  const worker = await createWorker({
+    plugins: [
+      new StrandsPlugin({
+        models: { onlyModel: () => new GatedModel([events]) },
+        streamHandlers: [
+          async ({ modelName, cancellationSignal }) => {
+            modelNames.push(modelName);
+            handlerSignal = cancellationSignal;
+            return {
+              onEvent(event) {
+                observed.push(`first:${event.type}`);
+                if (event.type === 'modelMessageStartEvent') throw new Error('publisher unavailable');
+              },
+              close() {
+                observed.push('first:close');
+              },
+            };
+          },
+          ({ modelName }) => {
+            modelNames.push(modelName);
+            return undefined;
+          },
+          () => ({
+            onEvent(event) {
+              observed.push(`last:${event.type}`);
+              if (event.type === 'modelMessageStartEvent') markFirstEvent();
+            },
+            close() {
+              observed.push('last:close');
+            },
+          }),
+        ],
+      }),
+    ],
+  });
+
+  await worker.runUntil(async () => {
+    const handle = await startWorkflow(defaultModelAgent, { args: ['hi'], workflowExecutionTimeout: '30 seconds' });
+    try {
+      await Promise.race([firstEvent, handle.result()]);
+      t.deepEqual(observed, ['first:modelMessageStartEvent', 'last:modelMessageStartEvent']);
+    } finally {
+      releaseModel();
+    }
+    t.is(await handle.result(), 'handled');
+  });
+  t.deepEqual(modelNames, ['onlyModel', 'onlyModel']);
+  t.true(handlerSignal instanceof AbortSignal);
+  t.is(handlerSignal, modelSignal);
+  t.deepEqual(observed, [...events.flatMap(({ type }) => [`first:${type}`, `last:${type}`]), 'last:close', 'first:close']);
+});
+
+test('raiseError retries the model call with fresh stream handlers', async (t) => {
+  const { createWorker, executeWorkflow } = helpers(t);
+  const started: number[] = [];
+  const closed: number[] = [];
+  const worker = await createWorker({
+    plugins: [
+      new StrandsPlugin({
+        models: { test: () => new StubModel([textTurn('first attempt'), textTurn('retry')]) },
+        streamHandlers: [
+          ({ activityInfo: { attempt } }) => {
+            started.push(attempt);
+            return {
+              raiseError: true,
+              onEvent() {
+                if (attempt === 1) throw new Error('publisher unavailable');
+              },
+              close() {
+                closed.push(attempt);
+              },
+            };
+          },
+        ],
+      }),
+    ],
+  });
+  t.is(await worker.runUntil(executeWorkflow(helloAgent, { args: ['hi'], workflowExecutionTimeout: '30 seconds' })), 'retry');
+  t.deepEqual(started, [1, 2]);
+  t.deepEqual(closed, [1, 2]);
+});
+
 test('streamingTopic publishes model events to a WorkflowStream subscriber', async (t) => {
   const { createWorker, startWorkflow, taskQueue } = helpers(t);
 

@@ -99,7 +99,7 @@ A worker model that keeps the conversation server-side, such as `OpenAIModel` wi
 
 Stateful model calls run as their own activities, `strandsInvokeStatefulModel` and `strandsInvokeStatefulModelStreaming`, chosen from the stateful flag that `strandsGetModelConfig` returns, so a run that uses a stateful model needs the workflow and the config activity from the same version. An earlier workflow that reads this version's config schedules `invokeModel`, and this version then fails to replay the run with a nondeterminism error. This version's workflow that reads an earlier config, which has no flag, keeps the stateless path for the rest of the run, and an upgraded worker fails each of its model calls with a non-retryable `StatefulModelOnStatelessPath` error. Changing a worker model between stateful and stateless, such as adding `stateful: true` to a deployed `OpenAIModel`, also applies only to new runs: an open run keeps the mode its config read recorded, and its model calls fail with `StatefulModelOnStatelessPath`, or with `StatelessModelOnStatefulPath` when the model became stateless. None of these runs recovers. The agent's `invoke()` throws an `ActivityFailure` whose cause has that type, so unless the workflow catches it, the run fails; reset a run you want to continue. Roll out with Worker Versioning, keeping each run's workflow and activity workers on one version, including any task queue set in `activityOptions`. Without it, stop the runs that use a stateful model, replace every worker on those task queues, and then start new runs.
 
-The plugin's activities are named `invokeModel`, `invokeModelStreaming`, `strandsGetModelConfig`, `strandsInvokeStatefulModel`, `strandsInvokeStatefulModelStreaming`, and `{name}-listTools` and `{name}-callTool` for each MCP client. A different activity with one of these names (your own activity, another integration's activity, or one from another `StrandsPlugin` that is not the same) fails with `Duplicate registration of Activity '<name>'`. If it is registered before `StrandsPlugin` (in the worker's `activities` or by an earlier plugin), creating the worker fails. If a plugin applied after `StrandsPlugin` replaces one, `worker.run()` fails before the worker polls. `Worker.create` applies the worker's `plugins` in order, then the `NativeConnection`'s. Rename your activity, run the other integration on its own worker and task queue, or put every model and MCP client in one `StrandsPlugin`. The same instance on the `NativeConnection` and the worker still works. Two instances count as the same only when they share the `models` object (or both omit it) and, for each MCP server name they share, the same factory function and idle timeout, as when both are built from one options object. Two equal object literals are refused.
+The plugin's activities are named `invokeModel`, `invokeModelStreaming`, `strandsGetModelConfig`, `strandsInvokeStatefulModel`, `strandsInvokeStatefulModelStreaming`, and `{name}-listTools` and `{name}-callTool` for each MCP client. A different activity with one of these names (your own activity, another integration's activity, or one from another `StrandsPlugin` that is not the same) fails with `Duplicate registration of Activity '<name>'`. If it is registered before `StrandsPlugin` (in the worker's `activities` or by an earlier plugin), creating the worker fails. If a plugin applied after `StrandsPlugin` replaces one, `worker.run()` fails before the worker polls. `Worker.create` applies the worker's `plugins` in order, then the `NativeConnection`'s. Rename your activity, run the other integration on its own worker and task queue, or put every model and MCP client in one `StrandsPlugin`. The same instance on the `NativeConnection` and the worker still works. For model invocation activities, two instances must share the same `models` object (or both omit it) and the same ordered stream handler factory functions. For each shared MCP server name, the instances must use the same factory function and idle timeout.
 
 ## Retries
 
@@ -172,6 +172,35 @@ export async function myWorkflow(prompt: string) {
 ```
 
 ## Streaming
+
+### Worker stream handlers
+
+Set `streamHandlers` on `StrandsPlugin` to observe typed Strands `ModelStreamEvent`s as they arrive inside the model Activity. Factories run once per Activity attempt and receive the resolved `modelName`, `activityInfo`, and `cancellationSignal`. Return `undefined` to skip that handler for the attempt, or filter individual events in `onEvent`. Treat event data as read-only so Strands can consume it. Handlers also work with `streamingTopic` configured.
+
+```ts
+import { StrandsPlugin } from '@temporalio/strands-agents';
+import { publishText } from './publisher';
+
+const plugin = new StrandsPlugin({
+  streamHandlers: [
+    ({ modelName, activityInfo, cancellationSignal }) => {
+      if (modelName === 'router') return undefined;
+      return {
+        raiseError: true,
+        async onEvent(event) {
+          if (event.type === 'modelContentBlockDeltaEvent' && event.delta.type === 'textDelta') {
+            await publishText(activityInfo, event.delta.text, cancellationSignal);
+          }
+        },
+      };
+    },
+  ],
+});
+```
+
+The Activity awaits handlers in registration order for each event and calls their optional `close()` in reverse order when the attempt ends. Use `close()` to flush or release resources. By default, the Activity logs handler errors and continues. Set `raiseError: true` to fail the Activity on a handler error and apply its Temporal retry policy. Factory errors always fail the Activity. Ordinary errors from factories and handlers that fail the Activity use the `StrandsStreamHandlerError` failure type. A retry reruns the model call with fresh handlers and can publish events again.
+
+### Workflow Streams
 
 To forward model chunks to external consumers, pass `streamingTopic: '...'` to `TemporalAgent` and host a workflow stream on the workflow via [`@temporalio/workflow-streams`](../workflow-streams). Each model stream event is published on the named topic from inside the model activity; subscribers read via `WorkflowStreamClient`. Chunks are batched on `streamingBatchInterval` (default `'100 milliseconds'`). If a model call fails after it published events, for example on a context overflow the agent then trims, those events stay on the topic and the next call publishes a whole message after them; each message starts with its own `modelMessageStartEvent`.
 

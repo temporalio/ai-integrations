@@ -13,6 +13,7 @@ import type {
   InvokeModelStreamingInput,
   InvokeStatefulModelInput,
   InvokeStatefulModelStreamingInput,
+  StreamHandlerFactory,
 } from './model-activity';
 import {
   GET_MODEL_CONFIG_ACTIVITY,
@@ -54,6 +55,9 @@ const REMEDY =
  *   If omitted, the plugin registers a single `BedrockModel` factory under
  *   the name `'bedrock'` to match Strands' own implicit default.
  *
+ * - `streamHandlers` — ordered factories for observing live model events in
+ *   the Worker. Each factory runs once per model Activity attempt.
+ *
  * - `mcpClients` — name → MCP client factory map. Workflow-side
  *   `TemporalMCPClient({ server: 'name' })` selects a factory by name; the
  *   per-server `{name}-listTools` and `{name}-callTool` activities reuse one
@@ -73,6 +77,7 @@ const REMEDY =
  */
 export interface StrandsPluginOptions {
   models?: Record<string, () => Model>;
+  streamHandlers?: readonly StreamHandlerFactory[];
   mcpClients?: Record<string, () => McpClient>;
   mcpConnectionIdleTimeout?: Duration;
 }
@@ -136,7 +141,8 @@ export class StrandsPlugin extends SimplePlugin {
       }
     }
 
-    const modelActivity = new ModelActivity(modelFactories, defaultName);
+    const streamHandlerFactories = [...(options.streamHandlers ?? [])];
+    const modelActivity = new ModelActivity(modelFactories, defaultName, streamHandlerFactories);
     const activities: Record<string, (...args: never[]) => unknown> = {
       invokeModel: (input: InvokeModelInput) => modelActivity.invokeModel(input),
       invokeModelStreaming: (input: InvokeModelStreamingInput) => modelActivity.invokeModelStreaming(input),
@@ -145,10 +151,11 @@ export class StrandsPlugin extends SimplePlugin {
         modelActivity.invokeStatefulModelStreaming(input),
       [GET_MODEL_CONFIG_ACTIVITY]: (input: GetModelConfigInput) => modelActivity.getModelConfig(input),
     };
-    // Without `models`, every plugin builds the same default.
+    // Without `models`, every plugin builds the same default. Config reads only depend on the model factories.
     const modelSources = options.models === undefined ? [] : [options.models, defaultName];
     for (const [name, fn] of Object.entries(activities)) {
-      activitySources.set(fn, [name, ...modelSources]);
+      const handlerSources = name === GET_MODEL_CONFIG_ACTIVITY ? [] : streamHandlerFactories;
+      activitySources.set(fn, [name, ...modelSources, ...handlerSources]);
     }
 
     const mcpClients = options.mcpClients ?? {};
@@ -192,7 +199,7 @@ export class StrandsPlugin extends SimplePlugin {
    *
    * @throws TypeError if the Worker already has a different Activity with one of these names: a
    * caller Activity, another integration's Activity, or one from a `StrandsPlugin` that doesn't share
-   * this one's `models` object, MCP client factories and idle timeout.
+   * this one's `models` object, stream handler factories, MCP client factories and idle timeout.
    */
   override configureWorker(options: WorkerOptions): WorkerOptions {
     const existing = options.activities as Record<string, unknown> | undefined;

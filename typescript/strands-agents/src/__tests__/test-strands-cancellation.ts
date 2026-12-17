@@ -84,6 +84,7 @@ for (const streaming of [false, true]) {
     t.timeout(60_000);
     const { createWorker, startWorkflow } = helpers(t);
     let receivedSignal: unknown;
+    let closed = 0;
     let markStarted!: () => void;
     const started = new Promise<void>((resolve) => (markStarted = resolve));
     // Waits for its cancel signal, then fails as OpenAI's client does: an error named `Error`.
@@ -100,7 +101,21 @@ for (const streaming of [false, true]) {
     }
 
     const worker = await createWorker({
-      plugins: [new StrandsPlugin({ models: { test: () => new AbortingStub([]) } })],
+      plugins: [
+        new StrandsPlugin({
+          models: { test: () => new AbortingStub([]) },
+          streamHandlers: [
+            () => ({
+              raiseError: true,
+              onEvent() {},
+              close() {
+                closed++;
+                throw new Error('publisher cleanup failed');
+              },
+            }),
+          ],
+        }),
+      ],
     });
     await worker.runUntil(async () => {
       const handle = await startWorkflow(cancellableModelCall, { args: [streaming] });
@@ -114,6 +129,7 @@ for (const streaming of [false, true]) {
       t.true(events!.some((e) => e.workflowExecutionCanceledEventAttributes), 'expected WorkflowExecutionCanceled');
     });
     t.true(receivedSignal instanceof AbortSignal && receivedSignal.aborted, 'expected the model signal to abort');
+    t.is(closed, 1);
   });
 }
 
