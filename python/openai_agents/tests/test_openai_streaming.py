@@ -1684,6 +1684,88 @@ async def test_streaming_return_terminal_events_only_empty_output_fallback(
     ]
 
 
+class TrailingItemDoneToolStreamingModel(StreamingTestModel):
+    """Emits an empty response.completed before a trailing response.output_item.done tool call."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def stream_response(
+        self,
+        system_instructions: str | None,
+        input: str | list[TResponseInputItem],
+        model_settings: ModelSettings,
+        tools: list[Tool],
+        output_schema: AgentOutputSchemaBase | None,
+        handoffs: list[Handoff],
+        tracing: ModelTracing,
+        **kwargs: Any,
+    ) -> AsyncIterator[TResponseStreamEvent]:
+        self.calls += 1
+        async for event in super().stream_response(
+            system_instructions,
+            input,
+            model_settings,
+            tools,
+            output_schema,
+            handoffs,
+            tracing,
+            **kwargs,
+        ):
+            if self.calls == 1 and isinstance(event, ResponseCompletedEvent):
+                yield event.model_copy(
+                    update={
+                        "response": event.response.model_copy(update={"output": []}),
+                    }
+                )
+                yield ResponseOutputItemDoneEvent(
+                    item=ResponseFunctionToolCall(
+                        arguments='{"a":2,"b":3}',
+                        call_id="call-add",
+                        name="add",
+                        type="function_call",
+                        id="item-add",
+                        status="completed",
+                    ),
+                    output_index=0,
+                    sequence_number=event.sequence_number + 1,
+                    type="response.output_item.done",
+                )
+                continue
+            yield event
+
+
+@pytest.mark.parametrize("terminal_only", [False, True], ids=["full", "compact"])
+async def test_streaming_return_terminal_events_only_preserves_event_order(
+    client: Client, terminal_only: bool
+):
+    """A response.output_item.done emitted after an empty response.completed must
+    not be reordered ahead of the completion and trigger tool execution."""
+    model = TrailingItemDoneToolStreamingModel()
+    async with AgentEnvironment(
+        model=model,
+        model_params=ModelActivityParameters(
+            start_to_close_timeout=timedelta(seconds=30),
+            streaming_topic="events",
+            streaming_return_terminal_events_only=terminal_only,
+        ),
+    ) as env:
+        client = env.applied_on_client(client)
+        async with new_worker(
+            client, StreamingSyncToolWorkflow, max_cached_workflows=0
+        ) as worker:
+            outputs = await client.execute_workflow(
+                StreamingSyncToolWorkflow.run,
+                "Add 2 and 3",
+                id=f"openai-streaming-trailing-item-done-{uuid.uuid4()}",
+                task_queue=worker.task_queue,
+                execution_timeout=timedelta(seconds=30),
+            )
+
+    assert outputs == []
+    assert model.calls == 1
+
+
 @pytest.mark.asyncio
 async def test_streaming_return_terminal_events_only_preserves_incomplete_and_cancel_sequence(
     client: Client,

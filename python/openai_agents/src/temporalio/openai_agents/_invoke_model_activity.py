@@ -566,7 +566,6 @@ class ModelActivity:
         )
         return_terminal_only = input.get("streaming_return_terminal_events_only", False)
         events: list[TResponseStreamEvent] = []
-        output_item_done_events: list[TResponseStreamEvent] = []
         event_count = 0
         # From the call's response.created event, to name the response a cancel ends.
         response_id: str | None = None
@@ -603,12 +602,12 @@ class ModelActivity:
                                 response_id = event.response.id
                             event_count += 1
                             events_topic.publish(event)
-                            if not return_terminal_only or _is_terminal_stream_event(
-                                event
+                            if (
+                                not return_terminal_only
+                                or _is_terminal_stream_event(event)
+                                or isinstance(event, ResponseOutputItemDoneEvent)
                             ):
                                 events.append(event)
-                            elif isinstance(event, ResponseOutputItemDoneEvent):
-                                output_item_done_events.append(event)
                     except APIStatusError as e:
                         _raise_for_openai_status(e)
                     except (APIError, ResponsesWebSocketError) as e:
@@ -645,9 +644,19 @@ class ModelActivity:
                     )
             raise
 
-        if return_terminal_only and any(
-            isinstance(event, ResponseCompletedEvent) and not event.response.output
-            for event in events
-        ):
-            return [*output_item_done_events, *events]
+        if return_terminal_only:
+            last_empty_completed = max(
+                (
+                    idx
+                    for idx, event in enumerate(events)
+                    if isinstance(event, ResponseCompletedEvent)
+                    and not event.response.output
+                ),
+                default=-1,
+            )
+            return [
+                event
+                for idx, event in enumerate(events)
+                if _is_terminal_stream_event(event) or idx < last_empty_completed
+            ]
         return events
