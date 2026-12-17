@@ -117,7 +117,7 @@ async function verifyActivityTracing(load, workerFormat) {
 async function verifySandboxEnvironment(load, loadOther) {
   const { OpenAIAgentsPlugin, SandboxClientProvider } = await load('@temporalio/openai-agents');
   const { workerEnvValue } = await load('@temporalio/openai-agents/workflow');
-  const { serializeEnvValueReference } = await load('@openai/agents-core/sandbox');
+  const workerSdk = await load('@openai/agents-core/sandbox');
   const backendSdk = await loadOther('@openai/agents-core/sandbox');
   const name = 'TEMPORAL_OPENAI_AGENTS_SMOKE_SANDBOX_ENV';
   const workerValue = 'worker-only-value';
@@ -135,7 +135,7 @@ async function verifySandboxEnvironment(load, loadOther) {
       root: '/workspace',
       entries: {},
       environment: {
-        TEST_VALUE: serializeEnvValueReference(workerEnvValue(name)),
+        TEST_VALUE: workerSdk.serializeEnvValueReference(workerEnvValue(name)),
         BACKEND_VALUE: { type: BackendReference.type },
         PLAIN: { value: 'plain' },
       },
@@ -154,15 +154,27 @@ async function verifySandboxEnvironment(load, loadOther) {
     assert.equal(environment.BACKEND_VALUE, backendValue);
     return { manifest: copied, environment };
   };
+  const session = (state) => ({
+    state,
+    async applyManifest(update) {
+      assert.ok(update instanceof backendSdk.Manifest);
+      this.state = await hydrate(update);
+    },
+  });
   const backend = {
     async create({ manifest }) {
-      return {
-        state: await hydrate(manifest),
-        async applyManifest(update) {
-          assert.ok(update instanceof backendSdk.Manifest);
-          this.state = await hydrate(update);
-        },
-      };
+      return session(await hydrate(manifest));
+    },
+    async resume(state) {
+      assert.ok(state.manifest instanceof backendSdk.Manifest);
+      assert.ok(state.manifest.environment.BACKEND_VALUE instanceof BackendReference);
+      assert.deepEqual(state.environment, {
+        TEST_VALUE: workerValue,
+        BACKEND_VALUE: backendValue,
+        PLAIN: 'updated',
+      });
+      assert.equal(state.__temporal_openai_agents_manifest_sdk_format, undefined);
+      return session(state);
     },
   };
 
@@ -198,6 +210,35 @@ async function verifySandboxEnvironment(load, loadOther) {
     assert.deepEqual(serialized.manifest.environment, update.environment);
     assert.deepEqual(serialized.providerState.environment, { PLAIN: 'updated' });
 
+    // Use a fresh provider with no live sessions and no backend deserializer.
+    const resume = sandboxActivities([name])['smoke-sandbox-client-resume'];
+    const legacyState = { ...serialized, providerState: { environment: serialized.providerState.environment } };
+    const legacy = await activity.run(resume, { state: legacyState, trustedManifest: update });
+    assert.deepEqual(legacy.state.manifest.environment, update.environment);
+
+    // If both builds register the type, resume must still use the backend's registration.
+    class WorkerReference extends workerSdk.EnvValueReference {
+      static type = BackendReference.type;
+      serialize() { return {}; }
+      async resolve() { throw new Error('The Worker registry cannot materialize this backend reference'); }
+    }
+    const unregisterWorker = workerSdk.registerEnvValueReference(WorkerReference, () => new WorkerReference());
+    try {
+      const resumed = await activity.run(resume, { state: serialized, trustedManifest: update });
+      assert.deepEqual(resumed.state.manifest.environment, update.environment);
+      assert.deepEqual(resumed.state.providerState.environment, { PLAIN: 'updated' });
+    } finally {
+      unregisterWorker();
+    }
+
+    const invalidManifest = {
+      ...input.manifest,
+      environment: { ...input.manifest.environment, BACKEND_VALUE: { type: 'smoke.unregistered' } },
+    };
+    await assert.rejects(
+      activity.run(activities['smoke-sandbox-client-create'], { manifest: invalidManifest }),
+      { type: 'SandboxSessionStateInvalid', nonRetryable: true, message: /Unknown environment value reference type/ }
+    );
     await assert.rejects(
       activity.run(sandboxActivities([])['smoke-sandbox-client-create'], input),
       { type: 'WorkerEnvValueError', nonRetryable: true }
@@ -247,6 +288,7 @@ export async function verifyMixedFormat(load, loadOther, env, workerFormat) {
     [new SandboxError('terminal', 'exec_transport_error', { retryable: false }), 'exec_transport_error'],
     [new SandboxError('transient', 'exec_transport_error', { retryable: true })],
     [Object.assign(new Error('unrelated'), { name: 'UserError' })],
+    [new TypeError('unrelated backend error')],
   ];
   for (const [error, type] of errors) {
     const provider = new SandboxClientProvider('smoke', {

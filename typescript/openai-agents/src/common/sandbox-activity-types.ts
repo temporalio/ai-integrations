@@ -366,14 +366,18 @@ export function decodeManifest(
     return manifest;
   } catch (err) {
     // A bare throw on the Workflow thread retries the Workflow Task forever.
-    if (err instanceof ApplicationFailure) throw err;
-    throw ApplicationFailure.create({
-      message: `Cannot decode the sandbox manifest: ${err instanceof Error ? err.message : String(err)}`,
-      type: 'SandboxSessionStateInvalid',
-      nonRetryable: true,
-      cause: err instanceof Error ? err : undefined,
-    });
+    throw sandboxManifestFailure(err);
   }
+}
+
+export function sandboxManifestFailure(err: unknown): ApplicationFailure {
+  if (err instanceof ApplicationFailure) return err;
+  return ApplicationFailure.create({
+    message: `Cannot decode the sandbox manifest: ${err instanceof Error ? err.message : String(err)}`,
+    type: 'SandboxSessionStateInvalid',
+    nonRetryable: true,
+    cause: err instanceof Error ? err : undefined,
+  });
 }
 
 export interface SessionEnvelopeOptions {
