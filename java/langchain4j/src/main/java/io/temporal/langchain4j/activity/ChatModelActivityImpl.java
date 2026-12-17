@@ -50,6 +50,11 @@ public final class ChatModelActivityImpl implements ChatModelActivity {
       throw e;
     } catch (RuntimeException e) {
       throw Failures.modelFailure(input.model(), e);
+    } catch (VirtualMachineError e) {
+      throw e;
+    } catch (Error e) {
+      // Sanitized like an exception: the SDK would record the error's message and causes.
+      throw Failures.modelFailure(input.model(), e);
     }
     try {
       return ChatCodec.encode(response);

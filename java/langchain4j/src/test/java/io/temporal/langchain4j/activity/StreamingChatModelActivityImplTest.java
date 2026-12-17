@@ -207,6 +207,38 @@ class StreamingChatModelActivityImplTest {
   }
 
   @Test
+  void anErrorPassedToOnErrorIsSanitized() {
+    ApplicationFailure cause =
+        failure(
+            register(
+                new StreamingChatModel() {
+                  @Override
+                  public void doChat(ChatRequest request, StreamingChatResponseHandler handler) {
+                    handler.onError(new AssertionError("prompt: secret"));
+                  }
+                }));
+    assertEquals(Failures.MODEL_ERROR, cause.getType());
+    assertFalse(cause.getOriginalMessage().contains("secret"), cause.getOriginalMessage());
+    assertNull(cause.getCause());
+  }
+
+  @Test
+  void anErrorThrownByTheProviderIsSanitized() {
+    ApplicationFailure cause =
+        failure(
+            register(
+                new StreamingChatModel() {
+                  @Override
+                  public void doChat(ChatRequest request, StreamingChatResponseHandler handler) {
+                    throw new AssertionError("prompt: secret");
+                  }
+                }));
+    assertEquals(Failures.MODEL_ERROR, cause.getType());
+    assertFalse(cause.getOriginalMessage().contains("secret"), cause.getOriginalMessage());
+    assertNull(cause.getCause());
+  }
+
+  @Test
   void aFailedModelCreationIsClassifiedAndSanitized() {
     ApplicationFailure cause =
         failure(

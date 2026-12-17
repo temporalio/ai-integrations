@@ -2,6 +2,7 @@ package io.temporal.langchain4j.activity;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -13,6 +14,7 @@ import io.temporal.activity.ActivityOptions;
 import io.temporal.common.RetryOptions;
 import io.temporal.failure.ActivityFailure;
 import io.temporal.failure.ApplicationFailure;
+import io.temporal.langchain4j.internal.Failures;
 import io.temporal.langchain4j.internal.McpCodec;
 import io.temporal.testing.TestActivityEnvironment;
 import java.lang.reflect.Proxy;
@@ -64,6 +66,9 @@ class McpActivitiesImplTest {
       };
   private final AtomicInteger asyncCalls = new AtomicInteger();
   private final AtomicInteger listCalls = new AtomicInteger();
+  private volatile int listCallsAtExecution = -1;
+  private volatile Map<String, Object> toolMetadata = Map.of();
+  private volatile Error executionError;
   private volatile long asyncDelayMillis;
   private final CountDownLatch releaseClose = new CountDownLatch(1);
   private volatile boolean blockClose;
@@ -95,10 +100,18 @@ class McpActivitiesImplTest {
                   case "listTools" -> {
                     listCalls.incrementAndGet();
                     yield List.of(
-                        ToolSpecification.builder().name("wait").description("Waits").build());
+                        ToolSpecification.builder()
+                            .name("wait")
+                            .description("Waits")
+                            .metadata(toolMetadata)
+                            .build());
                   }
                   case "executeToolAsync" -> {
                     asyncCalls.incrementAndGet();
+                    listCallsAtExecution = listCalls.get();
+                    if (executionError != null) {
+                      throw executionError;
+                    }
                     activityThread = Thread.currentThread();
                     callStarted.countDown();
                     // A slow dispatch, during which the cancellation arrives.
@@ -157,6 +170,46 @@ class McpActivitiesImplTest {
         RuntimeException.class,
         () -> activities.callMcpTool(new CallMcpToolInput("fake", "call-1", "wait", "{}")));
     assertTrue(pending.isCancelled(), "the client's future, and so the server call, is cancelled");
+  }
+
+  @Test
+  void aCallListsTheToolsOnItsOwnWorkerBeforeItRuns() {
+    // As on a worker that didn't run the discovery: DefaultMcpClient builds the Mcp-Param-*
+    // headers from its own tool list.
+    asyncSupported = false;
+    McpActivities activities = register(new McpActivitiesImpl(Map.of("fake", this::newClient)));
+
+    activities.callMcpTool(new CallMcpToolInput("fake", "call-1", "wait", "{}"));
+    assertEquals(1, listCallsAtExecution, "the tools are listed before the call is sent");
+  }
+
+  @Test
+  void toolsWhoseMetadataCannotCrossTheActivityBoundaryAreRefusedWithoutRetries() {
+    toolMetadata = Map.of("raw", new byte[] {1, 2});
+    McpActivities activities = register(new McpActivitiesImpl(Map.of("fake", this::newClient)));
+
+    ActivityFailure failure =
+        assertThrows(
+            ActivityFailure.class, () -> activities.listMcpTools(new ListMcpToolsInput("fake")));
+    ApplicationFailure cause = (ApplicationFailure) failure.getCause();
+    assertEquals(McpCodec.UNSUPPORTED_RESULT, cause.getType());
+    assertTrue(cause.isNonRetryable());
+    assertTrue(cause.getOriginalMessage().contains("'raw'"), cause.getOriginalMessage());
+  }
+
+  @Test
+  void anErrorThrownByTheClientIsSanitized() {
+    executionError = new AssertionError("token: secret");
+    McpActivities activities = register(new McpActivitiesImpl(Map.of("fake", this::newClient)));
+
+    ActivityFailure failure =
+        assertThrows(
+            ActivityFailure.class,
+            () -> activities.callMcpTool(new CallMcpToolInput("fake", "call-1", "wait", "{}")));
+    ApplicationFailure cause = (ApplicationFailure) failure.getCause();
+    assertEquals(Failures.MCP_ERROR, cause.getType());
+    assertFalse(cause.getOriginalMessage().contains("secret"), cause.getOriginalMessage());
+    assertNull(cause.getCause());
   }
 
   @Test

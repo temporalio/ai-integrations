@@ -9,9 +9,11 @@ import io.temporal.activity.Activity;
 import io.temporal.client.ActivityCompletionException;
 import io.temporal.failure.ApplicationFailure;
 import io.temporal.langchain4j.internal.Cancellations;
+import io.temporal.langchain4j.internal.ChatCodec;
 import io.temporal.langchain4j.internal.Failures;
 import io.temporal.langchain4j.internal.Heartbeats;
 import io.temporal.langchain4j.internal.McpCodec;
+import io.temporal.langchain4j.internal.ToolSpecificationCodec;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -97,10 +99,24 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
         throw completion;
       }
       List<ToolSpecification> tools = mcpClient.listTools();
-      return new ListMcpToolsOutput(tools.stream().map(ToolSpecification::toJson).toList());
+      return new ListMcpToolsOutput(tools.stream().map(ToolSpecificationCodec::encode).toList());
     } catch (ActivityCompletionException e) {
       throw e;
+    } catch (ChatCodec.UnsupportedValueException e) {
+      // The same tools can never cross the activity boundary, so retrying doesn't help.
+      log.warn("The tools of MCP client '{}' can't be sent to the workflow", input.client(), e);
+      throw ApplicationFailure.newNonRetryableFailure(
+          "The tools of MCP client '"
+              + input.client()
+              + "' can't be sent to the workflow: "
+              + e.getMessage(),
+          McpCodec.UNSUPPORTED_RESULT);
     } catch (RuntimeException e) {
+      throw Failures.mcpFailure("Listing the tools of MCP client '" + input.client() + "'", e);
+    } catch (VirtualMachineError e) {
+      throw e;
+    } catch (Error e) {
+      // Sanitized like an exception: the SDK would record the error's message and causes.
       throw Failures.mcpFailure("Listing the tools of MCP client '" + input.client() + "'", e);
     } finally {
       exit(client);
@@ -151,6 +167,11 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
           McpCodec.UNSUPPORTED_RESULT);
     } catch (RuntimeException e) {
       throw Failures.mcpFailure(subject, e);
+    } catch (VirtualMachineError e) {
+      throw e;
+    } catch (Error e) {
+      // Sanitized like an exception: the SDK would record the error's message and causes.
+      throw Failures.mcpFailure(subject, e);
     } finally {
       exit(client);
     }
@@ -169,6 +190,14 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
       Heartbeats heartbeats) {
     if (heartbeats.completion() != null) {
       // Cancelled while the client was being created: don't start a side-effecting call.
+      throw new CancellationException("Cancelled before the MCP tool call started");
+    }
+    // DefaultMcpClient builds a call's Mcp-Param-* headers, for the server's x-mcp-header
+    // parameters, from its own list of the tools, and sends none before it has one. Tools may
+    // have been listed on another worker, so list them here; the client answers from its cache
+    // unless that is turned off or the server reported a change.
+    client.listTools();
+    if (heartbeats.completion() != null) {
       throw new CancellationException("Cancelled before the MCP tool call started");
     }
     CompletableFuture<ToolExecutionResult> future =

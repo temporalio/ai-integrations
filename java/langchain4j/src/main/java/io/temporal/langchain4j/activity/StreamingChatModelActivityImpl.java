@@ -97,12 +97,12 @@ public final class StreamingChatModelActivityImpl implements StreamingChatModelA
         if (publisher != null) {
           publisher.failed(ModelStreamEvent.Kind.FAILED, e);
         }
-        if (e instanceof RuntimeException runtime
-            && !(e instanceof ModelStreamPublisher.PublishFailure)
-            && !(e instanceof ActivityCompletionException)) {
-          // Anything the provider threw or passed to onError, including an ApplicationFailure,
-          // is sanitized so its message, details and causes stay out of the history.
-          throw Failures.modelFailure(name, runtime);
+        if (!(e instanceof ModelStreamPublisher.PublishFailure)
+            && !(e instanceof ActivityCompletionException)
+            && !(e instanceof VirtualMachineError)) {
+          // Anything the provider threw or passed to onError, an Error or an ApplicationFailure
+          // included, is sanitized so its message, details and causes stay out of the history.
+          throw Failures.modelFailure(name, e);
         }
         throw e;
       }

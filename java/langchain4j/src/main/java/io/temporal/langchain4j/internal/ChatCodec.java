@@ -38,7 +38,8 @@ import javax.annotation.Nullable;
  * Messages and tool specifications use LangChain4j's own JSON forms, so every content type they
  * support, such as images and tool execution requests, crosses the activity boundary unchanged.
  * Message attributes are untyped in that form: the images and audio a model generated are given
- * their types back, and any other attribute that JSON would change is refused.
+ * their types back, and any other attribute that JSON would change is refused. Tool specifications
+ * go through {@link ToolSpecificationCodec}, which does the same for their metadata.
  */
 public final class ChatCodec {
 
@@ -58,7 +59,8 @@ public final class ChatCodec {
    * Encodes a request for the activity.
    *
    * @throws IllegalArgumentException if the request carries provider-specific parameters, which
-   *     only the provider's own model understands
+   *     only the provider's own model understands, or a message attribute or tool metadata value
+   *     that JSON would change
    */
   public static ChatInput encode(String model, ChatRequest request) {
     request.messages().forEach(ChatCodec::checkRoundTrip);
@@ -150,7 +152,7 @@ public final class ChatCodec {
         nullIfEmpty(parameters.stopSequences()),
         tools == null || tools.isEmpty()
             ? null
-            : tools.stream().map(ToolSpecification::toJson).toList(),
+            : tools.stream().map(ToolSpecificationCodec::encode).toList(),
         toolChoice == null ? null : toolChoice.name(),
         format == null ? null : encode(format));
   }
@@ -178,7 +180,7 @@ public final class ChatCodec {
             .stopSequences(parameters.stopSequences());
     if (parameters.toolSpecifications() != null) {
       builder.toolSpecifications(
-          parameters.toolSpecifications().stream().map(ToolSpecification::fromJson).toList());
+          parameters.toolSpecifications().stream().map(ToolSpecificationCodec::decode).toList());
     }
     if (parameters.toolChoice() != null) {
       builder.toolChoice(ToolChoice.valueOf(parameters.toolChoice()));
@@ -251,7 +253,7 @@ public final class ChatCodec {
         "A " + message.type() + " message can't cross the activity boundary unchanged", cause);
   }
 
-  private static boolean isJson(@Nullable Object value) {
+  static boolean isJson(@Nullable Object value) {
     if (value == null || value instanceof String || value instanceof Boolean) {
       return true;
     }

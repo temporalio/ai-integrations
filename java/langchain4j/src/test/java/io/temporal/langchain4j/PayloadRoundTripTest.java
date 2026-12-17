@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.langchain4j.agent.tool.SearchBehavior;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.data.audio.Audio;
@@ -14,6 +15,9 @@ import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.TextContent;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.mcp.client.McpIcon;
+import dev.langchain4j.mcp.client.McpIconTheme;
+import dev.langchain4j.mcp.client.McpToolMetadataKeys;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.request.DefaultChatRequestParameters;
 import dev.langchain4j.model.chat.request.ResponseFormat;
@@ -42,10 +46,12 @@ import io.temporal.langchain4j.activity.StreamingChatInput;
 import io.temporal.langchain4j.activity.StreamingChatOutput;
 import io.temporal.langchain4j.internal.ChatCodec;
 import io.temporal.langchain4j.internal.McpCodec;
+import io.temporal.langchain4j.internal.ToolSpecificationCodec;
 import io.temporal.langchain4j.model.ModelStreamEvent;
 import java.net.URI;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -381,5 +387,77 @@ class PayloadRoundTripTest {
     IllegalArgumentException error =
         assertThrows(IllegalArgumentException.class, () -> ChatCodec.encode("model", request));
     assertTrue(error.getMessage().contains("raw"), error.getMessage());
+  }
+
+  /** A tool as LangChain4j's MCP client lists it, with every metadata type it declares. */
+  private static ToolSpecification mcpToolWithTypedMetadata() {
+    Map<List<String>, String> headers = new LinkedHashMap<>();
+    headers.put(List.of("region"), "Region");
+    // A segment holding ", " tells a list key apart from its toString() form.
+    headers.put(List.of("filter", "a, b"), "Filter");
+    return ToolSpecification.builder()
+        .name("search")
+        .parameters(JsonObjectSchema.builder().addStringProperty("region").build())
+        .addMetadata(McpToolMetadataKeys.MCP_PARAM_HEADERS, headers)
+        .addMetadata(
+            McpToolMetadataKeys.ICONS,
+            List.of(
+                new McpIcon("image/png", List.of("48x48"), "https://example.com/a.png", null),
+                new McpIcon("image/svg+xml", null, "https://example.com/b.svg", McpIconTheme.DARK)))
+        .addMetadata(McpToolMetadataKeys.OUTPUT_SCHEMA, Map.of("type", "object"))
+        .addMetadata(McpToolMetadataKeys.READ_ONLY_HINT, true)
+        .build();
+  }
+
+  @Test
+  void mcpToolMetadataKeepsItsTypesFromTheActivity() {
+    ToolSpecification tool = mcpToolWithTypedMetadata();
+    ListMcpToolsOutput output =
+        roundTrip(
+            new ListMcpToolsOutput(List.of(ToolSpecificationCodec.encode(tool))),
+            ListMcpToolsOutput.class);
+
+    ToolSpecification back = ToolSpecificationCodec.decode(output.tools().get(0));
+    assertEquals(tool, back);
+    assertEquals(
+        tool.metadata().get(McpToolMetadataKeys.MCP_PARAM_HEADERS),
+        back.metadata().get(McpToolMetadataKeys.MCP_PARAM_HEADERS));
+  }
+
+  @Test
+  void mcpToolMetadataKeepsItsTypesToTheModel() {
+    ChatRequest request =
+        ChatRequest.builder()
+            .messages(UserMessage.from("Search"))
+            .toolSpecifications(mcpToolWithTypedMetadata())
+            .build();
+
+    assertEquals(request, roundTrip(request));
+  }
+
+  @Test
+  void aToolsSearchBehaviorKeepsItsType() {
+    ToolSpecification tool =
+        ToolSpecification.builder()
+            .name("lookup")
+            .addMetadata(ToolSpecification.METADATA_SEARCH_BEHAVIOR, SearchBehavior.ALWAYS_VISIBLE)
+            .build();
+    ChatRequest request =
+        ChatRequest.builder().messages(UserMessage.from("Hi")).toolSpecifications(tool).build();
+
+    assertEquals(request, roundTrip(request));
+  }
+
+  @Test
+  void toolMetadataThatJsonWouldChangeIsRefused() {
+    ToolSpecification tool =
+        ToolSpecification.builder().name("upload").addMetadata("key", new byte[] {1, 2}).build();
+    ChatRequest request =
+        ChatRequest.builder().messages(UserMessage.from("Hi")).toolSpecifications(tool).build();
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, () -> ChatCodec.encode("model", request));
+    assertTrue(error.getMessage().contains("'key'"), error.getMessage());
+    assertTrue(error.getMessage().contains("byte[]"), error.getMessage());
   }
 }

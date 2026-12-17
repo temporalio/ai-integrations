@@ -28,7 +28,8 @@ public record ChatInput(String model, String messages, @Nullable Parameters para
    * @param maxOutputTokens the maximum number of output tokens
    * @param stopSequences the stop sequences
    * @param toolSpecifications the tool specifications, each as written by {@code
-   *     ToolSpecification.toJson()}
+   *     ToolSpecification.toJson()}, with typed metadata kept as {@code ToolSpecificationCodec}
+   *     writes it
    * @param toolChoice the {@code ToolChoice} name
    * @param responseFormat the response format
    */

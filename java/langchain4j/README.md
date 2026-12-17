@@ -274,6 +274,11 @@ cancellable `executeToolAsync` when it has one (LangChain4j's `DefaultMcpClient`
 cancelled Activity with a heartbeat timeout, or one interrupted by `WorkerFactory.shutdownNow()`,
 also cancels the call on the server.
 
+Before each tool call, the worker asks its client for the tools. `DefaultMcpClient` builds the
+`Mcp-Param-*` headers of a server's `x-mcp-header` parameters from its own tool list, and the call
+may run on a worker that never listed the tools. The client answers from its cache, so this costs
+a request only after the server reported a change or with `cacheToolList(false)`.
+
 Tool errors reach the AI Service the way LangChain4j's MCP client reports them, so its tool error
 handlers apply:
 
@@ -361,6 +366,12 @@ The Activity input and result are built from LangChain4j's own JSON forms: messa
 format's JSON schema by LangChain4j's schema mapper. Every content type they support, such as
 images given as base64 data or URLs, crosses the Activity boundary unchanged.
 
+Tool metadata travels as JSON. A tool's `SearchBehavior` and the MCP client's `x-mcp-header`
+mappings and icons keep their types; any other metadata value must be a JSON value (string, number,
+boolean, list or map) that reads back the same. Otherwise sending the request fails in the
+workflow, and a `langchain4j.ListMcpTools` result fails without retries with the type
+`LangChain4jMcpUnsupportedResult`, naming the metadata key.
+
 The input carries the whole conversation, so a long conversation or inline images can exceed
 Temporal's payload size limit. Prefer image URLs over base64 data, and bound the chat memory. The
 `langchain4j.StreamingChat` result carries the partial output as well as the complete response, so
@@ -381,7 +392,7 @@ A provider error that LangChain4j marks as final (a `NonRetriableException`, suc
 streaming model, this includes an error passed to the handler's `onError`. The
 Activity's retry policy decides for every other error, such as `RateLimitException`. Creating the
 registered model on first use runs under the same heartbeats and failure handling, and an
-`ApplicationFailure` thrown by the model is converted the same way (it stays non-retryable if it was). The failure
+`ApplicationFailure` thrown by the model is converted the same way (it stays non-retryable if it was), as is an `Error` that the model throws or passes to `onError`, or that an MCP client throws, other than a `VirtualMachineError` such as `OutOfMemoryError`. The failure
 type is `LangChain4jModelError`. Its message names only the model and the exception class: the provider's message, stack trace and causes can hold request data, so they're logged on the worker and kept out of the workflow history. A workflow that names a model the worker doesn't serve fails with
 the non-retryable type `LangChain4jUnknownModel`.
 

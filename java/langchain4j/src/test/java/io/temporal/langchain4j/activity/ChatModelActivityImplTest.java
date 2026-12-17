@@ -84,6 +84,21 @@ class ChatModelActivityImplTest {
   }
 
   @Test
+  void anErrorThrownByTheModelIsSanitized() {
+    ChatModel model =
+        new ChatModel() {
+          @Override
+          public ChatResponse doChat(ChatRequest request) {
+            throw new AssertionError("prompt: secret");
+          }
+        };
+    ApplicationFailure cause = failure(() -> model);
+    assertEquals(Failures.MODEL_ERROR, cause.getType());
+    assertFalse(cause.getOriginalMessage().contains("secret"), cause.getOriginalMessage());
+    assertNull(cause.getCause());
+  }
+
+  @Test
   void aNonRetryableApplicationFailureFromTheModelStaysNonRetryable() {
     ChatModel model =
         new ChatModel() {

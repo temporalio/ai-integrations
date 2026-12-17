@@ -22,6 +22,7 @@ import io.temporal.langchain4j.activity.ListMcpToolsInput;
 import io.temporal.langchain4j.activity.McpActivities;
 import io.temporal.langchain4j.internal.Failures;
 import io.temporal.langchain4j.internal.McpCodec;
+import io.temporal.langchain4j.internal.ToolSpecificationCodec;
 import io.temporal.workflow.Workflow;
 import io.temporal.workflow.unsafe.WorkflowUnsafe;
 import java.time.Duration;
@@ -85,7 +86,7 @@ public final class TemporalMcpClient implements McpClient {
   public List<ToolSpecification> listTools() {
     McpActivities activities = activities("ListMcpTools: " + name);
     return activities.listMcpTools(new ListMcpToolsInput(name)).tools().stream()
-        .map(ToolSpecification::fromJson)
+        .map(ToolSpecificationCodec::decode)
         .toList();
   }
 
