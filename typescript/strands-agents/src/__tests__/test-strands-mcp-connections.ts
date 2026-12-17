@@ -1,11 +1,21 @@
-import type { JSONValue, McpClient } from '@strands-agents/sdk';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { McpClient, type JSONValue } from '@strands-agents/sdk';
 import type { TestFn } from 'ava';
-import { ApplicationFailure, defaultPayloadConverter } from '@temporalio/common';
+import { WorkflowFailedError } from '@temporalio/client';
+import { ApplicationFailure, CancelledFailure, defaultPayloadConverter } from '@temporalio/common';
 import type { BaseContext } from '@temporalio/test-helpers';
 import { test as anyTest, helpers } from '@temporalio/test-helpers';
-import { StrandsPlugin, TemporalMCPClient } from '..';
+import { StrandsPlugin, TemporalMCPClient, TemporalMCPTool } from '..';
 import { setupTestEnv, StubMcpClient, StubModel, textTurn, toolCallTurn } from './helpers/strands';
-import { failingMcpToolAgent, mcpAgent, mcpFactoryArgumentsAgent } from './workflows/strands';
+import {
+  cancellableMcpToolAgent,
+  failingMcpToolAgent,
+  invalidMcpFactoryArgument,
+  mcpAgent,
+  mcpFactoryArgumentsAgent,
+} from './workflows/strands';
 
 const test = anyTest as TestFn<BaseContext>;
 
@@ -33,13 +43,97 @@ test('factory arguments must survive JSON serialization', (t) => {
     Object.defineProperty({}, 'scope', { value: 'read' }),
     cycle,
   ];
+  const constructors = [
+    (factoryArgument: JSONValue) => new TemporalMCPClient({ server: 'files', factoryArgument }),
+    (factoryArgument: JSONValue) =>
+      new TemporalMCPTool('files', { name: 'listFiles', description: 'List files' }, {}, undefined, factoryArgument),
+  ];
   for (const value of invalid) {
-    t.throws(() => new TemporalMCPClient({ server: 'files', factoryArgument: { value } as JSONValue }), {
-      instanceOf: TypeError,
-      message: "factoryArgument for MCP server 'files' must be JSON data.",
-    });
+    for (const construct of constructors) {
+      const err = t.throws(() => construct({ value } as JSONValue), {
+        instanceOf: ApplicationFailure,
+        message: "factoryArgument for MCP server 'files' must be JSON data.",
+      });
+      t.is(err?.type, 'MCPClientFactoryArgumentError');
+      t.true(err?.nonRetryable);
+    }
   }
   t.is(toJSONCalls, 0);
+});
+
+test('invalid MCP factory arguments fail the Workflow Run before it schedules an Activity', async (t) => {
+  const { createWorker, startWorkflow } = helpers(t);
+  const worker = await createWorker({ plugins: [new StrandsPlugin()] });
+  await worker.runUntil(async () => {
+    for (const entryPoint of ['client', 'tool'] as const) {
+      const handle = await startWorkflow(invalidMcpFactoryArgument, {
+        args: [entryPoint],
+        workflowExecutionTimeout: '10 seconds',
+      });
+      const err = await t.throwsAsync(handle.result(), { instanceOf: WorkflowFailedError });
+      const failure = err?.cause;
+      t.true(failure instanceof ApplicationFailure);
+      if (!(failure instanceof ApplicationFailure)) continue;
+      t.is(failure.type, 'MCPClientFactoryArgumentError');
+      t.is(failure.message, "factoryArgument for MCP server 'files' must be JSON data.");
+      t.true(failure.nonRetryable);
+      const { events } = await handle.fetchHistory();
+      t.false(events!.some((event) => event.workflowTaskFailedEventAttributes));
+      t.false(events!.some((event) => event.activityTaskScheduledEventAttributes));
+    }
+  });
+});
+
+test('a direct MCP tool snapshots its argument and the SDK abort cancels its Activity', async (t) => {
+  t.timeout(45_000);
+  const { createWorker, startWorkflow } = helpers(t);
+  let toolStarted!: () => void;
+  const started = new Promise<void>((resolve) => (toolStarted = resolve));
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  // eslint-disable-next-line @typescript-eslint/no-deprecated
+  const server = new Server({ name: 'test', version: '1.0.0' }, { capabilities: { tools: {} } });
+  server.setRequestHandler(CallToolRequestSchema, async (_request, { signal }) => {
+    await new Promise<void>((resolve) => {
+      signal.addEventListener('abort', () => resolve(), { once: true });
+      toolStarted();
+    });
+    return { content: [] };
+  });
+  await server.connect(serverTransport);
+  t.teardown(() => server.close());
+
+  let receivedArgument: unknown;
+  const worker = await createWorker({
+    plugins: [
+      new StrandsPlugin({
+        models: { test: () => new StubModel([toolCallTurn('listFiles', 'call_1', {}), textTurn('done')]) },
+        mcpClientsWithFactoryArgument: {
+          cancellableMcp: (argument) => {
+            receivedArgument = argument;
+            return new McpClient({ transport: clientTransport });
+          },
+        },
+      }),
+    ],
+  });
+  await worker.runUntil(async () => {
+    const handle = await startWorkflow(cancellableMcpToolAgent, { workflowExecutionTimeout: '30 seconds' });
+    const result = handle.result();
+    await Promise.race([started, result]);
+    await handle.cancel();
+    const err = await t.throwsAsync(result, { instanceOf: WorkflowFailedError });
+    t.true(err?.cause instanceof CancelledFailure);
+    t.deepEqual(receivedArgument, { caller: 'original' });
+
+    const { events } = await handle.fetchHistory();
+    const toolActivity = events!.find(
+      (event) =>
+        event.activityTaskScheduledEventAttributes?.activityType?.name === 'cancellableMcp-callToolWithFactoryArgument'
+    );
+    const cancelledIds = events!.flatMap((event) => event.activityTaskCanceledEventAttributes?.scheduledEventId ?? []);
+    t.true(cancelledIds.some((id) => id.toString() === toolActivity?.eventId?.toString()));
+    t.true(events!.some((event) => event.workflowExecutionCanceledEventAttributes));
+  });
 });
 
 test('TemporalMCPClient lists and calls tools through per-server activities', async (t) => {

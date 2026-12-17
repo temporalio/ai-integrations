@@ -37,6 +37,7 @@ import { WorkflowStream } from '@temporalio/workflow-streams/workflow';
 import {
   TemporalAgent,
   TemporalMCPClient,
+  TemporalMCPTool,
   TemporalModel,
   type ActivityAsToolOptions,
   type TemporalAgentOptions,
@@ -369,6 +370,33 @@ export async function mcpFactoryArgumentsAgent(factoryArguments: JSONValue[]): P
     results.push(await mcpAgent('list files', 'perCaller', true, argument));
   }
   return results;
+}
+
+export async function invalidMcpFactoryArgument(entryPoint: 'client' | 'tool'): Promise<void> {
+  const factoryArgument = { value: NaN };
+  if (entryPoint === 'client') {
+    void new TemporalMCPClient({ server: 'files', factoryArgument });
+  } else {
+    void new TemporalMCPTool('files', { name: 'listFiles', description: 'List files' }, {}, undefined, factoryArgument);
+  }
+}
+
+export async function cancellableMcpToolAgent(): Promise<string> {
+  const factoryArgument = { caller: 'original' };
+  const tool = new TemporalMCPTool(
+    'cancellableMcp',
+    { name: 'listFiles', description: 'List files' },
+    {
+      startToCloseTimeout: '20 seconds',
+      heartbeatTimeout: '5 seconds',
+      cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+    },
+    undefined,
+    factoryArgument
+  );
+  factoryArgument.caller = 'edited';
+  const agent = new TemporalAgent({ model: 'test', printer: false, tools: [tool] });
+  return (await agent.invoke('list files')).toString();
 }
 
 /**

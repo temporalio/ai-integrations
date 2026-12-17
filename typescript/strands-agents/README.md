@@ -411,9 +411,11 @@ const plugin = new StrandsPlugin({
 
 The argument travels through `{name}-listToolsWithFactoryArgument` and `{name}-callToolWithFactoryArgument`. During a rolling upgrade, only Workers that register these Activity types can execute the calls. A handle without an argument selects `mcpClients`. Register the server in both maps if it needs to serve both kinds of handles. A missing factory in the selected map fails the Activity without retries with type `MCPClientFactoryArgumentError`.
 
-Use JSON data such as a string ID or a plain object. The handle takes a copy when constructed and rejects values with properties that JSON would discard, such as named properties on arrays. The argument is recorded in each MCP Activity input in Workflow History, so keep it small and resolve tokens and other secrets on the Worker. Large arguments, tool schemas, tool arguments, and tool results can exceed Temporal's payload size limit.
+Use JSON data such as a string ID or a plain object. Both `TemporalMCPClient` and `TemporalMCPTool` take a copy when constructed. Invalid data, including named properties on arrays that JSON would discard, raises a non-retryable `ApplicationFailure` of type `MCPClientFactoryArgumentError`. The argument is recorded in each MCP Activity input in Workflow History, so keep it small and resolve tokens and other secrets on the Worker. Large arguments, tool schemas, tool arguments, and tool results can exceed Temporal's payload size limit.
 
 With `factoryArgument`, the Worker reuses one connection per server, Workflow Run, and JSON-encoded argument. A different Run (including Continue-As-New) or argument opens its own connection. The connection lives in the plugin's Worker process and follows `mcpConnectionIdleTimeout`. If an MCP session expires, a call fails, or an Activity lands on another Worker process, the factory can open a new session. Applications that add `factoryArgument` to an existing Workflow should deploy that Workflow change with patching or Worker Versioning if in-flight runs need to retain their original MCP configuration.
+
+Set `activityOptions.heartbeatTimeout` to let a running remote MCP Activity receive cancellation through its heartbeats. The Worker passes its cancellation signal to MCP tool calls. If the request rejects on abort, the Activity reports Temporal's cancellation reason.
 
 ## Observability
 

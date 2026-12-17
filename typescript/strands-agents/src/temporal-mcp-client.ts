@@ -133,8 +133,7 @@ export class TemporalMCPClient extends McpClient {
   constructor(options: TemporalMCPClientOptions) {
     super({ transport: STUB_TRANSPORT });
     this.server = options.server;
-    const argument = options.factoryArgument;
-    this.factoryArgument = argument === undefined ? undefined : copyFactoryArgument(this.server, argument);
+    this.factoryArgument = copyFactoryArgument(this.server, options.factoryArgument);
     this.activityOptions = options.activityOptions ?? {};
     this.cacheTools = options.cacheTools ?? false;
     this.prefix = options.prefix;
@@ -383,8 +382,13 @@ export type McpClientRegistration =
   | { withFactoryArgument: false; factory: (() => McpClient) | undefined }
   | { withFactoryArgument: true; factory: McpClientFactory | undefined };
 
-function copyFactoryArgument(server: string, argument: JSONValue): JSONValue {
-  const invalid = new TypeError(`factoryArgument for MCP server '${server}' must be JSON data.`);
+/** Validates and snapshots the argument before it can be changed or encoded as a payload. */
+export function copyFactoryArgument(server: string, argument: JSONValue | undefined): JSONValue | undefined {
+  if (argument === undefined) return undefined;
+  const invalid = ApplicationFailure.nonRetryable(
+    `factoryArgument for MCP server '${server}' must be JSON data.`,
+    'MCPClientFactoryArgumentError'
+  );
   const parents = new Set<object>();
 
   function copy(value: unknown): JSONValue {
@@ -435,12 +439,8 @@ function connectionParameters(
       'MCPClientFactoryArgumentError'
     );
   }
-  try {
-    const argument = copyFactoryArgument(server, factoryArgument);
-    return { key: JSON.stringify([server, namespace, workflowExecution.runId, argument]), argument };
-  } catch (err) {
-    throw ApplicationFailure.nonRetryable((err as TypeError).message, 'MCPClientFactoryArgumentError');
-  }
+  const argument = copyFactoryArgument(server, factoryArgument);
+  return { key: JSON.stringify([server, namespace, workflowExecution.runId, argument]), argument };
 }
 
 /**
@@ -713,6 +713,7 @@ export function buildCallToolActivity(
   const name = callToolActivityName(server, registration.withFactoryArgument);
   const fn = autoHeartbeat(async (input: CallToolInput): Promise<JSONValue> => {
     const ctx = ActivityContext.current();
+    const signal = ctx.cancellationSignal;
     ctx.log.debug(`Calling MCP tool ${input.toolName} on server ${server}`, {
       activityId: ctx.info.activityId,
     });
@@ -724,7 +725,12 @@ export function buildCallToolActivity(
     const tool = { name: input.toolName } as unknown as Parameters<McpClient['callTool']>[0];
     try {
       const client = await record.client;
-      return await client.callTool(tool, input.args, { signal: ctx.cancellationSignal });
+      signal.throwIfAborted();
+      return await client.callTool(tool, input.args, { signal }).catch((err: unknown) => {
+        // MCP can wrap the abort reason in a protocol error. The Worker needs its cancellation reason.
+        signal.throwIfAborted();
+        throw err;
+      });
     } catch (err) {
       // The session may be broken; stop handing it out so the next call
       // reconnects. It is closed once the calls still using it have finished.

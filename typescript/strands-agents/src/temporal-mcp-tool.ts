@@ -3,7 +3,7 @@ import type { JSONValue, ToolContext, ToolSpec, ToolStreamGenerator } from '@str
 import * as workflow from '@temporalio/workflow';
 import type { ActivityOptions } from '@temporalio/workflow';
 import type { CallToolInput, McpToolInfo } from './temporal-mcp-client';
-import { callToolActivityName } from './temporal-mcp-client';
+import { callToolActivityName, copyFactoryArgument } from './temporal-mcp-client';
 import { activityErrorResult } from './temporal-activity-tool';
 import { toJsonSchema } from './json-schema';
 
@@ -26,16 +26,18 @@ export class TemporalMCPTool extends Tool {
   /** The tool's name on the MCP server, which a `prefix` does not change. */
   readonly serverToolName: string;
   private readonly activityOptions: ActivityOptions;
+  private readonly factoryArgument: JSONValue | undefined;
 
   constructor(
     server: string,
     info: McpToolInfo,
     activityOptions: ActivityOptions,
     prefix?: string,
-    private readonly factoryArgument?: JSONValue
+    factoryArgument?: JSONValue
   ) {
     super();
     this.server = server;
+    this.factoryArgument = copyFactoryArgument(server, factoryArgument);
     this.serverToolName = info.name;
     this.name = prefix ? `${prefix}_${info.name}` : info.name;
     this.description = info.description || `Tool which performs ${info.name}`;
