@@ -58,7 +58,7 @@ export class TemporalMCPTool extends Tool {
       ...this.activityOptions,
     });
     try {
-      const raw = await activities[callToolActivityName(this.server)]!({
+      const raw = await activities[callToolActivityName(this.server, this.factoryArgument !== undefined)]!({
         toolName: this.serverToolName,
         args: input,
         ...(this.factoryArgument === undefined ? {} : { factoryArgument: this.factoryArgument }),

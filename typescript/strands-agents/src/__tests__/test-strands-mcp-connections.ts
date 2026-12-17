@@ -14,6 +14,7 @@ setupTestEnv(test);
 test('factory arguments must survive JSON serialization', (t) => {
   const cycle: Record<string, JSONValue> = {};
   cycle.self = cycle;
+  let toJSONCalls = 0;
   const invalid = [
     new Uint8Array([1]),
     new URL('https://example.test'),
@@ -21,6 +22,15 @@ test('factory arguments must survive JSON serialization', (t) => {
     new AbortController().signal,
     Number.NaN,
     [undefined],
+    Object.assign(['files'], { scope: 'read' }),
+    Object.assign(['files'], {
+      toJSON: () => {
+        toJSONCalls++;
+        return ['files'];
+      },
+    }),
+    { [Symbol('scope')]: 'read' },
+    Object.defineProperty({}, 'scope', { value: 'read' }),
     cycle,
   ];
   for (const value of invalid) {
@@ -29,6 +39,7 @@ test('factory arguments must survive JSON serialization', (t) => {
       message: "factoryArgument for MCP server 'files' must be JSON data.",
     });
   }
+  t.is(toJSONCalls, 0);
 });
 
 test('TemporalMCPClient lists and calls tools through per-server activities', async (t) => {
@@ -44,7 +55,8 @@ test('TemporalMCPClient lists and calls tools through per-server activities', as
       return super.callTool(tool, args);
     }
   }
-  const factory = (...args: unknown[]): McpClient => {
+  // An existing factory can have an optional typed parameter and still be called with no arguments.
+  const factory = (...args: [config?: { path: string }]): McpClient => {
     t.deepEqual(args, []);
     return new CapturingMcpClient([
       {
@@ -99,7 +111,7 @@ test('MCP activities reuse a connection only within its factory argument and Wor
               ]).flat()
             ),
         },
-        mcpClients: {
+        mcpClientsWithFactoryArgument: {
           perCaller: (argument) => {
             const requests: string[] = [];
             sessions.push({ argument, requests });
@@ -131,6 +143,14 @@ test('MCP activities reuse a connection only within its factory argument and Wor
   await worker.runUntil(async () => {
     const first = await startWorkflow(mcpFactoryArgumentsAgent, { args: [[alice]] });
     t.deepEqual(await first.result(), ['done']);
+    const names = (await first.fetchHistory()).events
+      ?.map((event) => event.activityTaskScheduledEventAttributes?.activityType?.name)
+      .filter((name) => name?.startsWith('perCaller-'));
+    t.deepEqual(names, [
+      'perCaller-listToolsWithFactoryArgument',
+      'perCaller-callToolWithFactoryArgument',
+      'perCaller-callToolWithFactoryArgument',
+    ]);
     const second = await startWorkflow(mcpFactoryArgumentsAgent, {
       workflowId: first.workflowId,
       args: [[alice, bob, alice]],

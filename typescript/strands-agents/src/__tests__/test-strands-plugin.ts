@@ -2,9 +2,11 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { McpClient, Model } from '@strands-agents/sdk';
 import type { TestFn } from 'ava';
+import { ApplicationFailure } from '@temporalio/common';
 import { SimplePlugin } from '@temporalio/plugin';
 import type { BaseContext } from '@temporalio/test-helpers';
 import { test as anyTest } from '@temporalio/test-helpers';
+import { MockActivityEnvironment } from '@temporalio/testing';
 import { NativeConnection, Worker, type WorkerOptions } from '@temporalio/worker';
 import { StrandsPlugin } from '..';
 import { setupTestEnv, StubMcpClient, StubModel } from './helpers/strands';
@@ -61,6 +63,55 @@ test('StrandsPlugin refuses to replace a different Activity with the same name',
   const both = new StrandsPlugin({ mcpClients: { gamma: beta } }).configureWorker(withBeta).activities as Activities;
   t.is(typeof both['beta-callTool'], 'function');
   t.is(typeof both['gamma-callTool'], 'function');
+});
+
+test('MCP Activities reject mismatched factory arguments before opening a connection', async (t) => {
+  let factoryCalls = 0;
+  const factory = () => {
+    factoryCalls++;
+    return new StubMcpClient([]);
+  };
+  const plugin = new StrandsPlugin({
+    mcpClients: { shared: factory },
+    mcpClientsWithFactoryArgument: { scoped: factory },
+  });
+  type Activity = (input: { factoryArgument?: string; toolName: string; args: object }) => Promise<unknown>;
+  const activities = plugin.configureWorker({ taskQueue: 'q' } as WorkerOptions).activities as Record<string, Activity>;
+  const tool = { toolName: 'echo', args: {} };
+
+  for (const operation of ['listTools', 'callTool']) {
+    const cases = [
+      {
+        name: `shared-${operation}WithFactoryArgument`,
+        input: { ...tool, factoryArgument: 'caller' },
+        message: "No factory for MCP server 'shared' is registered in StrandsPlugin.mcpClientsWithFactoryArgument.",
+      },
+      {
+        name: `scoped-${operation}`,
+        input: tool,
+        message: "No factory for MCP server 'scoped' is registered in StrandsPlugin.mcpClients.",
+      },
+      {
+        name: `shared-${operation}`,
+        input: { ...tool, factoryArgument: 'caller' },
+        message: "This Activity for MCP server 'shared' does not accept factoryArgument.",
+      },
+      {
+        name: `scoped-${operation}WithFactoryArgument`,
+        input: tool,
+        message: "This Activity for MCP server 'scoped' requires factoryArgument.",
+      },
+    ];
+    for (const { name, input, message } of cases) {
+      const error = await t.throwsAsync(new MockActivityEnvironment().run(activities[name]!, input), {
+        instanceOf: ApplicationFailure,
+        message,
+      });
+      t.is(error?.type, 'MCPClientFactoryArgumentError');
+      t.true(error?.nonRetryable);
+    }
+  }
+  t.is(factoryCalls, 0);
 });
 
 test('runWorker refuses an Activity that a later plugin replaced, before polling', async (t) => {

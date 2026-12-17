@@ -134,8 +134,7 @@ export class TemporalMCPClient extends McpClient {
     super({ transport: STUB_TRANSPORT });
     this.server = options.server;
     const argument = options.factoryArgument;
-    this.factoryArgument =
-      argument === undefined ? undefined : (JSON.parse(serializeFactoryArgument(this.server, argument)) as JSONValue);
+    this.factoryArgument = argument === undefined ? undefined : copyFactoryArgument(this.server, argument);
     this.activityOptions = options.activityOptions ?? {};
     this.cacheTools = options.cacheTools ?? false;
     this.prefix = options.prefix;
@@ -165,7 +164,7 @@ export class TemporalMCPClient extends McpClient {
       startToCloseTimeout: '10 minutes',
       ...this.activityOptions,
     });
-    const infos = await activities[listToolsActivityName(this.server)]!({
+    const infos = await activities[listToolsActivityName(this.server, this.factoryArgument !== undefined)]!({
       server: this.server,
       ...(this.factoryArgument === undefined ? {} : { factoryArgument: this.factoryArgument }),
     });
@@ -368,39 +367,67 @@ function duplicateToolName(name: string, other: string, source: string): ToolVal
   return new ToolValidationError(`${refused} ${source}`);
 }
 
-export function listToolsActivityName(server: string): string {
-  return `${server}-listTools`;
+// Workers that only register the original names must never run an argument-bearing call.
+export function listToolsActivityName(server: string, withFactoryArgument: boolean): string {
+  return withFactoryArgument ? `${server}-listToolsWithFactoryArgument` : `${server}-listTools`;
 }
 
-export function callToolActivityName(server: string): string {
-  return `${server}-callTool`;
+export function callToolActivityName(server: string, withFactoryArgument: boolean): string {
+  return withFactoryArgument ? `${server}-callToolWithFactoryArgument` : `${server}-callTool`;
 }
 
 /** A worker-side MCP client factory. Its argument comes from a Workflow payload. */
-export type McpClientFactory = (factoryArgument?: unknown) => McpClient;
+export type McpClientFactory = (factoryArgument: unknown) => McpClient;
 
-function serializeFactoryArgument(server: string, argument: JSONValue): string {
-  try {
-    return JSON.stringify(argument, function (this: object, key, value: unknown) {
-      // JSON.stringify runs toJSON before the replacer. Check the original value too.
-      const original: unknown = Object.getOwnPropertyDescriptor(this, key)?.value;
-      if (Object.is(original, value)) {
-        if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
-        if (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0)) return value;
-        if (typeof value === 'object' && value !== null) {
-          const prototype: unknown = Object.getPrototypeOf(value);
-          if (prototype === Object.prototype || prototype === null || prototype === Array.prototype) return value;
-        }
+export type McpClientRegistration =
+  | { withFactoryArgument: false; factory: (() => McpClient) | undefined }
+  | { withFactoryArgument: true; factory: McpClientFactory | undefined };
+
+function copyFactoryArgument(server: string, argument: JSONValue): JSONValue {
+  const invalid = new TypeError(`factoryArgument for MCP server '${server}' must be JSON data.`);
+  const parents = new Set<object>();
+
+  function copy(value: unknown): JSONValue {
+    if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+    if (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0)) return value;
+    if (typeof value !== 'object' || parents.has(value)) throw invalid;
+
+    // Read own data properties so accessors and toJSON cannot change the value being validated.
+    const copyProperty = (key: string): JSONValue => {
+      const property = Object.getOwnPropertyDescriptor(value, key);
+      if (property === undefined || !('value' in property)) throw invalid;
+      return copy(property.value);
+    };
+
+    parents.add(value);
+    try {
+      const prototype: unknown = Object.getPrototypeOf(value);
+      const ownKeyCount = Reflect.ownKeys(value).length;
+      if (Array.isArray(value)) {
+        // Only the dense indices and the built-in length property can be represented in JSON.
+        if (prototype !== Array.prototype || ownKeyCount !== value.length + 1) throw invalid;
+        return Array.from({ length: value.length }, (_, index) => copyProperty(String(index)));
       }
-      throw new TypeError();
-    });
+      const keys = Object.keys(value);
+      if ((prototype !== Object.prototype && prototype !== null) || ownKeyCount !== keys.length) throw invalid;
+      return Object.fromEntries(keys.map((key) => [key, copyProperty(key)]));
+    } finally {
+      parents.delete(value);
+    }
+  }
+
+  try {
+    return copy(argument);
   } catch {
-    throw new TypeError(`factoryArgument for MCP server '${server}' must be JSON data.`);
+    throw invalid;
   }
 }
 
-function connectionKey(server: string, factoryArgument: JSONValue | undefined): string {
-  if (factoryArgument === undefined) return JSON.stringify([server]);
+function connectionParameters(
+  server: string,
+  factoryArgument: JSONValue | undefined
+): { key: string; argument: JSONValue | undefined } {
+  if (factoryArgument === undefined) return { key: JSON.stringify([server]), argument: undefined };
   const { namespace, workflowExecution } = activityInfo();
   if (workflowExecution === undefined) {
     throw ApplicationFailure.nonRetryable(
@@ -409,8 +436,8 @@ function connectionKey(server: string, factoryArgument: JSONValue | undefined): 
     );
   }
   try {
-    const argument = serializeFactoryArgument(server, factoryArgument);
-    return JSON.stringify([server, namespace, workflowExecution.runId, argument]);
+    const argument = copyFactoryArgument(server, factoryArgument);
+    return { key: JSON.stringify([server, namespace, workflowExecution.runId, argument]), argument };
   } catch (err) {
     throw ApplicationFailure.nonRetryable((err as TypeError).message, 'MCPClientFactoryArgumentError');
   }
@@ -424,15 +451,15 @@ function connectionKey(server: string, factoryArgument: JSONValue | undefined): 
  */
 export function buildListToolsActivity(
   server: string,
-  factory: McpClientFactory,
+  registration: McpClientRegistration,
   connections: McpConnections
 ): (input: ListToolsInput) => Promise<McpToolInfo[]> {
-  const name = listToolsActivityName(server);
+  const name = listToolsActivityName(server, registration.withFactoryArgument);
   const fn = autoHeartbeat(async (input: ListToolsInput): Promise<McpToolInfo[]> => {
-    const record = connections.acquire(server, factory, input?.factoryArgument);
+    const record = connections.acquire(server, registration, input?.factoryArgument);
     try {
       const client = await record.client;
-      refuseFactoryPrefix(server, client);
+      refuseFactoryPrefix(server, client, registration.withFactoryArgument);
       const tools = await client.listTools();
       return tools.map((t) => ({
         name: t.name,
@@ -457,12 +484,13 @@ export function buildListToolsActivity(
 
 // A prefix on the factory's McpClient renames the tools the agent sees, and the callTool activity
 // then asks the server for those names. Refuse it, retryably, so a run waits for a fixed worker.
-function refuseFactoryPrefix(server: string, client: McpClient): void {
+function refuseFactoryPrefix(server: string, client: McpClient, withFactoryArgument: boolean): void {
   // Strands' McpClient keeps the option in a private field.
   const prefix = (client as unknown as { _prefix?: string })._prefix;
   if (prefix) {
+    const option = withFactoryArgument ? 'mcpClientsWithFactoryArgument' : 'mcpClients';
     throw new Error(
-      `The McpClient that the StrandsPlugin mcpClients factory returns for MCP server '${server}' sets ` +
+      `The McpClient that the StrandsPlugin ${option} factory returns for MCP server '${server}' sets ` +
         `prefix '${prefix}'. Set it on the workflow-side TemporalMCPClient instead: ` +
         `new TemporalMCPClient({ server: '${server}', prefix: '${prefix}' }).`
     );
@@ -577,8 +605,23 @@ export class McpConnections {
    * Concurrent first-callers dedupe onto a single connect handshake by awaiting
    * the same record. Every caller must {@link release} once its call completes.
    */
-  acquire(server: string, factory: McpClientFactory, factoryArgument: JSONValue | undefined): ConnectionRecord {
-    const key = connectionKey(server, factoryArgument);
+  acquire(server: string, registration: McpClientRegistration, factoryArgument: JSONValue | undefined): ConnectionRecord {
+    const { factory, withFactoryArgument } = registration;
+    if (withFactoryArgument !== (factoryArgument !== undefined)) {
+      const requirement = withFactoryArgument ? 'requires' : 'does not accept';
+      throw ApplicationFailure.nonRetryable(
+        `This Activity for MCP server '${server}' ${requirement} factoryArgument.`,
+        'MCPClientFactoryArgumentError'
+      );
+    }
+    if (factory === undefined) {
+      const option = withFactoryArgument ? 'mcpClientsWithFactoryArgument' : 'mcpClients';
+      throw ApplicationFailure.nonRetryable(
+        `No factory for MCP server '${server}' is registered in StrandsPlugin.${option}.`,
+        'MCPClientFactoryArgumentError'
+      );
+    }
+    const { key, argument } = connectionParameters(server, factoryArgument);
     let record = this.records.get(key);
     if (record === undefined) {
       const entry: ConnectionRecord = {
@@ -587,7 +630,7 @@ export class McpConnections {
         retired: false,
         client: (async () => {
           // Preserve the zero-argument call for existing factories.
-          const client = factoryArgument === undefined ? factory() : factory(factoryArgument);
+          const client = withFactoryArgument ? factory(argument) : factory();
           if (
             client == null ||
             typeof client.connect !== 'function' ||
@@ -664,16 +707,16 @@ export class McpConnections {
  */
 export function buildCallToolActivity(
   server: string,
-  factory: McpClientFactory,
+  registration: McpClientRegistration,
   connections: McpConnections
 ): (input: CallToolInput) => Promise<JSONValue> {
-  const name = callToolActivityName(server);
+  const name = callToolActivityName(server, registration.withFactoryArgument);
   const fn = autoHeartbeat(async (input: CallToolInput): Promise<JSONValue> => {
     const ctx = ActivityContext.current();
     ctx.log.debug(`Calling MCP tool ${input.toolName} on server ${server}`, {
       activityId: ctx.info.activityId,
     });
-    const record = connections.acquire(server, factory, input.factoryArgument);
+    const record = connections.acquire(server, registration, input.factoryArgument);
     // Dispatch by name without re-listing tools on the connection: the agent
     // already has the schema from `listTools`, and `McpClient.callTool` only
     // reads `tool.name` to build the request. A minimal `{ name }` matches the

@@ -1,4 +1,4 @@
-import { BedrockModel, type Model } from '@strands-agents/sdk';
+import { BedrockModel, type McpClient, type Model } from '@strands-agents/sdk';
 import type { Duration } from '@temporalio/common';
 import { msOptionalToNumber } from '@temporalio/common/lib/time';
 import type { Context as ActivityContext } from '@temporalio/activity';
@@ -21,11 +21,10 @@ import {
 import {
   buildCallToolActivity,
   buildListToolsActivity,
-  callToolActivityName,
   describeValue,
-  listToolsActivityName,
   MCP_CONNECTION_IDLE_MS,
   type McpClientFactory,
+  type McpClientRegistration,
   McpConnections,
 } from './temporal-mcp-client';
 
@@ -54,14 +53,18 @@ const REMEDY =
  *   If omitted, the plugin registers a single `BedrockModel` factory under
  *   the name `'bedrock'` to match Strands' own implicit default.
  *
- * - `mcpClients` — name → MCP client factory map. Workflow-side
- *   `TemporalMCPClient({ server: 'name' })` selects a factory by name; the
- *   per-server `{name}-listTools` and `{name}-callTool` activities reuse a
- *   lazily-opened connection for each server. A `factoryArgument` is passed as the
- *   factory's only argument and scopes the connection to that argument and Workflow
- *   Run ID. Connections belong to this plugin instance and close when the last
- *   worker using it stops. Tools are enumerated live on each
- *   `listTools`. By default (`TemporalMCPClient`'s `cacheTools: false`) the
+ * - `mcpClients` — name → zero-argument MCP client factory map. The per-server
+ *   `{name}-listTools` and `{name}-callTool` Activities reuse a connection for
+ *   each server. `TemporalMCPClient({ server: 'name' })` selects that factory.
+ *
+ * - `mcpClientsWithFactoryArgument` — name → MCP client factory map for
+ *   `TemporalMCPClient({ server: 'name', factoryArgument })`. The factory receives
+ *   the argument as its only parameter, and the connection is scoped to that
+ *   argument and Workflow Run ID.
+ *
+ *   Connections belong to this plugin instance and close when the last Worker
+ *   using it stops. Tools are enumerated live on each `listTools`. By default
+ *   (`TemporalMCPClient`'s `cacheTools: false`) the
  *   agent re-lists on each turn, so it picks up MCP-server changes (including
  *   redeploys) mid-workflow without restarting the worker; set `cacheTools:
  *   true` to list once at the start of the workflow instead.
@@ -75,7 +78,8 @@ const REMEDY =
  */
 export interface StrandsPluginOptions {
   models?: Record<string, () => Model>;
-  mcpClients?: Record<string, McpClientFactory>;
+  mcpClients?: Record<string, () => McpClient>;
+  mcpClientsWithFactoryArgument?: Record<string, McpClientFactory>;
   mcpConnectionIdleTimeout?: Duration;
 }
 
@@ -153,23 +157,32 @@ export class StrandsPlugin extends SimplePlugin {
       activitySources.set(fn, [name, ...modelSources]);
     }
 
-    const mcpClients = options.mcpClients ?? {};
+    const mcpClients = new Map(Object.entries(options.mcpClients ?? {}));
+    const mcpClientsWithFactoryArgument = new Map(Object.entries(options.mcpClientsWithFactoryArgument ?? {}));
     const idleMs = msOptionalToNumber(options.mcpConnectionIdleTimeout);
     // This plugin's own MCP connections: the Workers that share this instance share
     // them, and another StrandsPlugin opens its own, even for the same server name.
     const connections = new McpConnections(idleMs);
-    for (const [server, factory] of Object.entries(mcpClients)) {
+    for (const [server, factory] of [...mcpClients, ...mcpClientsWithFactoryArgument]) {
       // Fail when the Worker is built, not in every MCP Activity.
       if (typeof factory !== 'function') {
         throw new TypeError(`MCP client factory '${server}' is ${describeValue(factory)}, not a function.`);
       }
-      const serverActivities = {
-        [listToolsActivityName(server)]: buildListToolsActivity(server, factory, connections),
-        [callToolActivityName(server)]: buildCallToolActivity(server, factory, connections),
-      };
-      for (const [name, fn] of Object.entries(serverActivities)) {
-        activities[name] = fn;
-        activitySources.set(fn, [name, factory, idleMs ?? MCP_CONNECTION_IDLE_MS]);
+    }
+
+    for (const server of new Set([...mcpClients.keys(), ...mcpClientsWithFactoryArgument.keys()])) {
+      // Register both Activity pairs so a mismatched handle gets a non-retryable configuration error.
+      const registrations: McpClientRegistration[] = [
+        { withFactoryArgument: false, factory: mcpClients.get(server) },
+        { withFactoryArgument: true, factory: mcpClientsWithFactoryArgument.get(server) },
+      ];
+      for (const registration of registrations) {
+        const listTools = buildListToolsActivity(server, registration, connections);
+        const callTool = buildCallToolActivity(server, registration, connections);
+        for (const fn of [listTools, callTool]) {
+          activities[fn.name] = fn;
+          activitySources.set(fn, [fn.name, registration.factory, idleMs ?? MCP_CONNECTION_IDLE_MS]);
+        }
       }
     }
 

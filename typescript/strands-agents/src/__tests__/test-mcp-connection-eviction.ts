@@ -12,7 +12,7 @@ import { ApplicationFailure } from '@temporalio/common';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { StrandsPlugin } from '..';
 import { buildCallToolActivity, buildListToolsActivity, McpConnections } from '../temporal-mcp-client';
-import type { CallToolInput } from '../temporal-mcp-client';
+import type { CallToolInput, McpClientRegistration } from '../temporal-mcp-client';
 
 /**
  * Fake MCP client factory. Every client it creates has an id (`client-1`, `client-2`, ...) and records
@@ -64,6 +64,7 @@ function deferred<T = void>() {
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 const input = (toolName: string): CallToolInput => ({ toolName, args: {} });
+const legacy = (factory: () => McpClient): McpClientRegistration => ({ withFactoryArgument: false, factory });
 
 for (const operation of ['listTools', 'callTool']) {
   test(`${operation} rejects invalid MCP factory results before connecting`, async (t) => {
@@ -87,8 +88,8 @@ for (const operation of ['listTools', 'callTool']) {
     };
     const connections = new McpConnections();
     const activity: (args: CallToolInput & { server: string }) => Promise<unknown> = operation === 'listTools'
-      ? buildListToolsActivity('invalid', factory, connections)
-      : buildCallToolActivity('invalid', factory, connections);
+      ? buildListToolsActivity('invalid', legacy(factory), connections)
+      : buildCallToolActivity('invalid', legacy(factory), connections);
     for (const [value, kind] of invalidResults) {
       // Passed in place of the factory, the value fails when the Worker is built.
       t.throws(() => new StrandsPlugin({ mcpClients: { invalid: value as () => McpClient } }), {
@@ -120,8 +121,8 @@ for (const operation of ['listTools', 'callTool']) {
     };
     const connections = new McpConnections();
     const activity: (args: CallToolInput & { server: string }) => Promise<unknown> = operation === 'listTools'
-      ? buildListToolsActivity('failure', factory, connections)
-      : buildCallToolActivity('failure', factory, connections);
+      ? buildListToolsActivity('failure', legacy(factory), connections)
+      : buildCallToolActivity('failure', legacy(factory), connections);
     for (let attempt = 0; attempt < 2; attempt++) {
       t.is(await t.throwsAsync(new MockActivityEnvironment().run(activity, { ...input('echo'), server: 'failure' })), failure);
     }
@@ -148,7 +149,7 @@ test('a failed callTool does not close the shared connection under an in-flight 
     },
   });
   const connections = new McpConnections();
-  const callTool = buildCallToolActivity(server, factory, connections);
+  const callTool = buildCallToolActivity(server, legacy(factory), connections);
 
   await connections.use(async () => {
     const slowCall = new MockActivityEnvironment().run(callTool, input('slow'));
@@ -189,8 +190,8 @@ test('a failed listTools does not close the shared connection under an in-flight
     },
   });
   const connections = new McpConnections();
-  const callTool = buildCallToolActivity(server, factory, connections);
-  const listTools = buildListToolsActivity(server, factory, connections);
+  const callTool = buildCallToolActivity(server, legacy(factory), connections);
+  const listTools = buildListToolsActivity(server, legacy(factory), connections);
 
   const slowCall = new MockActivityEnvironment().run(callTool, input('slow'));
   await t.throwsAsync(new MockActivityEnvironment().run(listTools, { server }), { message: 'list failed' });
@@ -213,7 +214,7 @@ test('a failed callTool with nothing else in flight closes the connection and th
     },
   });
   const connections = new McpConnections();
-  const callTool = buildCallToolActivity(server, factory, connections);
+  const callTool = buildCallToolActivity(server, legacy(factory), connections);
 
   await connections.use(async () => {
     await t.throwsAsync(new MockActivityEnvironment().run(callTool, input('fail')), { message: 'tool failed' });
@@ -239,7 +240,7 @@ test('the last Worker to stop closes a connection only after its in-flight call 
     },
   });
   const connections = new McpConnections();
-  const callTool = buildCallToolActivity(server, factory, connections);
+  const callTool = buildCallToolActivity(server, legacy(factory), connections);
   const workerStopped = deferred();
   const worker = connections.use(() => workerStopped.promise);
 
