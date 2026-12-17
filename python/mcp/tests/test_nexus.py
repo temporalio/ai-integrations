@@ -523,6 +523,59 @@ async def test_invalid_nexus_requests_fail_the_workflow(
         )
 
 
+@nexusrpc.service
+class ReservedTools:
+    list_tools: nexusrpc.Operation[None, dict[str, Any]]
+
+
+@nexusrpc.handler.service_handler(service=ReservedTools)
+class ReservedToolsHandler:
+    # The authoring helpers refuse this tool name, so only a hand-written
+    # list_tools operation can list it.
+    @nexusrpc.handler.sync_operation
+    async def list_tools(
+        self, _ctx: nexusrpc.handler.StartOperationContext, _input: None
+    ) -> dict[str, Any]:
+        return {"tools": [{"name": "list_tools", "inputSchema": {"type": "object"}}]}
+
+
+@workflow.defn
+class ReservedToolNameWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        try:
+            await TemporalMCPClient("reserved").list_tools()
+        except ApplicationError as error:
+            assert error.non_retryable
+            return f"{error.type}: {error.message}"
+        raise AssertionError("the reserved tool name was listed")
+
+
+async def test_reserved_tool_name_fails_at_discovery(
+    client: Client, env: WorkflowEnvironment
+) -> None:
+    endpoint = f"reserved-{uuid4()}"
+    plugin = MCPPlugin(
+        {"reserved": NexusService(service="ReservedTools", endpoint=endpoint)}
+    )
+    async with new_worker(
+        client,
+        ReservedToolNameWorkflow,
+        plugins=[plugin],
+        nexus_service_handlers=[ReservedToolsHandler()],
+    ) as worker:
+        await env.create_nexus_endpoint(endpoint, worker.task_queue)
+        result = await client.execute_workflow(
+            ReservedToolNameWorkflow.run,
+            id=f"reserved-tool-{uuid4()}",
+            task_queue=worker.task_queue,
+            execution_timeout=timedelta(seconds=30),
+        )
+    assert result.startswith(
+        "MCPError: Nexus MCP client 'reserved' got a tool named 'list_tools'"
+    )
+
+
 @pytest.mark.parametrize("abandon", [False, True])
 async def test_workflow_cancellation_and_nexus_cancellation_type(
     client: Client, env: WorkflowEnvironment, abandon: bool

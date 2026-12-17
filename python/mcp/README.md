@@ -110,13 +110,29 @@ return every tool in one response, because the client ignores `nextCursor` and
 response metadata. `call_tool()` does not check the name against the tool list
 or the result against the tool's output schema, so leave operations the model
 must not call out of the service. A failed or unknown operation returns
-`is_error=True`; an invalid tool list, an empty tool name or a call to
-`list_tools` fails the workflow with a non-retryable `ApplicationError`.
+`is_error=True`; an invalid tool list, a listed tool named `list_tools`, an
+empty tool name or a call to `list_tools` fails the workflow with a
+non-retryable `ApplicationError`.
 Workflow cancellation reaches the running operation.
 
-Pass `nexus_operation_config` to `NexusService`, `TemporalMCPClient` or a
+Pass a `NexusOperationConfig` to `NexusService`, `TemporalMCPClient` or a
 single call to set Nexus operation options; each level overrides the previous
-one key by key. An unknown key or a bad value fails the workflow with a
+one key by key:
+
+```python
+from datetime import timedelta
+from temporalio.nexusmcp.workflow import NexusOperationConfig
+
+NexusService(
+    service="weather",
+    endpoint="weather-endpoint",
+    nexus_operation_config=NexusOperationConfig(
+        schedule_to_close_timeout=timedelta(minutes=5)
+    ),
+)
+```
+
+An unknown key or a bad value fails the workflow with a
 non-retryable `ApplicationError` of type `MCPUnsupportedOption`, or raises
 `ValueError` on `NexusService`, which also rejects `event_groups`. An operation
 with no timeout gets a one-minute `schedule_to_close_timeout`; `list_tools`

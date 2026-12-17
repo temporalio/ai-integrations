@@ -42,6 +42,10 @@ if TYPE_CHECKING:
 _LIST_TOOLS_SCHEDULE_TO_CLOSE_TIMEOUT = timedelta(minutes=1)
 
 
+# The Nexus operation that lists tools. A tool cannot use this name.
+_LIST_TOOLS_OPERATION = "list_tools"
+
+
 class TemporalMCPClient:
     """A durable workflow proxy for an MCP Python SDK v2 client.
 
@@ -250,6 +254,17 @@ class TemporalMCPClient:
                     )
                 )
             )
+            # NexusMCPClient refuses to call the operation that lists tools, so
+            # a tool with that name cannot be called. Fail at discovery, before
+            # a caller can pick it.
+            if any(tool.name == _LIST_TOOLS_OPERATION for tool in tools.tools):
+                raise ApplicationError(
+                    f"Nexus MCP client {self._name!r} got a tool named "
+                    f"{_LIST_TOOLS_OPERATION!r}, which is reserved for the "
+                    "operation that lists tools",
+                    type="MCPError",
+                    non_retryable=True,
+                )
         else:
             value = await self._execute("list-tools", self._request(), dict[str, Any])
             tools = ListToolsResult.model_validate(value)
