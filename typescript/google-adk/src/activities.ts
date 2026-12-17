@@ -11,9 +11,12 @@
  * surface, which does not.
  */
 
-import type { BaseLlm, BaseToolset, Context as AdkToolContext, LlmRequest, LlmResponse } from '@google/adk';
+import type { BaseLlm, BaseLlmType, BaseToolset, Context as AdkToolContext, LlmRequest, LlmResponse } from '@google/adk';
 import type { FunctionDeclaration } from '@google/genai';
 import {
+  ApigeeLlm,
+  ChromeBuiltInLlm,
+  Gemini,
   LLMRegistry,
   MCPSessionManager,
   MCPToolset,
@@ -26,6 +29,7 @@ import { ApplicationFailure, CancelledFailure } from '@temporalio/common';
 import { Context as ActivityContext } from '@temporalio/activity';
 import { FlushTimeoutError, WorkflowStreamClient } from '@temporalio/workflow-streams/client';
 
+import type { AdkModelRuntime } from './load-esm-adk.mjs';
 import { requireFromPlugin } from './node-require.cjs';
 import {
   MCP_ERROR_FAILURE_TYPE,
@@ -91,16 +95,32 @@ export interface ModelActivitiesOptions {
   modelProvider?: (model: string) => BaseLlm;
 }
 
-async function resolveRegistryModel(model: string): Promise<BaseLlm> {
-  let Model: ReturnType<typeof LLMRegistry.resolve>;
+const workerModelRuntime = { LLMRegistry, Gemini, ApigeeLlm, ChromeBuiltInLlm };
+
+function findRegistryModel(
+  runtime: AdkModelRuntime,
+  model: string
+): { Model: BaseLlmType; builtIn: boolean } | undefined {
+  let Model: BaseLlmType;
   try {
-    Model = LLMRegistry.resolve(model);
+    Model = runtime.LLMRegistry.resolve(model);
   } catch (err) {
     // ADK 2.0–2.3 report a missing model with a plain Error from resolve().
     if (!(err instanceof Error) || err.message !== `Model ${model} not found.`) throw err;
-    const { LLMRegistry: alternateRegistry } = await loadAlternateAdk();
-    return alternateRegistry.newLlm(model);
+    return undefined;
   }
+  return { Model, builtIn: Model === runtime.Gemini || Model === runtime.ApigeeLlm || Model === runtime.ChromeBuiltInLlm };
+}
+
+async function resolveRegistryModel(model: string): Promise<BaseLlm> {
+  const workerMatch = findRegistryModel(workerModelRuntime, model);
+  if (workerMatch && !workerMatch.builtIn) return new workerMatch.Model({ model });
+
+  const alternate = await loadAlternateAdk();
+  if (!workerMatch) return alternate.LLMRegistry.newLlm(model);
+
+  const alternateMatch = findRegistryModel(alternate, model);
+  const Model = alternateMatch && !alternateMatch.builtIn ? alternateMatch.Model : workerMatch.Model;
   return new Model({ model });
 }
 

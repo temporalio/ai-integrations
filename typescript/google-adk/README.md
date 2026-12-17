@@ -43,9 +43,10 @@ ADK 2.1 through 2.3 also import the `uuid` package without declaring it. The
 plugin depends on `uuid`, the Workflow bundle resolves ADK's import to that
 copy, and on the Worker the plugin resolves it to the same copy whenever Node
 cannot resolve it on its own. Under a hoisting layout (npm, Yarn, pnpm's
-default) Node finds a copy anyway. By default, model Activities check the
-ADK `LLMRegistry` for the Worker's module format first, then check the other
-format's registry for a model name missing from the first. Under a strict layout
+default) Node finds a copy anyway. By default, model Activities give custom
+registrations in either ADK `LLMRegistry` precedence over built-in models.
+When both registries resolve the name to a custom model or both resolve it to
+a built-in, the Worker's module format takes precedence. Under a strict layout
 such as pnpm with `hoist=false`, load the plugin before requiring ADK from
 CommonJS. For static ESM imports of ADK in Node, including when a client imports
 a Workflow module, declare ADK's missing dependency in your package manager
