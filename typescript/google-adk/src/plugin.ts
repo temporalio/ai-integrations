@@ -579,6 +579,8 @@ function googleAdkSandboxCompatPlugin(): unknown {
  *    every ADK span. `@opentelemetry/api-logs` is untouched.
  *  - `@google/adk` and the plugin's private ADK import → ADK's per-file
  *    `common` surface ({@link adkWorkflowEntry}), independent of the webpack target.
+ *  - `@temporalio/google-adk/workflow` → the same build as the auto-router
+ *    and failure interceptor, so they share constructors and per-Workflow state.
  *
  * Precedence is identical in both `resolve.alias` forms: alias entries
  * resolve first-match-first, the pins are placed first, so they win the bare
@@ -599,6 +601,7 @@ function addSandboxCompat(
       [OTEL_API_PACKAGE, adkOtelApiEntry()],
       [ADK_PACKAGE, adkEntry],
       ['#google-adk-runtime', adkEntry],
+      ['@temporalio/google-adk/workflow', requireFromPlugin.resolve('../lib/workflow.js')],
     ];
     if (Array.isArray(alias)) {
       alias.unshift(...pins.map(([name, target]) => ({ name, onlyModule: true, alias: target })));
@@ -743,11 +746,8 @@ export class GoogleAdkPlugin extends SimplePlugin {
    *
    *  1. **`webpackConfigHook`** adds {@link googleAdkSandboxCompatPlugin} (the
    *     `node:` strip, the inline shim redirects, the ADK-scoped `crypto` and
-   *     `apigee_llm.js` redirects, and the `process` provide) and two
-   *     exact-match `resolve.alias` pins (see {@link addSandboxCompat}):
-   *     `@opentelemetry/api` to the single copy ADK resolves, and `@google/adk`
-   *     to ADK's per-file `common` surface ({@link adkWorkflowEntry}) so the
-   *     sandbox surface does not depend on the consumer's webpack target.
+   *     `apigee_llm.js` redirects, and the `process` provide) and the
+   *     exact-match `resolve.alias` pins in {@link addSandboxCompat}.
    *  2. **`ignoreModules`** stubs (`alias → false`) two groups: ADK's node-only
    *     third-party packages ({@link ADK_NODE_ONLY_SERVICE_PACKAGES}) and every
    *     disallowed Node builtin ({@link disallowedBuiltins}). The builtins are
@@ -805,13 +805,14 @@ export class GoogleAdkPlugin extends SimplePlugin {
       ...base,
       ignoreModules,
       workflowInterceptorModules: [
-        requireFromPlugin.resolve('./load-polyfills.js'),
+        // Use the same Workflow implementation for both Worker formats.
+        requireFromPlugin.resolve('../lib/load-polyfills.js'),
         // Registers the Temporal-routed model for ADK's built-in model patterns
         // in this Workflow's registry — after the polyfills (it imports ADK)
         // and before any user module resolves a model name.
-        ...(this.autoRouteModels ? [requireFromPlugin.resolve('./auto-route.js')] : []),
+        ...(this.autoRouteModels ? [requireFromPlugin.resolve('../lib/auto-route.js')] : []),
         ...(base.workflowInterceptorModules ?? []),
-        requireFromPlugin.resolve('./absorbed-failure.js'),
+        requireFromPlugin.resolve('../lib/absorbed-failure.js'),
       ],
       webpackConfigHook: addSandboxCompat(base.webpackConfigHook),
     };
