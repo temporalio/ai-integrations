@@ -381,6 +381,8 @@ class _TemporalModelStub(Model):  # type:ignore[reportUnusedClass]
             "streaming_topic": topic,
             "streaming_batch_interval": self.model_params.streaming_batch_interval,
         }
+        if self.model_params.streaming_return_terminal_events_only:
+            streaming_input["streaming_return_terminal_events_only"] = True
 
         # The activity publishes each event to the topic as the model sends it, but the
         # framework only checks the parallel input guardrails against the events it yields
