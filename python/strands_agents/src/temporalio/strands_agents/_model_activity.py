@@ -1,9 +1,24 @@
+import sys
 import time
-from collections.abc import AsyncIterable, Callable
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Callable,
+    Generator,
+    Mapping,
+)
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
+from botocore.exceptions import ClientError
+from botocore.retries.standard import (
+    OrRetryChecker,
+    RetryContext,
+    ThrottledRetryableChecker,
+    TransientRetryableChecker,
+)
 from strands.models import Model
 from strands.types.streaming import StreamEvent
 
@@ -11,6 +26,7 @@ from temporalio import activity
 from temporalio.api.common.v1 import Payload
 from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.converter import PayloadConverter
+from temporalio.exceptions import ApplicationError
 from temporalio.strands_agents._bytes_values import (
     blank_event,
     decode_messages,
@@ -254,18 +270,103 @@ def _topic_payload(event: StreamEvent, converter: PayloadConverter) -> Payload:
         return converter.to_payload(blanked)
 
 
-def _stream(
+def _is_retryable_status(status: int) -> bool:
+    """The statuses the google_adk plugin and the TypeScript and Java ADK plugins also retry."""
+    return status in (408, 409, 429) or status >= 500
+
+
+# The error codes botocore's standard retry mode retries whatever the HTTP
+# status, such as ``Throttling`` or ``RequestThrottledException``, which Bedrock
+# can send with a 400. Strands turns only ``ThrottlingException`` into
+# ``ModelThrottledException`` and re-raises the others.
+_RETRYABLE_AWS_ERROR_CODES = OrRetryChecker(
+    [ThrottledRetryableChecker(), TransientRetryableChecker()]
+)
+
+
+def _is_retryable_aws_error_code(err: ClientError) -> bool:
+    context = RetryContext(attempt_number=1, parsed_response=dict(err.response))
+    return _RETRYABLE_AWS_ERROR_CODES.is_retryable(context)
+
+
+def _should_retry_header(err: Exception) -> bool | None:
+    """The provider's own retry decision, which the OpenAI and Anthropic clients follow.
+
+    Their errors carry the httpx response, and an ``x-should-retry`` of ``true``
+    or ``false`` decides before the status does, as in the openai_agents plugin.
+    """
+    headers = getattr(getattr(err, "response", None), "headers", None)
+    if not isinstance(headers, Mapping):
+        return None
+    value = headers.get("x-should-retry")
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    return None
+
+
+def _http_status(err: Exception) -> object:
+    if isinstance(err, ClientError):
+        # An error event in a Bedrock response stream (EventStreamError) comes
+        # after a 200 response and has no response metadata, so it has no status.
+        return err.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    # Strands' GeminiModel re-raises google-genai's errors, which carry the status
+    # in ``code``. The module is loaded whenever such an error exists.
+    genai_errors = sys.modules.get("google.genai.errors")
+    if genai_errors is not None and isinstance(err, genai_errors.APIError):
+        return getattr(err, "code", None)
+    return getattr(err, "status_code", None)
+
+
+@contextmanager
+def _classify_model_errors() -> Generator[None, None, None]:
+    """Raise a model's HTTP error as an ``ApplicationError`` Temporal can act on.
+
+    Strands' models raise their own exceptions only for throttling and context
+    window overflow, and re-raise other provider errors unchanged: botocore's
+    ``ClientError`` from ``BedrockModel``, with the status in its response
+    metadata, google-genai's ``APIError`` from ``GeminiModel``, with the status in
+    ``code``, and the ``status_code`` errors of the OpenAI, Anthropic and other
+    SDKs. A permanent status is non-retryable, so the Workflow fails instead of
+    re-sending a request that cannot succeed. An ``x-should-retry`` response
+    header of ``true`` or ``false``, which the OpenAI and Anthropic SDKs follow,
+    decides before the status, and a botocore error code that botocore itself
+    retries, such as ``Throttling``, stays retryable on any status. Errors without
+    an HTTP status, including Strands' own exceptions, are re-raised unchanged.
+    """
+    try:
+        yield
+    except Exception as err:
+        status = _http_status(err)
+        if isinstance(status, bool) or not isinstance(status, int) or status < 400:
+            raise
+        retryable = _should_retry_header(err)
+        if retryable is None:
+            retryable = _is_retryable_status(status) or (
+                isinstance(err, ClientError) and _is_retryable_aws_error_code(err)
+            )
+        raise ApplicationError(
+            str(err),
+            type=type(err).__name__,
+            non_retryable=not retryable,
+        ) from err
+
+
+async def _stream(
     model: Model, input: _InvokeModelInput, model_state: dict[str, Any] | None = None
-) -> AsyncIterable[StreamEvent]:
+) -> AsyncIterator[StreamEvent]:
     kwargs: dict[str, Any] = {}
     if model_state is not None:
         kwargs["model_state"] = model_state
-    return model.stream(
-        decode_messages(input.messages),
-        input.tool_specs,
-        input.system_prompt,
-        tool_choice=input.tool_choice,
-        system_prompt_content=input.system_prompt_content,
-        invocation_state=input.invocation_state,
-        **kwargs,
-    )
+    with _classify_model_errors():
+        async for event in model.stream(
+            decode_messages(input.messages),
+            input.tool_specs,
+            input.system_prompt,
+            tool_choice=input.tool_choice,
+            system_prompt_content=input.system_prompt_content,
+            invocation_state=input.invocation_state,
+            **kwargs,
+        ):
+            yield event
