@@ -5,9 +5,8 @@ Two modes:
 
 Orchestrator (default; needs uv on PATH and Python 3.11+):
     smoke.py --plugin python/<name> --dist python/<name>/dist
-  Install each artifact in a fresh venv. Run uv from the plugin directory so
-  it reads the plugin's resolution settings. Run this script in `--in-env`
-  mode inside the venv.
+  Install each artifact in a fresh venv with the publish-age filter disabled.
+  Run this script in `--in-env` mode inside the venv.
 
 In-env (stdlib only; runs inside the target environment, Python 3.11+):
     smoke.py --in-env --coordinate C --root-api M [--imports a,b,c]
@@ -222,10 +221,10 @@ def run_isolated(plugin_dir: Path, dist: Path, keep: bool = False) -> int:
             py = _venv_python(venv)
             env = {**os.environ, "VIRTUAL_ENV": str(venv), "UV_LINK_MODE": "copy"}
             subprocess.run(
-                [uv, "pip", "install", "--quiet", "--python", str(py), str(artifact)],
+                [uv, "pip", "install", "--quiet", "--exclude-newer=false", "--python", str(py), str(artifact)],
                 check=True,
                 env=env,
-                cwd=plugin_dir,
+                cwd=tmp,
             )
             cmd = [str(py), str(Path(__file__).resolve()), "--in-env", "--coordinate", coordinate, "--root-api", root_api]
             if imports:

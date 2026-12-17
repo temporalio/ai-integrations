@@ -133,7 +133,9 @@ jobs:
           make build
           cd ../..
           uv run --project scripts --locked python scripts/ci/check_dotnet_dist.py --plugin-dir "$PLUGIN_DIR" --version "$RELEASE_VERSION" --commit "$(git rev-parse HEAD)"
-          uv run --project scripts --locked python scripts/ci/smoke_dotnet.py --plugin-dir "$PLUGIN_DIR" --version "$RELEASE_VERSION" --dist "$PLUGIN_DIR/dist"
+      - name: Smoke-test NuGet package
+        if: matrix.dist && (inputs.deps == 'latest' || inputs.version != '')
+        run: uv run --project scripts --locked python scripts/ci/smoke_dotnet.py --plugin-dir "$PLUGIN_DIR" --version "$RELEASE_VERSION" --dist "$PLUGIN_DIR/dist"
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
