@@ -26,6 +26,7 @@ import {
   sanitizeEnvironmentForPersistence,
 } from '@openai/agents-core/sandbox/internal';
 import { ApplicationFailure } from '@temporalio/common';
+import { requireFromPlugin } from '../node-require.cjs';
 import { registerWorkerEnvVarContext } from '../common/worker-env-vars.js';
 import {
   SANDBOX_CLIENT_CAN_REUSE_PRESERVED_OWNED_SESSION_SUFFIX,
@@ -84,6 +85,7 @@ import {
   type SandboxWriteStdinInput,
   type SerializedSandboxSessionState,
 } from '../common/sandbox-activity-types.js';
+import { loadEsmErrorTypes } from './sandbox-error-types.mjs';
 
 export type ActivityFunction = (...args: any[]) => Promise<any>;
 
@@ -103,13 +105,11 @@ function translateSandboxErrors(fn: ActivityFunction): ActivityFunction {
     try {
       return await fn(...args);
     } catch (err: unknown) {
-      if (err instanceof UserError && (!(err instanceof SandboxError) || err.retryable === false)) {
-        throw ApplicationFailure.create({
-          message: err.message,
-          type: err instanceof SandboxError ? err.code : err.name,
-          nonRetryable: true,
-          cause: err,
-        });
+      if (err instanceof Error) {
+        const type = await nonRetryableSandboxErrorType(err);
+        if (type !== undefined) {
+          throw ApplicationFailure.create({ message: err.message, type, nonRetryable: true, cause: err });
+        }
       }
       throw err;
     }
@@ -117,11 +117,32 @@ function translateSandboxErrors(fn: ActivityFunction): ActivityFunction {
 }
 
 /** Whether Temporal fails an Activity that throws `err` without a retry, as `translateSandboxErrors` sees it. */
-export function isNonRetryable(err: unknown): boolean {
-  return (
-    (err instanceof ApplicationFailure && err.nonRetryable === true) ||
-    (err instanceof UserError && (!(err instanceof SandboxError) || err.retryable === false))
-  );
+export async function isNonRetryable(err: unknown): Promise<boolean> {
+  if (err instanceof ApplicationFailure) return err.nonRetryable === true;
+  return err instanceof Error && (await nonRetryableSandboxErrorType(err)) !== undefined;
+}
+
+async function nonRetryableSandboxErrorType(err: Error): Promise<string | undefined> {
+  const types = await matchingErrorTypes(err);
+  if (types === undefined) return undefined;
+  if (err instanceof types.SandboxError) return err.retryable === false ? err.code : undefined;
+  return err.name;
+}
+
+const localErrorTypes = { SandboxError, SandboxMountError };
+
+async function matchingErrorTypes(err: unknown): Promise<typeof localErrorTypes | undefined> {
+  if (err instanceof UserError) return localErrorTypes;
+  if (!(err instanceof Error) || err instanceof ApplicationFailure) return undefined;
+
+  // A backend can come from either loader. Check the real classes so an
+  // unrelated error with the same name or properties remains retryable.
+  const cjs = requireFromPlugin('@openai/agents-core') as typeof import('@openai/agents-core');
+  if (err instanceof cjs.UserError) {
+    return requireFromPlugin('@openai/agents-core/sandbox') as typeof import('@openai/agents-core/sandbox');
+  }
+  const esm = await loadEsmErrorTypes();
+  return err instanceof esm.UserError ? esm : undefined;
 }
 
 function sessionIdOf(input: unknown): string | undefined {
@@ -643,7 +664,8 @@ export class SandboxClientProvider extends SandboxProviderBase {
           session = await this.session(input.state, input.trustedManifest, { clientOptions: input.clientOptions });
         } catch (err) {
           // On a cache miss, upstream refuses to resume some sessions, such as one with an in-container mount.
-          if (err instanceof SandboxMountError && err.code === 'mount_config_invalid') return false;
+          const types = await matchingErrorTypes(err);
+          if (types && err instanceof types.SandboxMountError && err.code === 'mount_config_invalid') return false;
           throw err;
         }
         if (this.client.canReusePreservedOwnedSession || !input.trustedManifest) {

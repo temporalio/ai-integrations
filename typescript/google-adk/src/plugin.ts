@@ -8,7 +8,7 @@ import type { BundleOptions, Worker, WorkerOptions } from '@temporalio/worker';
 
 import { requireFromPlugin } from './node-require.cjs';
 import { createModelActivities, createMCPActivities } from './activities.js';
-import { refuseLaterReplacement, refuseReplacedActivities } from './activity-sources.js';
+import { equivalentActivities, refuseLaterReplacement } from './activity-sources.js';
 import { type MCPToolsetFactory } from './mcp.js';
 
 /** The webpack `Configuration` object the bundler hands to `webpackConfigHook`. */
@@ -686,7 +686,7 @@ export class GoogleAdkPlugin extends SimplePlugin {
     super({
       name: 'google.AdkPlugin',
       // `configureWorker` refuses to let these replace a different Activity
-      // with the same name (see `refuseReplacedActivities`).
+      // with the same name (see `equivalentActivities`).
       activities: {
         ...createModelActivities(options),
         ...createMCPActivities(options.mcpToolsets),
@@ -705,8 +705,11 @@ export class GoogleAdkPlugin extends SimplePlugin {
    * `setActivityOptions` metadata.
    */
   override configureWorker(options: WorkerOptions): WorkerOptions {
-    refuseReplacedActivities('GoogleAdkPlugin', options.activities, this.options.activities as object);
-    return super.configureWorker(options);
+    const kept = equivalentActivities('GoogleAdkPlugin', options.activities, this.options.activities as object);
+    const configured = super.configureWorker(options);
+    // The Worker plugin is applied first. Its default Activities must keep
+    // using the ADK registry of the Worker's module format.
+    return { ...configured, activities: { ...configured.activities, ...kept } };
   }
 
   /**

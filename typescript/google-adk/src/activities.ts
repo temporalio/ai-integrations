@@ -16,6 +16,7 @@ import {
   LLMRegistry,
   MCPSessionManager,
   MCPToolset,
+  alternateMcpToolset,
   isBaseToolset,
   version as adkVersion,
   type BaseLlm,
@@ -322,7 +323,7 @@ function mcpActivitiesForName(
             listResourceNames(session, abortSignal)
           );
         }
-        const sessions = adkSessionManager(produced);
+        const sessions = await adkSessionManager(produced);
         if (sessions) {
           return await withOneSession(sessions, (session) => listResourceNames(session, abortSignal));
         }
@@ -346,7 +347,7 @@ function mcpActivitiesForName(
             readResourceByName(session, args.name, abortSignal)
           );
         }
-        const sessions = adkSessionManager(produced);
+        const sessions = await adkSessionManager(produced);
         if (sessions) {
           return await withOneSession(sessions, (session) => readResourceByName(session, args.name, abortSignal));
         }
@@ -378,12 +379,13 @@ function mcpActivitiesForName(
  * future ADK that renames it falls back to {@link untilCancelled}. So does a
  * subclass that overrides a resource method, which keeps its override.
  */
-function adkSessionManager(toolset: BaseToolset): MCPSessionManager | undefined {
-  if (!(toolset instanceof MCPToolset)) return undefined;
+async function adkSessionManager(toolset: BaseToolset): Promise<MCPSessionManager | undefined> {
+  const Toolset = toolset instanceof MCPToolset ? MCPToolset : await alternateMcpToolset();
+  if (!(toolset instanceof Toolset)) return undefined;
   if (
-    toolset.listResources !== MCPToolset.prototype.listResources ||
-    toolset.getResourceInfo !== MCPToolset.prototype.getResourceInfo ||
-    toolset.readResource !== MCPToolset.prototype.readResource
+    toolset.listResources !== Toolset.prototype.listResources ||
+    toolset.getResourceInfo !== Toolset.prototype.getResourceInfo ||
+    toolset.readResource !== Toolset.prototype.readResource
   ) {
     return undefined;
   }
