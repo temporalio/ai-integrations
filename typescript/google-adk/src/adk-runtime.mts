@@ -1,4 +1,5 @@
 import { registerHooks } from 'node:module';
+import { requireFromPlugin } from './node-require.cjs';
 
 async function loadAdk(): Promise<typeof import('@google/adk')> {
   const adkRoot = new URL('.', import.meta.resolve('@google/adk/package.json')).href;
@@ -55,6 +56,10 @@ export const {
   setLogger,
   version,
 } = await loadAdk();
+
+export function alternateMcpToolset(): typeof MCPToolset {
+  return (requireFromPlugin('./adk-runtime.cjs') as typeof import('@google/adk')).MCPToolset;
+}
 
 export type BaseLlm = import('@google/adk').BaseLlm;
 export type BaseNode<TInput = unknown, TOutput = unknown> = import('@google/adk').BaseNode<TInput, TOutput>;

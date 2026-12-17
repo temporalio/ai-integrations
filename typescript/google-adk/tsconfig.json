@@ -27,6 +27,7 @@
   "references": [],
   "include": [
     "./src/**/*.ts",
-    "./src/**/*.cts"
+    "./src/**/*.cts",
+    "./src/esm-mcp-toolset.mts"
   ]
 }

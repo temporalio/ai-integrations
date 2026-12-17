@@ -34,7 +34,9 @@ import {
 // configureWorker lets one of these replace another with the same entries: that is the same
 // instance, or one built from the same options, registered twice (e.g. on the NativeConnection
 // and the Worker).
-const activitySources = new WeakMap<object, readonly unknown[]>();
+const activitySourcesKey = Symbol.for('@temporalio/strands-agents.activitySources');
+const scope = globalThis as typeof globalThis & { [activitySourcesKey]?: WeakMap<object, readonly unknown[]> };
+const activitySources = (scope[activitySourcesKey] ??= new WeakMap());
 
 function sameSources(a: object, b: object): boolean {
   const x = activitySources.get(a);

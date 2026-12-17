@@ -14,7 +14,11 @@ class LocalModel extends Model {
   }
 }
 
-export async function createPlugin(load) {
+export function createOptions() {
+  return { models: { local: () => new LocalModel() } };
+}
+
+export async function createPlugin(load, options = createOptions()) {
   const { StrandsPlugin } = await load('@temporalio/strands-agents');
-  return new StrandsPlugin({ models: { local: () => new LocalModel() } });
+  return new StrandsPlugin(options);
 }

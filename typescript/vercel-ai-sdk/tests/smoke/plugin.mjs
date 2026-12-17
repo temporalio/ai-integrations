@@ -1,6 +1,5 @@
-export async function createPlugin(load) {
-  const { AiSdkPlugin } = await load('@temporalio/vercel-ai-sdk');
-  return new AiSdkPlugin({
+export function createOptions() {
+  return {
     modelProvider: {
       languageModel: () => ({
         async doGenerate() {
@@ -13,5 +12,10 @@ export async function createPlugin(load) {
         },
       }),
     },
-  });
+  };
+}
+
+export async function createPlugin(load, options = createOptions()) {
+  const { AiSdkPlugin } = await load('@temporalio/vercel-ai-sdk');
+  return new AiSdkPlugin(options);
 }

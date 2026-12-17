@@ -15,6 +15,7 @@
   "references": [],
   "include": [
     "./src/**/*.ts",
-    "./src/**/*.cts"
+    "./src/**/*.cts",
+    "./src/**/*.mts"
   ]
 }

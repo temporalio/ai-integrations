@@ -13,7 +13,7 @@ import { ensureActivityTracingProcessorRegistered } from './activity-tracing.js'
 import { makeAgentTracingSink } from './agent-sink-bridge.js';
 import type { HostedToolCredentialsResolver } from './hosted-tool-credentials.js';
 import type { StatelessMCPServerProvider } from './mcp-provider.js';
-import { OnHostSandboxClientProvider } from './on-host-sandbox-provider.js';
+import { isOnHostSandboxClientProvider, type OnHostSandboxClientProvider } from './on-host-sandbox-provider.js';
 import type { ActivityFunction, SandboxClientProvider } from './sandbox-provider.js';
 import { StatefulMCPServerProvider } from './stateful-mcp-provider.js';
 import {
@@ -30,10 +30,16 @@ type WebpackCompiler = Parameters<Extract<NonNullable<WebpackConfig['plugins']>[
 
 const AGENTS_CORE_REQUEST = /^@openai\/agents-core(?:\/|$)/;
 
+// Workers using either loader must bundle the same Workflow modules. Two
+// copies would both register the same environment reference with agents-core.
+const workflowPath = requireFromPlugin.resolve('../lib/workflow.js');
+const workflowInterceptorPath = requireFromPlugin.resolve('../lib/workflow/trace-interceptor.js');
+const workflowPolyfillPath = requireFromPlugin.resolve('../lib/workflow/preload-polyfills.js');
+
 /**
- * `@openai/agents-core` has a CommonJS build and an ES module build. The plugin's own code is
- * CommonJS, so it loads the CommonJS build. An `import` in Workflow code, such as a `.ts`
- * Workflow file, would load the ES module build too: a second copy of the package. The plugin's
+ * `@openai/agents-core` has a CommonJS build and an ES module build. The plugin bundles its
+ * Workflow implementation as CommonJS. An `import` in user Workflow code would load the ES
+ * module build too: a second copy of the package. The plugin's
  * `instanceof` checks miss objects from that copy, and its dynamic `import()` becomes an async
  * chunk that cannot load in the Workflow sandbox. Resolving every request for the package as a
  * CommonJS request keeps one copy in the bundle.
@@ -48,11 +54,21 @@ function resolveAgentsCoreAsCommonJs(compiler: WebpackCompiler): void {
   });
 }
 
-// What each Activity an OpenAIAgentsPlugin builds was built from: its name, then what it depends on.
-// configureWorker lets one of these replace another with the same entries: that is the same
-// instance, or one built from the same options, registered twice (e.g. on the NativeConnection
-// and the Worker).
-const activitySources = new WeakMap<object, readonly unknown[]>();
+// The Worker and its NativeConnection can get their plugins from different module formats.
+const workerStateKey = Symbol.for('@temporalio/openai-agents.workerState');
+type WorkerState = {
+  // Each Activity's name and dependencies identify equivalent registrations.
+  activitySources: WeakMap<object, readonly unknown[]>;
+  // The extra Workers start no on-host Workers of their own.
+  onHostWorkers: WeakSet<Worker>;
+  pluginInstances: WeakSet<object>;
+};
+const scope = globalThis as typeof globalThis & { [workerStateKey]?: WorkerState };
+const { activitySources, onHostWorkers, pluginInstances } = (scope[workerStateKey] ??= {
+  activitySources: new WeakMap(),
+  onHostWorkers: new WeakSet(),
+  pluginInstances: new WeakSet(),
+});
 
 function sameSources(a: object, b: object): boolean {
   const x = activitySources.get(a);
@@ -62,10 +78,7 @@ function sameSources(a: object, b: object): boolean {
 
 // Marks the options of an OnHostSandboxClientProvider's Worker, which a plugin on the NativeConnection
 // would otherwise configure as a main Worker.
-const ON_HOST_WORKER_OPTIONS = Symbol('OpenAIAgentsPlugin.onHostWorkerOptions');
-
-// The running Workers of OnHostSandboxClientProviders, which start no on-host Workers of their own.
-const onHostWorkers = new WeakSet<Worker>();
+const ON_HOST_WORKER_OPTIONS = Symbol.for('@temporalio/openai-agents.onHostWorkerOptions');
 
 /** An `OnHostSandboxClientProvider` and the Activities its Worker registers. */
 interface OnHostProvider {
@@ -224,7 +237,7 @@ export class OpenAIAgentsPlugin extends SimplePlugin {
         activitySources.set(fn, [name, provider]);
         activityProviders.set(name, shownName);
       }
-      if (provider instanceof OnHostSandboxClientProvider) {
+      if (isOnHostSandboxClientProvider(provider)) {
         onHostProviders.push({ provider, activities: providerActivities });
       }
       allActivities = { ...allActivities, ...providerActivities };
@@ -263,7 +276,7 @@ export class OpenAIAgentsPlugin extends SimplePlugin {
         ],
       },
       workerInterceptors: {
-        workflowModules: [requireFromPlugin.resolve('./workflow/trace-interceptor.js')],
+        workflowModules: [workflowInterceptorPath],
         activity: [
           (ctx) => ({ inbound: new OpenAIAgentsTraceActivityInboundInterceptor(ctx, activityInterceptorOptions) }),
         ],
@@ -272,6 +285,7 @@ export class OpenAIAgentsPlugin extends SimplePlugin {
         ],
       },
     });
+    pluginInstances.add(this);
     this.activityProviders = activityProviders;
     this.tracingApiKey = options.tracingApiKey;
     this.onHostProviders = onHostProviders;
@@ -290,7 +304,7 @@ export class OpenAIAgentsPlugin extends SimplePlugin {
     if ((options as { [ON_HOST_WORKER_OPTIONS]?: boolean })[ON_HOST_WORKER_OPTIONS] === true) return options;
     if (this.onHostProviders.length > 0) {
       // Worker.create applies the NativeConnection's plugins to the extra Workers too.
-      const other = options.connection?.plugins.find((plugin) => !(plugin instanceof OpenAIAgentsPlugin));
+      const other = options.connection?.plugins.find((plugin) => !pluginInstances.has(plugin));
       if (other !== undefined) {
         throw new TypeError(
           `Plugin '${other.name}' is on the NativeConnection, so it would also run on the extra Worker of ` +
@@ -414,13 +428,12 @@ export class OpenAIAgentsPlugin extends SimplePlugin {
     // so this guarantees `globalThis.ReadableStream` (and the other Web-API
     // shims) are populated before agents-core's browser shim captures them
     // into module-level constants.
-    const polyfillPath = requireFromPlugin.resolve('./workflow/preload-polyfills.js');
     // The interceptor and Workflow must share one graph for registration in agents-core.
     const workflowEntries = [
-      { name: '@temporalio/openai-agents/workflow', alias: requireFromPlugin.resolve('./workflow.js'), onlyModule: true },
+      { name: '@temporalio/openai-agents/workflow', alias: workflowPath, onlyModule: true },
       {
         name: '@temporalio/openai-agents/workflow-interceptor',
-        alias: requireFromPlugin.resolve('./workflow/trace-interceptor.js'),
+        alias: workflowInterceptorPath,
         onlyModule: true,
       },
     ];
@@ -454,7 +467,12 @@ export class OpenAIAgentsPlugin extends SimplePlugin {
             ...aliases,
             ...workflowAliases,
           };
-        return { ...cfg, entry: [polyfillPath, ...entries], plugins, resolve: { ...cfg.resolve, alias } };
+        return {
+          ...cfg,
+          entry: [workflowPolyfillPath, ...entries.filter((entry) => entry !== workflowPolyfillPath)],
+          plugins,
+          resolve: { ...cfg.resolve, alias },
+        };
       },
     };
   }
