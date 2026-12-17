@@ -1,10 +1,11 @@
 import asyncio
 import json
 from collections.abc import AsyncIterable
+from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 
-from strands.models import Model
+from strands.models import Model, ModelCapabilities, ModelInfo
 from strands.types.content import Messages, SystemContentBlock
 from strands.types.exceptions import ContextWindowOverflowException
 from strands.types.streaming import StreamEvent
@@ -24,6 +25,8 @@ from ._model_activity import (
     _ModelConfigInput,
     _StreamingInvokeModelInput,
 )
+
+_TEMPORARY_MESSAGES_PATCH = "temporalio.strands_agents.temporary-messages"
 
 
 def _filter_serializable(state: dict[str, Any]) -> dict[str, Any]:
@@ -137,6 +140,7 @@ class TemporalModel(Model):
         self._config_loaded = False
         self._config_load: asyncio.Task[None] | None = None
         self._stateful = False
+        self._temporary_messages = False
 
     def update_config(self, **_model_config: Any) -> None:
         """No-op; the real model is configured worker-side via the plugin's factories."""
@@ -160,6 +164,15 @@ class TemporalModel(Model):
         """Whether the worker-side model keeps the conversation server-side."""
         return self._stateful
 
+    @property
+    def model_info(self) -> ModelInfo:
+        """Report temporary-message support from the recorded Worker config."""
+        info = super().model_info
+        if self._temporary_messages:
+            override: dict[str, Any] = {"temporary_messages": True}
+            return replace(info, capabilities=replace(info.capabilities, **override))
+        return info
+
     async def _load_config(self) -> None:
         """Read the worker-side model's config once, as an activity.
 
@@ -178,10 +191,14 @@ class TemporalModel(Model):
         # The config read runs synchronously, so it can't heartbeat.
         options = dict(self._options)
         options["heartbeat_timeout"] = None
+        supports_temporary_messages = hasattr(ModelCapabilities, "temporary_messages")
         try:
             result: _ModelConfig = await workflow.execute_activity_method(
                 ModelActivity.get_model_config,
-                _ModelConfigInput(model_name=self._model_name),
+                _ModelConfigInput(
+                    model_name=self._model_name,
+                    request_temporary_messages=supports_temporary_messages,
+                ),
                 **options,
             )
         except BaseException:
@@ -192,6 +209,11 @@ class TemporalModel(Model):
         if result.context_window_limit is not None:
             self._config["context_window_limit"] = result.context_window_limit
         self._stateful = result.stateful
+        self._temporary_messages = (
+            supports_temporary_messages
+            and result.temporary_messages
+            and workflow.patched(_TEMPORARY_MESSAGES_PATCH)
+        )
         self._config_loaded = True
 
     def structured_output(self, *_args: Any, **_kwargs: Any) -> Any:
@@ -211,6 +233,7 @@ class TemporalModel(Model):
         tool_choice: ToolChoice | None = None,
         system_prompt_content: list[SystemContentBlock] | None = None,
         invocation_state: dict[str, Any] | None = None,
+        dynamic_trailing_blocks: int | None = None,
         **kwargs: Any,
     ) -> AsyncIterable[StreamEvent]:
         """Run the model via the registered Temporal activity and yield events."""
@@ -220,8 +243,12 @@ class TemporalModel(Model):
         # support register.
         model_state: dict[str, Any] | None = kwargs.get("model_state")
         sent_state = dict(model_state or {}) if self._stateful else None
+        # Only Workers with the capability check register the injected-context Activity.
+        has_injected_context = self._temporary_messages and any(
+            "injected" in block for message in messages for block in message["content"]
+        )
         try:
-            if self._streaming_topic is not None:
+            if self._streaming_topic is not None or has_injected_context:
                 streaming_input = _StreamingInvokeModelInput(
                     model_name=self._model_name,
                     messages=messages,
@@ -233,8 +260,16 @@ class TemporalModel(Model):
                     streaming_topic=self._streaming_topic,
                     streaming_batch_interval_seconds=self._streaming_batch_interval.total_seconds(),
                     model_state=sent_state,
+                    dynamic_trailing_blocks=dynamic_trailing_blocks,
                 )
-                if sent_state is None:
+                if has_injected_context:
+                    result = await workflow.execute_activity_method(
+                        ModelActivity.invoke_model_with_injected_context,
+                        streaming_input,
+                        **self._options,
+                    )
+                    events = _apply_state(result, model_state)
+                elif sent_state is None:
                     events = await workflow.execute_activity_method(
                         ModelActivity.invoke_model_streaming,
                         streaming_input,
@@ -257,6 +292,7 @@ class TemporalModel(Model):
                     tool_choice=tool_choice,
                     system_prompt_content=system_prompt_content,
                     model_state=sent_state,
+                    dynamic_trailing_blocks=dynamic_trailing_blocks,
                 )
                 if sent_state is None:
                     events = await workflow.execute_activity_method(
@@ -291,7 +327,7 @@ def _apply_state(
     result: _InvokeModelResult, model_state: dict[str, Any] | None
 ) -> list[dict[str, Any]]:
     """Copy a stateful model's updated state into the agent's and return its events."""
-    if model_state is not None:
+    if model_state is not None and result.model_state is not None:
         model_state.clear()
         model_state.update(result.model_state)
     return result.events
