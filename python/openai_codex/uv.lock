@@ -722,7 +722,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "openai-codex", specifier = ">=0.161.0,<0.164.0" },
+    { name = "openai-codex", specifier = ">=0.161.0,<0.179.0" },
     { name = "pydantic", specifier = ">=2.12,<3" },
     { name = "temporalio", specifier = ">=1.36.0,<2" },
 ]
