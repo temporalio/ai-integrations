@@ -55,7 +55,12 @@ export interface OpenAIAgentsTraceInterceptorOptions {
 // The resolver of the Worker that runs each Activity, so an Activity that
 // starts its own Worker (stateful MCP) can pass it on without putting it in
 // Activity arguments. The SDK gives interceptors the Activity's own Context.
-const tracingApiKeyResolvers = new WeakMap<ActivityContext, TracingApiKeyResolver>();
+// The session provider can be loaded through a different module format.
+const tracingApiKeyResolversKey = Symbol.for('@temporalio/openai-agents.tracingApiKeyResolvers');
+const scope = globalThis as typeof globalThis & {
+  [tracingApiKeyResolversKey]?: WeakMap<ActivityContext, TracingApiKeyResolver>;
+};
+const tracingApiKeyResolvers = (scope[tracingApiKeyResolversKey] ??= new WeakMap());
 
 /** The `tracingApiKey` resolver of the Worker running the Activity with this Context. */
 export function tracingApiKeyResolverFor(ctx: ActivityContext): TracingApiKeyResolver | undefined {

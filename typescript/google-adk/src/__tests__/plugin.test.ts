@@ -248,7 +248,12 @@ test('configureBundler prepends the api pin to an array-form user alias list', (
   t.deepEqual(alias[0], { name: '@opentelemetry/api', onlyModule: true, alias: expected });
   t.deepEqual(alias[1], { name: '@google/adk', onlyModule: true, alias: adkCommonEntry() });
   t.deepEqual(alias[2], { name: '#google-adk-runtime', onlyModule: true, alias: adkCommonEntry() });
-  t.is(alias[3], userEntry);
+  t.deepEqual(alias[3], {
+    name: '@temporalio/google-adk/workflow',
+    onlyModule: true,
+    alias: require.resolve('../workflow'),
+  });
+  t.is(alias[4], userEntry);
 });
 
 test('configureWorker registers model activities, plus the four MCP activities per toolset', (t) => {
