@@ -118,49 +118,92 @@ async function verifySandboxEnvironment(load, loadOther) {
   const { OpenAIAgentsPlugin, SandboxClientProvider } = await load('@temporalio/openai-agents');
   const { workerEnvValue } = await load('@temporalio/openai-agents/workflow');
   const { serializeEnvValueReference } = await load('@openai/agents-core/sandbox');
-  const { cloneManifest, isEnvValueReference } = await loadOther('@openai/agents-core/sandbox');
+  const backendSdk = await loadOther('@openai/agents-core/sandbox');
   const name = 'TEMPORAL_OPENAI_AGENTS_SMOKE_SANDBOX_ENV';
-  const sentinel = 'worker-only-value';
+  const workerValue = 'worker-only-value';
+  const backendValue = 'backend-only-value';
+
+  class BackendReference extends backendSdk.EnvValueReference {
+    static type = 'smoke.backend-reference';
+    serialize() { return {}; }
+    async resolve() { return backendValue; }
+  }
+
   const input = {
     manifest: {
       version: 1,
       root: '/workspace',
       entries: {},
-      environment: { TEST_VALUE: serializeEnvValueReference(workerEnvValue(name)), PLAIN: { value: 'plain' } },
+      environment: {
+        TEST_VALUE: serializeEnvValueReference(workerEnvValue(name)),
+        BACKEND_VALUE: { type: BackendReference.type },
+        PLAIN: { value: 'plain' },
+      },
       users: [],
       groups: [],
       extraPathGrants: [],
       remoteMountCommandAllowlist: [],
     },
   };
+  const hydrate = async (manifest) => {
+    const copied = backendSdk.cloneManifest(manifest);
+    assert.ok(backendSdk.isEnvValueReference(copied.environment.TEST_VALUE));
+    assert.ok(copied.environment.BACKEND_VALUE instanceof BackendReference);
+    const environment = await copied.resolveEnvironment();
+    assert.equal(environment.TEST_VALUE, workerValue);
+    assert.equal(environment.BACKEND_VALUE, backendValue);
+    return { manifest: copied, environment };
+  };
   const backend = {
     async create({ manifest }) {
-      const copied = cloneManifest(manifest);
-      assert.ok(isEnvValueReference(copied.environment.TEST_VALUE));
-      const environment = await copied.resolveEnvironment();
-      assert.deepEqual(environment, { TEST_VALUE: sentinel, PLAIN: 'plain' });
-      return { state: { manifest: copied, environment } };
+      return {
+        state: await hydrate(manifest),
+        async applyManifest(update) {
+          assert.ok(update instanceof backendSdk.Manifest);
+          this.state = await hydrate(update);
+        },
+      };
     },
   };
+
   const activity = new MockActivityEnvironment({}, { logger: new DefaultLogger('ERROR') });
-  const runCreate = (resolvableWorkerEnvVars) => {
+  const sandboxActivities = (resolvableWorkerEnvVars) => {
     const plugin = new OpenAIAgentsPlugin({
       ...createOptions(),
       sandboxClientProviders: [new SandboxClientProvider('smoke', backend)],
       resolvableWorkerEnvVars,
     });
-    const { activities } = plugin.configureWorker({ taskQueue: 'smoke-sandbox-environment' });
-    return activity.run(activities['smoke-sandbox-client-create'], input);
+    return plugin.configureWorker({ taskQueue: 'smoke-sandbox-environment' }).activities;
   };
 
+  const unregister = backendSdk.registerEnvValueReference(BackendReference, () => new BackendReference());
   const previous = process.env[name];
-  process.env[name] = sentinel;
+  process.env[name] = workerValue;
   try {
-    const { state } = await runCreate([name]);
+    const activities = sandboxActivities([name]);
+    const { state } = await activity.run(activities['smoke-sandbox-client-create'], input);
     assert.deepEqual(state.manifest.environment, input.manifest.environment);
     assert.deepEqual(state.providerState.environment, { PLAIN: 'plain' });
-    await assert.rejects(runCreate([]), { type: 'WorkerEnvValueError', nonRetryable: true });
+
+    const update = {
+      ...input.manifest,
+      environment: { ...input.manifest.environment, PLAIN: { value: 'updated' } },
+    };
+    const updatedManifest = await activity.run(activities['smoke-sandbox-session-apply-manifest'], {
+      state,
+      manifest: update,
+    });
+    assert.deepEqual(updatedManifest.environment, update.environment);
+    const serialized = await activity.run(activities['smoke-sandbox-client-serialize-session-state'], { state });
+    assert.deepEqual(serialized.manifest.environment, update.environment);
+    assert.deepEqual(serialized.providerState.environment, { PLAIN: 'updated' });
+
+    await assert.rejects(
+      activity.run(sandboxActivities([])['smoke-sandbox-client-create'], input),
+      { type: 'WorkerEnvValueError', nonRetryable: true }
+    );
   } finally {
+    unregister();
     if (previous === undefined) delete process.env[name];
     else process.env[name] = previous;
   }

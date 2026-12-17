@@ -15,16 +15,8 @@ import type {
   SandboxSession,
   SandboxSessionState,
 } from '@openai/agents-core/sandbox';
-import { Manifest, SandboxError, SandboxMountError } from '@openai/agents-core/sandbox';
-import {
-  captureLiveMountCredentialAuthorityIfAbsent,
-  deserializeHostPathGrantRedactionMetadata,
-  isStringRecord,
-  liveMountEnvironmentAuthorityMatches,
-  rebindPersistedMountCredentials,
-  rehydratePersistedEnvironmentForRuntime,
-  sanitizeEnvironmentForPersistence,
-} from '@openai/agents-core/sandbox/internal';
+import * as sandboxSdk from '@openai/agents-core/sandbox';
+import * as sandboxInternalSdk from '@openai/agents-core/sandbox/internal';
 import { ApplicationFailure } from '@temporalio/common';
 import { requireFromPlugin } from '../node-require.cjs';
 import { registerWorkerEnvVarContext } from '../common/worker-env-vars.js';
@@ -86,9 +78,16 @@ import {
   type SerializedSandboxSessionState,
 } from '../common/sandbox-activity-types.js';
 import { loadEsmErrorTypes } from './sandbox-error-types.mjs';
-import { registerWorkerEnvValueTypes } from './sandbox-env-value-types.mjs';
+import { findSandboxSdkForManifest, loadSandboxSdkBuilds } from './sandbox-sdk.mjs';
 
 export type ActivityFunction = (...args: any[]) => Promise<any>;
+
+const { Manifest, SandboxError, SandboxMountError } = sandboxSdk;
+const localSandboxSdk = { sandbox: sandboxSdk, internal: sandboxInternalSdk };
+
+function sandboxSdkForManifest(manifest: sandboxSdk.Manifest) {
+  return findSandboxSdkForManifest(manifest) ?? localSandboxSdk;
+}
 
 /** The `backendId`s of the backends that run the sandbox on the Worker's own machine. */
 const ON_HOST_BACKEND_IDS = new Set(['docker', 'unix_local']);
@@ -235,7 +234,9 @@ export abstract class SandboxProviderBase {
       environment,
       ...rest
     } = state;
-    return environment === undefined ? rest : { ...rest, environment: sanitizeEnvironmentForPersistence(state) };
+    if (environment === undefined) return rest;
+    const { internal } = sandboxSdkForManifest(state.manifest);
+    return { ...rest, environment: internal.sanitizeEnvironmentForPersistence(state) };
   }
 
   protected async sessionResult(
@@ -246,6 +247,7 @@ export abstract class SandboxProviderBase {
     return {
       state: serializeSessionEnvelope(sessionId, session.state, await this.providerState(session.state), {
         taskQueue,
+        references: sandboxSdkForManifest(session.state.manifest).sandbox,
       }),
       supportsPty: session.supportsPty?.() ?? false,
     };
@@ -257,10 +259,12 @@ export abstract class SandboxProviderBase {
     input: SandboxCanReusePreservedOwnedSessionInput
   ): Promise<boolean> {
     if (!this.client.canReusePreservedOwnedSession) return true;
+    const { sandbox } = sandboxSdkForManifest(state.manifest);
     return await this.client.canReusePreservedOwnedSession(state, {
       clientOptions: input.clientOptions,
       revalidateManifestEntries: input.revalidateManifestEntries,
-      trustedManifest: input.trustedManifest && decodeManifest(input.trustedManifest, this._resolvableWorkerEnvVars),
+      trustedManifest:
+        input.trustedManifest && decodeManifest(input.trustedManifest, this._resolvableWorkerEnvVars, sandbox.Manifest),
     });
   }
 
@@ -302,7 +306,7 @@ export abstract class SandboxProviderBase {
         if (!this.client.create) unsupportedOperation(n, 'create');
         // Pass ManifestInit so the backend hydrates environment entries using its own SDK registry.
         const manifest = input.manifest && {
-          ...decodeManifest(input.manifest),
+          ...decodeManifest({ ...input.manifest, environment: {} }),
           environment: input.manifest.environment,
         };
         const session = await this.client.create({
@@ -329,6 +333,7 @@ export abstract class SandboxProviderBase {
         return serializeSessionEnvelope(input.state.sessionId, session.state, providerState, {
           defaultWorkspaceReady: false,
           taskQueue: input.state.taskQueue,
+          references: sandboxSdkForManifest(session.state.manifest).sandbox,
         });
       },
 
@@ -407,14 +412,15 @@ export abstract class SandboxProviderBase {
         const session = await this.session(input.state);
         if (!session.materializeEntry) unsupportedOperation(n, 'materializeEntry');
         await session.materializeEntry({ path: input.path, entry: decodeEntry(input.entry), runAs: input.runAs });
-        return encodeManifest(session.state.manifest);
+        return encodeManifest(session.state.manifest, sandboxSdkForManifest(session.state.manifest).sandbox);
       },
 
       [`${n}${SANDBOX_SESSION_APPLY_MANIFEST_SUFFIX}`]: async (
         input: SandboxApplyManifestInput
       ): Promise<EncodedManifest> => {
         const session = await this.session(input.state);
-        const manifest = decodeManifest(input.manifest, this._resolvableWorkerEnvVars);
+        const { sandbox } = sandboxSdkForManifest(session.state.manifest);
+        const manifest = decodeManifest(input.manifest, this._resolvableWorkerEnvVars, sandbox.Manifest);
         if (session.applyManifest) {
           await session.applyManifest(manifest, input.runAs);
         } else if (session.materializeEntry) {
@@ -424,7 +430,7 @@ export abstract class SandboxProviderBase {
         } else {
           unsupportedOperation(n, 'applyManifest');
         }
-        return encodeManifest(session.state.manifest);
+        return encodeManifest(session.state.manifest, sandboxSdkForManifest(session.state.manifest).sandbox);
       },
 
       [`${n}${SANDBOX_SESSION_PERSIST_WORKSPACE_SUFFIX}`]: async (
@@ -484,7 +490,7 @@ export abstract class SandboxProviderBase {
         this.withSpan(
           name,
           translateSandboxErrors(async (...args) => {
-            await registerWorkerEnvValueTypes();
+            await loadSandboxSdkBuilds();
             return workerEnvVarStorage.run(this._resolvableWorkerEnvVars, () => fn(...args));
           })
         ),
@@ -568,14 +574,14 @@ export class SandboxClientProvider extends SandboxProviderBase {
     // Mirrors `deserializeLocalSandboxSessionStateValues`: Worker-injected keys are not
     // in the manifest and cannot be re-derived, so they sit under the rehydrated set.
     const manifest = decodeManifest(payload.manifest, this._resolvableWorkerEnvVars);
-    const persisted = isStringRecord(record.environment) ? { ...record.environment } : {};
+    const persisted = sandboxInternalSdk.isStringRecord(record.environment) ? { ...record.environment } : {};
     const injected = Object.fromEntries(
       Object.entries(persisted).filter(([key]) => !Object.hasOwn(manifest.environment, key))
     );
     return {
       ...record,
       manifest,
-      environment: { ...injected, ...(await rehydratePersistedEnvironmentForRuntime(manifest, persisted)) },
+      environment: { ...injected, ...(await sandboxInternalSdk.rehydratePersistedEnvironmentForRuntime(manifest, persisted)) },
     } as SandboxSessionState;
   }
 
@@ -587,18 +593,19 @@ export class SandboxClientProvider extends SandboxProviderBase {
     payload: SerializedSandboxSessionState,
     trustedManifest?: EncodedManifest
   ): Promise<SandboxSessionState> {
-    const trusted = decodeManifest(trustedManifest ?? payload.manifest, this._resolvableWorkerEnvVars);
     const saved = trustedManifest ? withTrustedManifest(payload, trustedManifest) : payload;
     // Rebound onto the backend's own object, as upstream's `resumeSandboxSession` does: Cloudflare refuses
     // to resume one its `deserializeSessionState` returned, and a copy would get past that.
     const state = await this.rehydrateState(saved);
-    const rebound = rebindPersistedMountCredentials(state, trusted);
+    const { sandbox, internal } = sandboxSdkForManifest(state.manifest);
+    const trusted = decodeManifest(trustedManifest ?? payload.manifest, this._resolvableWorkerEnvVars, sandbox.Manifest);
+    const rebound = internal.rebindPersistedMountCredentials(state, trusted);
     state.manifest = rebound.manifest;
     for (const key of Object.keys(state)) if (!(key in rebound)) delete state[key];
     const grants = new Map(trusted.extraPathGrants.map((grant) => [grant.path, grant]));
     const { extraPathGrants } = state.manifest;
     for (const [index, grant] of extraPathGrants.entries()) extraPathGrants[index] = grants.get(grant.path) ?? grant;
-    for (const [key, paths] of Object.entries(deserializeHostPathGrantRedactionMetadata(state))) {
+    for (const [key, paths] of Object.entries(internal.deserializeHostPathGrantRedactionMetadata(state))) {
       if ((paths as string[]).every((path) => grants.get(path)?.hostPath !== undefined)) delete state[key];
     }
     return state;
@@ -609,7 +616,8 @@ export class SandboxClientProvider extends SandboxProviderBase {
    * the reuse check compares the trusted manifest with it.
    */
   protected override track(sessionId: string, session: SandboxSession): SandboxSession {
-    captureLiveMountCredentialAuthorityIfAbsent(session.state.manifest, session.state.environment);
+    const { internal } = sandboxSdkForManifest(session.state.manifest);
+    internal.captureLiveMountCredentialAuthorityIfAbsent(session.state.manifest, session.state.environment);
     return super.track(sessionId, session);
   }
 
@@ -684,9 +692,10 @@ export class SandboxClientProvider extends SandboxProviderBase {
         }
         // For a backend with no check of its own, upstream refuses a change to the credentials that mounts
         // take from the environment.
-        const trustedManifest = decodeManifest(input.trustedManifest, this._resolvableWorkerEnvVars);
+        const { sandbox, internal } = sandboxSdkForManifest(session.state.manifest);
+        const trustedManifest = decodeManifest(input.trustedManifest, this._resolvableWorkerEnvVars, sandbox.Manifest);
         const environment = await trustedManifest.resolveEnvironment();
-        return liveMountEnvironmentAuthorityMatches(session.state.manifest, trustedManifest, environment);
+        return internal.liveMountEnvironmentAuthorityMatches(session.state.manifest, trustedManifest, environment);
       },
 
       [`${n}${SANDBOX_SESSION_DELETE_SUFFIX}`]: async (input: SandboxLifecycleInput): Promise<void> => {
