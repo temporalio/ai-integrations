@@ -44,8 +44,8 @@ models, mock transports, or in-process servers so the same assertions run in eve
 `exclude-newer = "2 weeks"` applies to third-party packages; `exclude-newer-package =
 { temporalio = false }` exempts the SDK so a new release is adoptable immediately, and a plugin
 that depends on another plugin exempts that coordinate as well (`temporalio-mcp = false` in
-`openai_agents`). Nightly CI re-locks to the newest allowed versions without
-committing the lock.
+`openai_agents`). Nightly CI disables the two-week cooldown when resolving the
+test lockfile and installing the wheel and sdist for smoke tests.
 
 ## LICENSE
 

@@ -208,6 +208,20 @@ def test_cooldown_is_checked_before_installing_the_committed_lock(language: str,
     assert "latest) make sync-latest ;;" in sync["run"]
 
 
+@pytest.mark.parametrize("language,command", [
+    ("python", "UV_EXCLUDE_NEWER=false"),
+    ("dotnet", "dotnet nuget update source nuget.org --configfile nuget.config --min-publish-age-hours 0"),
+])
+def test_latest_dependency_jobs_disable_the_cooldown_before_sync(language: str, command: str) -> None:
+    workflow = yaml.safe_load((REPO / f".github/workflows/_{language}-plugin.yml").read_text())
+    steps = workflow["jobs"]["test"]["steps"]
+    override = next(step for step in steps if step.get("name") == "Disable the dependency cooldown")
+    sync = next(step for step in steps if "make sync-latest" in step.get("run", ""))
+    assert override["if"] == "inputs.deps == 'latest'"
+    assert command in override["run"]
+    assert steps.index(override) < steps.index(sync)
+
+
 def test_go_release_reuses_the_full_matrix_and_verifies_the_same_commit() -> None:
     doc = yaml.safe_load((REPO / ".github/workflows/release-go.yml").read_text())
     assert doc[True]["push"]["tags"] == ["go/*/v*"]

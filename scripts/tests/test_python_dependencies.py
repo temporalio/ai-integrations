@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tomllib
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -105,6 +106,12 @@ def test_check_deps_applies_cooldown_without_changing_the_lock(tmp_path: Path, r
                 assert "exclude-newer" in check.stderr
             else:
                 assert "2.0.0" in check.stderr
+
+            env["UV_EXCLUDE_NEWER"] = "false"
+            latest = make("sync-latest")
+            assert latest.returncode == 0, latest.stdout + latest.stderr
+            packages = tomllib.loads(lock.read_text())["package"]
+            assert next(package["version"] for package in packages if package["name"] == "cooldown-test") == "2.0.0"
         finally:
             server.shutdown()
             thread.join(timeout=5)

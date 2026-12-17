@@ -89,6 +89,9 @@ jobs:
         # Resolve once without changing the lock used by the test/build matrix.
         if: matrix.dist && inputs.deps == 'locked'
         run: cd "$PLUGIN_DIR" && make check-deps
+      - name: Disable the dependency cooldown
+        if: inputs.deps == 'latest'
+        run: echo 'UV_EXCLUDE_NEWER=false' >> "$GITHUB_ENV"
       - name: Sync environment
         run: |
           cd "$PLUGIN_DIR"

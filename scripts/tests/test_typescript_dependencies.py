@@ -100,7 +100,10 @@ def test_check_deps_preserves_the_project_and_honors_release_age(
                     cwd=project, env=env, capture_output=True, text=True, timeout=30,
                 )
 
-            sync = make("sync-latest")
+            sync = subprocess.run(
+                ["pnpm", "install", "--no-frozen-lockfile"], cwd=project, env=env,
+                capture_output=True, text=True, timeout=30,
+            )
             assert sync.returncode == 0, sync.stdout + sync.stderr
             # Model a committed lock created before the cooldown was applied.
             workspace.write_text("minimumReleaseAge: 20160\n" + exceptions)
@@ -121,6 +124,12 @@ def test_check_deps_preserves_the_project_and_honors_release_age(
             assert set(temporary.iterdir()) == temporary_entries, "the temporary lockfile must be removed on success and failure"
             if recent and exemption is None:
                 assert "ERR_PNPM_NO_MATURE_MATCHING_VERSION" in check.stdout + check.stderr
+
+            latest = make("sync-latest")
+            assert latest.returncode == 0, latest.stdout + latest.stderr
+            installed = json.loads((project / "node_modules/cooldown-test/package.json").read_text())
+            assert installed["version"] == "2.0.0", latest.stdout + latest.stderr
+            assert workspace.read_bytes() == original["pnpm-workspace.yaml"]
         finally:
             server.shutdown()
             thread.join(timeout=5)

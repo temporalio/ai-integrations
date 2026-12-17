@@ -3,11 +3,11 @@
 
 Two modes:
 
-Orchestrator (default; needs uv on PATH and the scripts project's Python 3.11+):
+Orchestrator (default; needs uv on PATH and Python 3.11+):
     smoke.py --plugin python/<name> --dist python/<name>/dist
   Install each artifact in a fresh venv. Run uv from the plugin directory so
-  it uses the plugin's dependency cooldown and package exceptions. Run this
-  script in `--in-env` mode inside the venv.
+  it reads the plugin's resolution settings. Run this script in `--in-env`
+  mode inside the venv.
 
 In-env (stdlib only; runs inside the target environment, Python 3.11+):
     smoke.py --in-env --coordinate C --root-api M [--imports a,b,c]

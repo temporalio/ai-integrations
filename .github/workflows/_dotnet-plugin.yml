@@ -104,6 +104,9 @@ jobs:
         # Every version in the committed locks must be older than nuget.config's minPublishAgeHours.
         if: matrix.dist && inputs.deps == 'locked'
         run: cd "$PLUGIN_DIR" && make check-deps
+      - name: Disable the dependency cooldown
+        if: inputs.deps == 'latest'
+        run: cd "$PLUGIN_DIR" && dotnet nuget update source nuget.org --configfile nuget.config --min-publish-age-hours 0
       - name: Sync dependencies
         env:
           DEPS: ${{ inputs.deps }}

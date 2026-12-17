@@ -20,8 +20,9 @@ runs:
       shell: bash
       env:
         PLUGIN_DIR: ${{ inputs.plugin-dir }}
+      # The tooling project uses its own committed lock and cutoff.
       run: >-
-        uv run --project "$GITHUB_WORKSPACE/scripts" --locked
+        env -u UV_EXCLUDE_NEWER uv run --project "$GITHUB_WORKSPACE/scripts" --locked
         python "$GITHUB_WORKSPACE/scripts/ci/check_wheel.py"
         --plugin-dir "$GITHUB_WORKSPACE/$PLUGIN_DIR" --dist "$GITHUB_WORKSPACE/$PLUGIN_DIR/dist"
         --repo-root "$GITHUB_WORKSPACE"
@@ -30,6 +31,6 @@ runs:
       env:
         PLUGIN_DIR: ${{ inputs.plugin-dir }}
       run: >-
-        uv run --project "$GITHUB_WORKSPACE/scripts" --locked
+        uv run --no-project
         python "$GITHUB_WORKSPACE/scripts/ci/smoke.py"
         --plugin "$GITHUB_WORKSPACE/$PLUGIN_DIR" --dist "$GITHUB_WORKSPACE/$PLUGIN_DIR/dist"
