@@ -17,9 +17,25 @@ import type {
 /** Name of the activity that returns the worker model's {@link ModelConfigInfo}. */
 export const GET_MODEL_CONFIG_ACTIVITY = 'strandsGetModelConfig';
 
+/** Names of the activities that run a stateless model. */
+export const INVOKE_MODEL_ACTIVITY = 'invokeModel';
+export const INVOKE_MODEL_STREAMING_ACTIVITY = 'invokeModelStreaming';
+
 /** Names of the activities that run a stateful model with the agent's model state. */
 export const INVOKE_STATEFUL_MODEL_ACTIVITY = 'strandsInvokeStatefulModel';
 export const INVOKE_STATEFUL_MODEL_STREAMING_ACTIVITY = 'strandsInvokeStatefulModelStreaming';
+
+/**
+ * Activity types that invoke a Strands model, including streaming and stateful calls.
+ * Scope interceptor checks to the Strands model Activity task queue because other
+ * integrations can register the same names.
+ */
+export const MODEL_ACTIVITY_TYPES: readonly string[] = Object.freeze([
+  INVOKE_MODEL_ACTIVITY,
+  INVOKE_MODEL_STREAMING_ACTIVITY,
+  INVOKE_STATEFUL_MODEL_ACTIVITY,
+  INVOKE_STATEFUL_MODEL_STREAMING_ACTIVITY,
+]);
 
 /**
  * Options for {@link TemporalModel}.
@@ -116,8 +132,8 @@ export class TemporalModel extends Model<BaseModelConfig> {
 
   override async *stream(messages: Message[], options?: StreamOptions): AsyncIterable<ModelStreamEvent> {
     const proxiedActivities = workflow.proxyActivities<{
-      invokeModel(input: InvokeModelInput): Promise<ModelStreamEvent[]>;
-      invokeModelStreaming(input: InvokeModelStreamingInput): Promise<ModelStreamEvent[]>;
+      [INVOKE_MODEL_ACTIVITY](input: InvokeModelInput): Promise<ModelStreamEvent[]>;
+      [INVOKE_MODEL_STREAMING_ACTIVITY](input: InvokeModelStreamingInput): Promise<ModelStreamEvent[]>;
       [INVOKE_STATEFUL_MODEL_ACTIVITY](input: InvokeStatefulModelInput): Promise<InvokeStatefulModelResult>;
       [INVOKE_STATEFUL_MODEL_STREAMING_ACTIVITY](
         input: InvokeStatefulModelStreamingInput
@@ -138,8 +154,8 @@ export class TemporalModel extends Model<BaseModelConfig> {
       let events: ModelStreamEvent[];
       try {
         events = streaming
-          ? await proxiedActivities.invokeModelStreaming({ ...input, ...streaming })
-          : await proxiedActivities.invokeModel(input);
+          ? await proxiedActivities[INVOKE_MODEL_STREAMING_ACTIVITY]({ ...input, ...streaming })
+          : await proxiedActivities[INVOKE_MODEL_ACTIVITY](input);
       } catch (err) {
         // Give the agent Strands' own error for a context overflow, so its conversation manager can
         // trim the conversation and call the model again. Keep the activity failure as its cause.
