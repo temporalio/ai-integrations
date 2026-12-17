@@ -47,6 +47,10 @@ const CONFIG_GLOBAL = '__TEMPORAL_LANGSMITH_CONFIG__';
 // Bare builtin name added to `ignoreModules`; see {@link bundleRewritesPlugin}.
 const ASYNC_HOOKS_MODULE = 'async_hooks';
 
+// The Worker and its connection may use different builds. Both must register the same module path.
+const workflowInterceptorModule = requireFromPlugin.resolve('../lib/workflow-interceptors.js');
+const asyncHooksShimModule = requireFromPlugin.resolve('../lib/async-hooks-shim.js');
+
 /**
  * Options for {@link LangSmithPlugin}.
  *
@@ -61,7 +65,9 @@ export interface LangSmithPluginOptions {
    * reads `LANGSMITH_API_KEY` / `LANGSMITH_ENDPOINT` from the process
    * environment. Lives only in the worker/client process — never serialized.
    */
-  client?: Client;
+  client?:
+    | import('langsmith', { with: { 'resolution-mode': 'require' } }).Client
+    | import('langsmith', { with: { 'resolution-mode': 'import' } }).Client;
   /** Default LangSmith project for new root traces. An inherited destination takes precedence. */
   projectName?: string;
   /** Agent/environment destination, mutually exclusive with projectName. LangSmith beta. */
@@ -109,17 +115,14 @@ export class LangSmithPlugin extends SimplePlugin {
   private readonly emitter: EmitterConfig;
   private readonly workflowConfig: WorkflowLangSmithConfig;
   private readonly drains: (() => Promise<void>)[] = [];
-  // Absolute paths so the workflow bundler resolves them under strict pnpm.
-  private readonly workflowInterceptorModule = requireFromPlugin.resolve('./workflow-interceptors.js');
-  // Target of the `node:async_hooks` rewrite; re-exports the runtime-injected ALS.
-  private readonly asyncHooksShimModule = requireFromPlugin.resolve('./async-hooks-shim.js');
   constructor(options: LangSmithPluginOptions = {}) {
     // super() reads options.name immediately
     super({ name: 'langchain.LangSmithPlugin' });
     if (options.projectName !== undefined && options.address !== undefined) {
       throw new TypeError('projectName and address are mutually exclusive');
     }
-    this.client = options.client ?? new Client();
+    // RunTree accepts either client at runtime. Its declaration names the class from its own build.
+    this.client = (options.client ?? new Client()) as Client;
     const defaults = new RunTree({
       name: 'temporal-routing-defaults',
       client: this.client,
@@ -175,8 +178,8 @@ export class LangSmithPlugin extends SimplePlugin {
     activity.push((ctx) => ({ inbound: createActivityInboundInterceptor(this.emitter)(ctx) }));
 
     const workflowModules = [...(interceptors.workflowModules ?? [])];
-    if (!workflowModules.includes(this.workflowInterceptorModule)) {
-      workflowModules.push(this.workflowInterceptorModule);
+    if (!workflowModules.includes(workflowInterceptorModule)) {
+      workflowModules.push(workflowInterceptorModule);
     }
 
     const nexusInbound = createNexusInboundInterceptor(this.emitter);
@@ -206,8 +209,8 @@ export class LangSmithPlugin extends SimplePlugin {
   override configureBundler(options: BundleOptions): BundleOptions {
     const base = super.configureBundler(options);
     const workflowInterceptorModules = [...(base.workflowInterceptorModules ?? [])];
-    if (!workflowInterceptorModules.includes(this.workflowInterceptorModule)) {
-      workflowInterceptorModules.push(this.workflowInterceptorModule);
+    if (!workflowInterceptorModules.includes(workflowInterceptorModule)) {
+      workflowInterceptorModules.push(workflowInterceptorModule);
     }
     // Dismiss the SDK bundler's disallowed-builtin guard for `async_hooks` (see bundleRewritesPlugin).
     const ignoreModules = [...(base.ignoreModules ?? [])];
@@ -220,7 +223,7 @@ export class LangSmithPlugin extends SimplePlugin {
       // Double-encode so the injected token is a string literal in the bundle.
       const definitions = { [CONFIG_GLOBAL]: JSON.stringify(JSON.stringify(this.workflowConfig)) };
       const plugins = [...(merged.plugins ?? [])];
-      plugins.push(bundleRewritesPlugin(this.asyncHooksShimModule, definitions) as (typeof plugins)[number]);
+      plugins.push(bundleRewritesPlugin(asyncHooksShimModule, definitions) as (typeof plugins)[number]);
       return { ...merged, plugins };
     };
     return { ...base, workflowInterceptorModules, ignoreModules, webpackConfigHook };
