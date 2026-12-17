@@ -29,8 +29,8 @@
   "exports": {
     ".": {
       "import": {
-        "types": "./esm/index.d.ts",
-        "default": "./esm/index.js"
+        "types": "./esm/index.d.mts",
+        "default": "./esm/index.mjs"
       },
       "require": {
         "types": "./lib/index.d.ts",
@@ -40,8 +40,8 @@
     },
     "./workflow-interceptors": {
       "import": {
-        "types": "./esm/workflow-interceptors.d.ts",
-        "default": "./esm/workflow-interceptors.js"
+        "types": "./esm/workflow-interceptors.d.mts",
+        "default": "./esm/workflow-interceptors.mjs"
       },
       "require": {
         "types": "./lib/workflow-interceptors.d.ts",

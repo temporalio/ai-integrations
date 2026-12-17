@@ -54,7 +54,10 @@ const entries = ${serializedEntries};
     resolve('node_modules', ${JSON.stringify(pkg.name)}, resolved.import.default));
   assert.equal(require.resolve(resolved.specifier),
     resolve('node_modules', ${JSON.stringify(pkg.name)}, resolved.require.default));
-  assert.deepEqual(Object.keys(entry).sort(), Object.keys(require(resolved.specifier)).sort());
+  const { default: integration, ...named } = entry;
+  assert.deepEqual(Object.keys(named).sort(), Object.keys(require(resolved.specifier)).sort());
+  assert.deepEqual(Object.keys(integration).sort(), Object.keys(named).sort());
+  for (const [name, value] of Object.entries(named)) assert.equal(integration[name], value);
 });
 `);
   execFileSync(process.execPath, ['check.mjs'], { cwd: consumer, stdio: 'inherit' });
@@ -68,7 +71,12 @@ const entries = ${serializedEntries};
     }
   }
   const typeImports = `${imports.join('\n')}\nexport { ${exportNames.join(', ')} };\n`;
-  for (const extension of ['mts', 'cts']) writeFileSync(join(consumer, `check.${extension}`), typeImports);
+  const defaultChecks = entries.map(({ specifier }, index) => [
+    `import defaultEntry${index} from ${JSON.stringify(specifier)};`,
+    `export const defaultExports${index}: Omit<typeof entry${index}, 'default'> = defaultEntry${index};`,
+  ].join('\n'));
+  writeFileSync(join(consumer, 'check.cts'), typeImports);
+  writeFileSync(join(consumer, 'check.mts'), `${typeImports}${defaultChecks.join('\n')}\n`);
   execFileSync(process.execPath, [
     'node_modules/typescript/bin/tsc', '--noEmit', '--strict', '--skipLibCheck', '--module', 'NodeNext',
     'check.mts', 'check.cts', ...smokeTypes,

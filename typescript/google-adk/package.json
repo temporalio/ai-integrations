@@ -17,8 +17,8 @@
   "exports": {
     ".": {
       "import": {
-        "types": "./esm/index.d.ts",
-        "default": "./esm/index.js"
+        "types": "./esm/index.d.mts",
+        "default": "./esm/index.mjs"
       },
       "require": {
         "types": "./lib/index.d.ts",
@@ -28,8 +28,8 @@
     },
     "./workflow": {
       "import": {
-        "types": "./esm/workflow.d.ts",
-        "default": "./esm/workflow.js"
+        "types": "./esm/workflow.d.mts",
+        "default": "./esm/workflow.mjs"
       },
       "require": {
         "types": "./lib/workflow.d.ts",
@@ -39,8 +39,8 @@
     },
     "./testing": {
       "import": {
-        "types": "./esm/testing.d.ts",
-        "default": "./esm/testing.js"
+        "types": "./esm/testing.d.mts",
+        "default": "./esm/testing.mjs"
       },
       "require": {
         "types": "./lib/testing.d.ts",

@@ -35,8 +35,8 @@
   "exports": {
     ".": {
       "import": {
-        "types": "./esm/index.d.ts",
-        "default": "./esm/index.js"
+        "types": "./esm/index.d.mts",
+        "default": "./esm/index.mjs"
       },
       "require": {
         "types": "./lib/index.d.ts",
@@ -46,8 +46,8 @@
     },
     "./workflow": {
       "import": {
-        "types": "./esm/workflow.d.ts",
-        "default": "./esm/workflow.js"
+        "types": "./esm/workflow.d.mts",
+        "default": "./esm/workflow.mjs"
       },
       "require": {
         "types": "./lib/workflow.d.ts",
@@ -57,8 +57,8 @@
     },
     "./workflow-interceptor": {
       "import": {
-        "types": "./esm/workflow/trace-interceptor.d.ts",
-        "default": "./esm/workflow/trace-interceptor.js"
+        "types": "./esm/workflow/trace-interceptor.d.mts",
+        "default": "./esm/workflow/trace-interceptor.mjs"
       },
       "require": {
         "types": "./lib/workflow/trace-interceptor.d.ts",
@@ -68,8 +68,8 @@
     },
     "./otel": {
       "import": {
-        "types": "./esm/otel.d.ts",
-        "default": "./esm/otel.js"
+        "types": "./esm/otel.d.mts",
+        "default": "./esm/otel.mjs"
       },
       "require": {
         "types": "./lib/otel.d.ts",
