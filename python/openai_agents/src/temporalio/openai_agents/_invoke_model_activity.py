@@ -57,6 +57,7 @@ from openai.types.responses import (
     ResponseOutputItemDoneEvent,
 )
 from openai.types.responses.tool_param import Mcp
+from pydantic import RootModel
 from typing_extensions import Required, TypedDict
 
 from temporalio import activity
@@ -249,6 +250,13 @@ def _is_terminal_stream_event(event: TResponseStreamEvent) -> bool:
     return isinstance(event, ResponseCompletedEvent) or getattr(
         event, "type", None
     ) in {"response.incomplete", "response.failed", "error", "response.error"}
+
+
+class StreamEventList(RootModel[list[TResponseStreamEvent]]):
+    """The result of invoke_model_activity_streaming, as the workflow decodes it.
+
+    The JSON is the same as for ``list[TResponseStreamEvent]``.
+    """
 
 
 async def _empty_on_invoke_tool(_ctx: RunContextWrapper[Any], _input: str) -> str:
