@@ -28,6 +28,6 @@
   "include": [
     "./src/**/*.ts",
     "./src/**/*.cts",
-    "./src/esm-mcp-toolset.mts"
+    "./src/load-esm-adk.mts"
   ]
 }

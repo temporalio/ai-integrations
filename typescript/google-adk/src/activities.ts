@@ -17,8 +17,8 @@ import {
   LLMRegistry,
   MCPSessionManager,
   MCPToolset,
-  alternateMcpToolset,
   isBaseToolset,
+  loadAlternateAdk,
   version as adkVersion,
 } from '#google-adk-runtime';
 import type { Duration } from '@temporalio/common';
@@ -91,20 +91,34 @@ export interface ModelActivitiesOptions {
   modelProvider?: (model: string) => BaseLlm;
 }
 
+async function resolveRegistryModel(model: string): Promise<BaseLlm> {
+  let Model: ReturnType<typeof LLMRegistry.resolve>;
+  try {
+    Model = LLMRegistry.resolve(model);
+  } catch (err) {
+    // ADK 2.0–2.3 report a missing model with a plain Error from resolve().
+    if (!(err instanceof Error) || err.message !== `Model ${model} not found.`) throw err;
+    const { LLMRegistry: alternateRegistry } = await loadAlternateAdk();
+    return alternateRegistry.newLlm(model);
+  }
+  return new Model({ model });
+}
+
 /** @internal */
 export function createModelActivities(options: ModelActivitiesOptions = {}): ModelActivities {
   // Read once, so the Activities use the provider recorded with them below.
   // It is still called as a method of `options`, as before, so a provider
   // that reads `this` keeps working.
   const { modelProvider } = options;
-  const resolveModel = (model: string): BaseLlm => modelProvider?.call(options, model) ?? LLMRegistry.newLlm(model);
+  const resolveModel = (model: string): BaseLlm | Promise<BaseLlm> =>
+    modelProvider?.call(options, model) ?? resolveRegistryModel(model);
 
   const activities: ModelActivities = {
     async 'adk-invokeModel'(args: InvokeModelArgs): Promise<LlmResponse[]> {
       const abortSignal = ActivityContext.current().cancellationSignal;
       const stopHeartbeat = startAdaptiveHeartbeat();
       try {
-        const model = resolveModel(args.model);
+        const model = await resolveModel(args.model);
         const request = fromWireRequest(args.request);
         const responses: LlmResponse[] = [];
         for await (const response of model.generateContentAsync(request, false, abortSignal)) {
@@ -130,7 +144,7 @@ export function createModelActivities(options: ModelActivitiesOptions = {}): Mod
           batchInterval: args.batchInterval ?? DEFAULT_STREAM_BATCH_INTERVAL,
         });
         const events = stream.topic<LlmResponse>(args.streamingTopic);
-        const model = resolveModel(args.model);
+        const model = await resolveModel(args.model);
         const request = fromWireRequest(args.request);
         for await (const response of model.generateContentAsync(request, true, abortSignal)) {
           events.publish(response);
@@ -376,7 +390,7 @@ function mcpActivitiesForName(
  * subclass that overrides a resource method, which keeps its override.
  */
 async function adkSessionManager(toolset: BaseToolset): Promise<MCPSessionManager | undefined> {
-  const Toolset = toolset instanceof MCPToolset ? MCPToolset : await alternateMcpToolset();
+  const Toolset = toolset instanceof MCPToolset ? MCPToolset : (await loadAlternateAdk()).MCPToolset;
   if (!(toolset instanceof Toolset)) return undefined;
   if (
     toolset.listResources !== Toolset.prototype.listResources ||
