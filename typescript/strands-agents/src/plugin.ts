@@ -1,24 +1,25 @@
 import type { McpClient } from '@strands-agents/sdk';
 import { BedrockModel, type Model } from '@strands-agents/sdk';
 import type { Duration } from '@temporalio/common';
-import { msOptionalToNumber } from '@temporalio/common/lib/time';
 import type { Context as ActivityContext } from '@temporalio/activity';
 import type { ActivityInboundCallsInterceptor, BundleOptions, Worker, WorkerOptions } from '@temporalio/worker';
 import { SimplePlugin } from '@temporalio/plugin';
-import { rewriteError } from './strands-errors';
-import { ModelActivity } from './model-activity';
+import { msOptionalToNumber } from '#temporal-time';
+import { requireFromPlugin } from './node-require.cjs';
+import { rewriteError } from './strands-errors.js';
+import { ModelActivity } from './model-activity.js';
 import type {
   GetModelConfigInput,
   InvokeModelInput,
   InvokeModelStreamingInput,
   InvokeStatefulModelInput,
   InvokeStatefulModelStreamingInput,
-} from './model-activity';
+} from './model-activity.js';
 import {
   GET_MODEL_CONFIG_ACTIVITY,
   INVOKE_STATEFUL_MODEL_ACTIVITY,
   INVOKE_STATEFUL_MODEL_STREAMING_ACTIVITY,
-} from './temporal-model';
+} from './temporal-model.js';
 import {
   buildCallToolActivity,
   buildListToolsActivity,
@@ -27,7 +28,7 @@ import {
   listToolsActivityName,
   MCP_CONNECTION_IDLE_MS,
   McpConnections,
-} from './temporal-mcp-client';
+} from './temporal-mcp-client.js';
 
 // What each Activity a StrandsPlugin builds was built from: its name, then what it depends on.
 // configureWorker lets one of these replace another with the same entries: that is the same
@@ -100,8 +101,7 @@ function strandsActivityInbound(ctx: ActivityContext): ActivityInboundCallsInter
 /** Reads this package's version, which worker heartbeats report. Empty if it can't be read. */
 function packageVersion(): string {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return (require('../package.json') as { version?: string }).version ?? '';
+    return (requireFromPlugin('../package.json') as { version?: string }).version ?? '';
   } catch {
     return '';
   }
@@ -334,7 +334,7 @@ interface WebpackCompiler {
  * plugins — never a second copy.
  */
 function emptyModuleRewritesPlugin(): WebpackPlugin {
-  const empty = require.resolve('./empty-module');
+  const empty = requireFromPlugin.resolve('./empty-module.js');
   const ignorePattern =
     /^(?:node:(?:crypto|fs\/promises|os|path|process|stream)|@modelcontextprotocol\/sdk\/client\/(?:stdio|sse|streamableHttp)\.js|eventsource|eventsource-parser\/stream)$/;
   return {

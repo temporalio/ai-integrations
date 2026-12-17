@@ -11,6 +11,7 @@
  * surface, which does not.
  */
 
+import type { FunctionDeclaration } from '@google/genai';
 import {
   LLMRegistry,
   MCPSessionManager,
@@ -22,16 +23,13 @@ import {
   type Context as AdkToolContext,
   type LlmRequest,
   type LlmResponse,
-} from '@google/adk';
-import type { FunctionDeclaration } from '@google/genai';
+} from '#google-adk-runtime';
 import type { Duration } from '@temporalio/common';
 import { ApplicationFailure, CancelledFailure } from '@temporalio/common';
-// The Worker's own predicate, so this module and the Worker never disagree on
-// what counts as an abort (it is a structural check, not `instanceof Error`).
-import { isAbortError } from '@temporalio/common/lib/type-helpers';
 import { Context as ActivityContext } from '@temporalio/activity';
 import { FlushTimeoutError, WorkflowStreamClient } from '@temporalio/workflow-streams/client';
 
+import { requireFromPlugin } from './node-require.cjs';
 import {
   MCP_ERROR_FAILURE_TYPE,
   MCP_RESOURCES_UNSUPPORTED_FAILURE_TYPE,
@@ -39,10 +37,15 @@ import {
   MCP_TOOLSET_FACTORY_TYPE_FAILURE_TYPE,
   MODEL_ERROR_FAILURE_TYPE,
   STREAM_ERROR_FAILURE_TYPE,
-} from './error-types';
-import { withSources } from './activity-sources';
-import type { InvokeModelArgs, InvokeModelStreamingArgs, ModelActivities, WireLlmRequest } from './model';
-import type { MCPCallToolArgs, MCPReadResourceArgs, MCPResourceContents, MCPToolsetFactory } from './mcp';
+} from './error-types.js';
+import { withSources } from './activity-sources.js';
+import type { InvokeModelArgs, InvokeModelStreamingArgs, ModelActivities, WireLlmRequest } from './model.js';
+import type { MCPCallToolArgs, MCPReadResourceArgs, MCPResourceContents, MCPToolsetFactory } from './mcp.js';
+
+// Use the Worker's own structural check so both recognize the same cancellation.
+const { isAbortError } = requireFromPlugin('@temporalio/common/lib/type-helpers') as typeof import(
+  '@temporalio/common/lib/type-helpers'
+);
 
 const DEFAULT_STREAM_BATCH_INTERVAL = '100 milliseconds';
 

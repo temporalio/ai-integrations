@@ -11,10 +11,22 @@
       "ESNext.Disposable",
       "DOM"
     ],
-    "target": "ES2022"
+    "target": "ES2022",
+    "paths": {
+      "#google-adk-runtime": [
+        "./src/adk-runtime.cts"
+      ],
+      "#web-polyfills": [
+        "./src/web-polyfills.cts"
+      ],
+      "#workflow-sdk-internals": [
+        "./src/workflow-sdk-internals.cts"
+      ]
+    }
   },
   "references": [],
   "include": [
-    "./src/**/*.ts"
+    "./src/**/*.ts",
+    "./src/**/*.cts"
   ]
 }

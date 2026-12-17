@@ -28,7 +28,7 @@
 
 import type { FunctionDeclaration, Part } from '@google/genai';
 import { Type } from '@google/genai';
-import * as adk from '@google/adk';
+import * as adk from '#google-adk-runtime';
 import {
   BaseTool,
   BaseToolset,
@@ -38,14 +38,14 @@ import {
   type ReadonlyContext,
   type RunAsyncToolRequest,
   type ToolProcessLlmRequest,
-} from '@google/adk';
+} from '#google-adk-runtime';
 import { ActivityFailure, ApplicationFailure } from '@temporalio/common';
 import { type ActivityOptions, inWorkflowContext, isCancellation, log, proxyActivities } from '@temporalio/workflow';
 
-import { underAbortSignal } from './abort';
-import { gateOnConfirmation } from './confirmation';
-import { MCP_TOOLSET_OUTSIDE_WORKFLOW_FAILURE_TYPE } from './error-types';
-import { activityOptionsFrom, withDefaultHeartbeatTimeout } from './model';
+import { underAbortSignal } from './abort.js';
+import { gateOnConfirmation } from './confirmation.js';
+import { MCP_TOOLSET_OUTSIDE_WORKFLOW_FAILURE_TYPE } from './error-types.js';
+import { activityOptionsFrom, withDefaultHeartbeatTimeout } from './model.js';
 
 /**
  * A worker-side factory that produces a real MCP toolset (or connection

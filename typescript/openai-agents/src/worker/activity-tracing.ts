@@ -1,7 +1,7 @@
 import { addTraceProcessor } from '@openai/agents-core';
 import type { Span as AgentSpan, SpanData, Trace as AgentTrace } from '@openai/agents-core';
-import { BaseAgentTracingProcessor, type SpanEntry } from './base-tracing-processor';
-import { isSuppressOtelBridge } from './agent-sink-bridge';
+import { BaseAgentTracingProcessor, type SpanEntry } from './base-tracing-processor.js';
+import { isSuppressOtelBridge } from './agent-sink-bridge.js';
 
 export class ActivityTracingProcessor extends BaseAgentTracingProcessor {
   private readonly spans = new Map<string, SpanEntry>();

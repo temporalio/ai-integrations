@@ -1,0 +1,12 @@
+{
+  "extends": [
+    "./tsconfig.json",
+    "../_shared/tsconfig.esm.json"
+  ],
+  "compilerOptions": {
+    "outDir": "./esm"
+  },
+  "exclude": [
+    "./src/__tests__"
+  ]
+}

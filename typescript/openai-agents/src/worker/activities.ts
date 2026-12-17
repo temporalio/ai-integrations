@@ -19,9 +19,9 @@ import {
   type SerializedModelRequest,
   type SerializedModelResponse,
   type SerializedStreamEvent,
-} from '../common/serialized-model';
-import { startAdaptiveHeartbeat } from './heartbeat';
-import { injectHostedToolCredentials, type HostedToolCredentialsResolver } from './hosted-tool-credentials';
+} from '../common/serialized-model.js';
+import { startAdaptiveHeartbeat } from './heartbeat.js';
+import { injectHostedToolCredentials, type HostedToolCredentialsResolver } from './hosted-tool-credentials.js';
 
 export function toSerializedModelResponse(response: ModelResponse): SerializedModelResponse {
   return {

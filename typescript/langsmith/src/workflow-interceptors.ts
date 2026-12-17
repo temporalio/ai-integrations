@@ -10,6 +10,7 @@
  * @internal
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { RunTree } from 'langsmith/run_trees';
 import { AsyncLocalStorageProviderSingleton } from 'langsmith/singletons/traceable';
 import type {
@@ -42,7 +43,7 @@ import {
   readContextHeader,
   withContextHeader,
   type LangSmithTraceContext,
-} from './propagation';
+} from './propagation.js';
 import {
   RUN_TYPE,
   type Destination,
@@ -64,9 +65,9 @@ import {
   startNexusOperationRunName,
   validateUpdateRunName,
   wrapWithRun,
-} from './run-tree';
-import { destination, type ReplicaRouting } from './routing';
-import { installRunTreeOverrides, workflowRunTreeContext } from './workflow-run-tree';
+} from './run-tree.js';
+import { destination, type ReplicaRouting } from './routing.js';
+import { installRunTreeOverrides, workflowRunTreeContext } from './workflow-run-tree.js';
 
 /**
  * Configuration the worker injects into the workflow bundle via the bundler's
@@ -118,12 +119,8 @@ interface RunTreeStore {
 // global slot (first writer wins). Install our instance, then read back whichever
 // won so interceptors and `traceable` read/write the same store regardless of
 // load order.
-declare const globalThis: { AsyncLocalStorage: new () => RunTreeStore };
-AsyncLocalStorageProviderSingleton.initializeGlobalInstance(
-  new globalThis.AsyncLocalStorage() as Parameters<
-    typeof AsyncLocalStorageProviderSingleton.initializeGlobalInstance
-  >[0]
-);
+type LangSmithAsyncLocalStorage = Parameters<typeof AsyncLocalStorageProviderSingleton.initializeGlobalInstance>[0];
+AsyncLocalStorageProviderSingleton.initializeGlobalInstance(new AsyncLocalStorage() as LangSmithAsyncLocalStorage);
 const sharedStore = AsyncLocalStorageProviderSingleton.getInstance() as RunTreeStore;
 
 /**

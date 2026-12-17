@@ -29,7 +29,7 @@ import {
   type NodeContext,
   type RetryConfig,
   type SchemaLike,
-} from '@google/adk';
+} from '#google-adk-runtime';
 import { ApplicationFailure } from '@temporalio/common';
 import {
   CancellationScope,
@@ -39,8 +39,8 @@ import {
   type ActivityOptions,
 } from '@temporalio/workflow';
 
-import { ACTIVITY_NODE_NAME_FAILURE_TYPE, ACTIVITY_NODE_OUTSIDE_WORKFLOW_FAILURE_TYPE } from './error-types';
-import { activityOptionsFrom } from './model';
+import { ACTIVITY_NODE_NAME_FAILURE_TYPE, ACTIVITY_NODE_OUTSIDE_WORKFLOW_FAILURE_TYPE } from './error-types.js';
+import { activityOptionsFrom } from './model.js';
 
 /**
  * The characters ADK reads structure out of when it rehydrates a resumed run: `.` and `/`

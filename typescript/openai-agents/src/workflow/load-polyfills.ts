@@ -2,6 +2,7 @@
 
 import { Headers } from 'headers-polyfill';
 import { uuid4 } from '@temporalio/workflow';
+import { installStreamsPolyfill, loadStructuredClone } from './web-polyfills.cjs';
 
 export class EventTargetPolyfill {
   private _listeners: Record<string, Array<(event: any) => void>> = {};
@@ -32,13 +33,10 @@ export function installPolyfills(): void {
     (globalThis as any).Headers = Headers;
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-require-imports,import/no-unassigned-import
-  require('web-streams-polyfill/polyfill');
+  installStreamsPolyfill();
 
   if (!('structuredClone' in globalThis)) {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const sc = require('@ungap/structured-clone');
-    (globalThis as any).structuredClone = sc.default;
+    (globalThis as any).structuredClone = loadStructuredClone();
   }
 
   if (typeof (globalThis as any).crypto === 'undefined') {

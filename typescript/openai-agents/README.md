@@ -11,6 +11,8 @@ Run [OpenAI Agents SDK](https://github.com/openai/openai-agents-js) agents as Te
 npm install @temporalio/openai-agents @openai/agents-core @openai/agents-openai openai
 ```
 
+The package supports native ES module imports and CommonJS `require()`.
+
 `@openai/agents-core`, `@openai/agents-openai`, and `openai` are peer dependencies.
 
 ## Quick start
@@ -101,6 +103,11 @@ Differences from the upstream runner:
 - If the cancellation scope `run()` started in is cancelled, `run()` throws the `CancelledFailure`, and a streamed run fails with it, even if the run ended on a tool's output or failed another way. As upstream, an `agent.asTool()` tool returns a nested run's failure, including a cancelled model Activity, as its output, and with `toolUseBehavior: 'stop_on_first_tool'` the run ends on that output.
 
 ### Upgrading open runs
+
+Version 3 reports a cancelled model Activity as cancelled even when the provider
+returns a normal response or ends a stream after cancellation. If a Workflow uses
+`WAIT_CANCELLATION_COMPLETED` and can observe this outcome, let affected runs
+finish on their version 2 Workers or pin them there with Worker Versioning.
 
 The runner now runs your agents as written. Runs started on an earlier version pick up these changes as they continue, most with no replay error:
 

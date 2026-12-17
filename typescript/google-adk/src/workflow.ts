@@ -5,38 +5,32 @@
  * @module
  */
 
-// Side-effect imports, first. The resolution hook answers ADK's undeclared
-// `uuid` import when Node loads this entry (a client importing its Workflow
-// module, a test) and is inert in the Workflow bundle; the polyfill loader
-// installs the Workflow-sandbox polyfills (gated internally on
-// `inWorkflowContext()`) before any ADK code runs in the bundle.
+// Install the Workflow-sandbox polyfills before ADK runs in the bundle.
 // eslint-disable-next-line import/no-unassigned-import
-import './adk-uuid-resolution';
-// eslint-disable-next-line import/no-unassigned-import
-import './load-polyfills';
+import './load-polyfills.js';
 
-export { TemporalModel } from './model';
-export type { TemporalModelOptions } from './model';
+export { TemporalModel } from './model.js';
+export type { TemporalModelOptions } from './model.js';
 
-export { markModelFailureHandled } from './absorbed-failure';
+export { markModelFailureHandled } from './absorbed-failure.js';
 
-export { TemporalMCPToolset, loadMcpResourceTool } from './mcp';
+export { TemporalMCPToolset, loadMcpResourceTool } from './mcp.js';
 export type {
   TemporalMCPToolsetOptions,
   MCPToolsetFactory,
   MCPRequireConfirmation,
   LoadMcpResourceToolOptions,
   MCPResourceContents,
-} from './mcp';
+} from './mcp.js';
 
-export { activityAsTool } from './tools';
-export type { ActivityAsToolOptions, ActivityRequireConfirmation } from './tools';
+export { activityAsTool } from './tools.js';
+export type { ActivityAsToolOptions, ActivityRequireConfirmation } from './tools.js';
 
-export { activityNode } from './nodes';
-export type { ActivityNodeOptions } from './nodes';
+export { activityNode } from './nodes.js';
+export type { ActivityNodeOptions } from './nodes.js';
 
-export { pendingHitlRequests, hitlInputResponse, hitlConfirmationResponse } from './hitl';
-export type { HitlRequest, HitlInputRequest, HitlConfirmationRequest, HitlConfirmation } from './hitl';
+export { pendingHitlRequests, hitlInputResponse, hitlConfirmationResponse } from './hitl.js';
+export type { HitlRequest, HitlInputRequest, HitlConfirmationRequest, HitlConfirmation } from './hitl.js';
 
 export {
   ADK_RUNTIME_FAILURE_TYPES,
@@ -56,4 +50,4 @@ export {
   STREAM_ERROR_FAILURE_TYPE,
   STREAMING_TOPIC_REQUIRED_FAILURE_TYPE,
   UNSUPPORTED_FAILURE_TYPE,
-} from './error-types';
+} from './error-types.js';

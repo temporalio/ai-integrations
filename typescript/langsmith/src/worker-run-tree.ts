@@ -3,8 +3,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { RunTree, RunTreeConfig } from 'langsmith/run_trees';
 import { AsyncLocalStorageProviderSingleton } from 'langsmith/singletons/traceable';
-import { patchRunTree, type RunTreeOverrides } from './run-tree';
-import type { EmitterConfig } from './sinks';
+import { patchRunTree, type RunTreeOverrides } from './run-tree.js';
+import type { EmitterConfig } from './sinks.js';
 
 const context = new AsyncLocalStorage<EmitterConfig>();
 let installed = false;

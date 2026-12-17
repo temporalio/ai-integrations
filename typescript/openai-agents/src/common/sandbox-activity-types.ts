@@ -21,7 +21,7 @@ import type {
 } from '@openai/agents-core/sandbox';
 import { Manifest, isEnvValueReference, serializeEnvValueReference } from '@openai/agents-core/sandbox';
 import { ApplicationFailure } from '@temporalio/common';
-import { bindWorkerEnvVarReferences } from './worker-env-vars';
+import { bindWorkerEnvVarReferences } from './worker-env-vars.js';
 
 /** The `ApplicationFailure` type of an operation on a sandbox whose Worker process is gone. */
 export const SANDBOX_LOST_FAILURE_TYPE = 'SandboxLost';

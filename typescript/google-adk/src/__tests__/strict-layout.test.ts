@@ -350,15 +350,20 @@ for (const [label, entry, exported] of [
   });
 }
 
-// An ES module of the consumer loads the plugin the same way; ADK's own ES module build stays out of reach (E2E)
-test('strictLayoutEsmConsumerLoadsTheMainEntry', (t) => {
-  const report = probe(layout, PLUGIN_PACKAGE, 'probe.mjs');
-  t.is(report.error, undefined, report.error && `${report.error.code}: ${report.error.message}`);
-  t.true(report.exports?.includes('GoogleAdkPlugin'));
-  t.true(report.adkLoaded);
-  const pluginUuid = createRequire(path.join(layout.plugin, 'package.json')).resolve('uuid');
-  t.is(report.pluginUuid, pluginUuid);
-  t.is(report.adkUuid, pluginUuid);
-  const adkImportsUuid = layout.adkManifest.dependencies?.uuid === undefined && adkRequiresUuid(layout.adk);
-  t.is(report.adkAsEsm, adkImportsUuid ? 'ERR_MODULE_NOT_FOUND' : 'loaded');
-});
+for (const [label, entry, exported] of [
+  ['Main', PLUGIN_PACKAGE, 'GoogleAdkPlugin'],
+  ['Workflow', `${PLUGIN_PACKAGE}/workflow`, 'TemporalModel'],
+  ['Testing', `${PLUGIN_PACKAGE}/testing`, 'fakeModelProvider'],
+] as const) {
+  test(`strictLayoutEsmConsumerLoads${label}Entry`, (t) => {
+    const report = probe(layout, entry, 'probe.mjs');
+    t.is(report.error, undefined, report.error && `${report.error.code}: ${report.error.message}`);
+    t.true(report.exports?.includes(exported));
+    t.true(report.adkLoaded);
+    const pluginUuid = createRequire(path.join(layout.plugin, 'package.json')).resolve('uuid');
+    t.is(report.pluginUuid, pluginUuid);
+    t.is(report.adkUuid, pluginUuid);
+    const adkImportsUuid = layout.adkManifest.dependencies?.uuid === undefined && adkRequiresUuid(layout.adk);
+    t.is(report.adkAsEsm, adkImportsUuid ? 'ERR_MODULE_NOT_FOUND' : 'loaded');
+  });
+}

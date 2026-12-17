@@ -23,6 +23,8 @@ wrap an existing Temporal Activity with `activityAsTool`.
 npm install @temporalio/google-adk
 ```
 
+The package supports native ES module imports and CommonJS `require()`.
+
 The supported peer range is `@google/adk` `>=2.0.0 <2.4.0` and `@google/genai`
 `^2.9.0` (ADK 2.3 itself requires `@google/genai` 2.29.1 or newer; keep your own
 copy inside ADK's range so the Workflow bundle holds one). The ceiling is exact by
@@ -42,14 +44,11 @@ plugin depends on `uuid`, the Workflow bundle resolves ADK's import to that
 copy, and on the Worker the plugin resolves it to the same copy whenever Node
 cannot resolve it on its own. Under a hoisting layout (npm, Yarn, pnpm's
 default) Node finds a copy anyway. Under a strict layout such as pnpm with
-`hoist=false` the plugin's answer exists once the plugin is loaded, and for
-CommonJS modules only (what the plugin itself and a `tsconfig` with `module:
-commonjs` produce): import it (any entry point) before `@google/adk` in every
-process that loads ADK, the Worker, and a client that imports a Workflow module
-such as the one below. The plugin does not hook Node's ES module loader, so in
-an ES module project a module that imports `@google/adk`, the Workflow module
-included, still fails there (`Cannot find package 'uuid'`). Declaring the
-dependency for ADK fixes the layout for both, with no import order to mind:
+`hoist=false`, the plugin loads ADK through its CommonJS build in either
+plugin format. For direct CommonJS imports of ADK, load any plugin entry
+point before `@google/adk`. For direct ES module imports of ADK in Node,
+including when a client imports a Workflow module, declare ADK’s missing
+dependency in your package manager configuration:
 
 ```yaml
 # pnpm-workspace.yaml

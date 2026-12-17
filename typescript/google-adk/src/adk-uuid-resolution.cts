@@ -23,13 +23,12 @@
  * other failure is rethrown as is, and the answer is the copy the Workflow
  * bundle gives ADK, so both sides draw their ids from the same package.
  *
- * It is installed at load, from every entry that reaches ADK (`index`,
- * `workflow`, `testing`) ahead of that import, once per process (a second
+ * The Node adapter installs it before loading ADK, once per process (a second
  * copy of the plugin finds the marker and leaves the wrapper alone), and only
  * when it has an answer to give: a plugin install without its own `uuid` is
  * left alone, so ADK's failure is reported as it was. It does nothing where
- * Node's CommonJS loader is absent: the Workflow bundle resolves `node:module`
- * to an inert shim, and the hook has no role in the sandbox.
+ * Node's CommonJS loader is absent. The Workflow bundler resolves the adapter
+ * directly to ADK's sandbox-compatible build.
  *
  * The ES module loader is not hooked: it does not consult
  * `Module._resolveFilename`, and the API that reaches both loaders

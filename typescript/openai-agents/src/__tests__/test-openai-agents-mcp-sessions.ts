@@ -208,7 +208,7 @@ test('Stateful MCP: slow connect heartbeat regression', async (t) => {
 
 // Replay is promised only within a major (see AGENTS.md), so only the histories
 // in the current major's folder replay.
-const REPLAY_MAJOR = 2;
+const REPLAY_MAJOR = 3;
 
 test('Stateful MCP: recorded histories replay', async (t) => {
   for (const name of [

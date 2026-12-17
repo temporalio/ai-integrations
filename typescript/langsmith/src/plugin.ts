@@ -27,15 +27,16 @@ import { SimplePlugin } from '@temporalio/plugin';
 import type { ClientOptions } from '@temporalio/client';
 import { Runtime } from '@temporalio/worker';
 import type { BundleOptions, ReplayWorkerOptions, Worker, WorkerInterceptors, WorkerOptions } from '@temporalio/worker';
-import { createActivityInboundInterceptor, createNexusInboundInterceptor } from './activity-interceptor';
-import { createClientInterceptor } from './client-interceptor';
-import { createLangSmithSinks } from './sinks';
-import type { EmitterConfig } from './sinks';
-import { requireRunTreeMembers, type Destination } from './run-tree';
-import { WORKER_RUN_TREE_OVERRIDES } from './worker-run-tree';
-import { WORKFLOW_RUN_TREE_OVERRIDES } from './workflow-run-tree';
-import type { WorkflowLangSmithConfig } from './workflow-interceptors';
-import { replicaRouting } from './routing';
+import { requireFromPlugin } from './node-require.cjs';
+import { createActivityInboundInterceptor, createNexusInboundInterceptor } from './activity-interceptor.js';
+import { createClientInterceptor } from './client-interceptor.js';
+import { createLangSmithSinks } from './sinks.js';
+import type { EmitterConfig } from './sinks.js';
+import { requireRunTreeMembers, type Destination } from './run-tree.js';
+import { WORKER_RUN_TREE_OVERRIDES } from './worker-run-tree.js';
+import { WORKFLOW_RUN_TREE_OVERRIDES } from './workflow-run-tree.js';
+import type { WorkflowLangSmithConfig } from './workflow-interceptors.js';
+import { replicaRouting } from './routing.js';
 
 // Derived: @temporalio/worker doesn't export WebpackConfiguration from its root.
 type WebpackConfiguration = Parameters<NonNullable<BundleOptions['webpackConfigHook']>>[0];
@@ -82,8 +83,7 @@ export interface LangSmithPluginOptions {
 /** Reads this package's version, which worker heartbeats report. Empty if it can't be read. */
 function packageVersion(): string {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return (require('../package.json') as { version?: string }).version ?? '';
+    return (requireFromPlugin('../package.json') as { version?: string }).version ?? '';
   } catch {
     return '';
   }
@@ -110,9 +110,9 @@ export class LangSmithPlugin extends SimplePlugin {
   private readonly workflowConfig: WorkflowLangSmithConfig;
   private readonly drains: (() => Promise<void>)[] = [];
   // Absolute paths so the workflow bundler resolves them under strict pnpm.
-  private readonly workflowInterceptorModule = require.resolve('./workflow-interceptors');
+  private readonly workflowInterceptorModule = requireFromPlugin.resolve('./workflow-interceptors.js');
   // Target of the `node:async_hooks` rewrite; re-exports the runtime-injected ALS.
-  private readonly asyncHooksShimModule = require.resolve('./async-hooks-shim');
+  private readonly asyncHooksShimModule = requireFromPlugin.resolve('./async-hooks-shim.js');
   constructor(options: LangSmithPluginOptions = {}) {
     // super() reads options.name immediately
     super({ name: 'langchain.LangSmithPlugin' });
@@ -338,7 +338,7 @@ function bundleRewritesPlugin(asyncHooksShimModule: string, definitions: Record<
       const { NormalModuleReplacementPlugin, DefinePlugin } = compiler.webpack;
 
       new NormalModuleReplacementPlugin(/^langsmith(?:\/|$)/, (resource) => {
-        resource.request = require.resolve(resource.request);
+        resource.request = requireFromPlugin.resolve(resource.request);
       }).apply(compiler);
 
       new NormalModuleReplacementPlugin(/^node:async_hooks$/, (resource) => {

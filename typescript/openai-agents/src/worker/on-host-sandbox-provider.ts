@@ -19,8 +19,8 @@ import {
   type SandboxSessionResult,
   type SandboxSessionStateInput,
   type SerializedSandboxSessionState,
-} from '../common/sandbox-activity-types';
-import { isNonRetryable, SandboxProviderBase, type ActivityFunction } from './sandbox-provider';
+} from '../common/sandbox-activity-types.js';
+import { isNonRetryable, SandboxProviderBase, type ActivityFunction } from './sandbox-provider.js';
 
 export interface OnHostSandboxClientProviderOptions {
   /**

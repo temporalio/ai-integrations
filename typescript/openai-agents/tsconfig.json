@@ -5,10 +5,16 @@
   ],
   "compilerOptions": {
     "outDir": "./lib",
-    "rootDir": "./src"
+    "rootDir": "./src",
+    "paths": {
+      "#temporal-time": [
+        "./src/workflow/temporal-time.cts"
+      ]
+    }
   },
   "references": [],
   "include": [
-    "./src/**/*.ts"
+    "./src/**/*.ts",
+    "./src/**/*.cts"
   ]
 }

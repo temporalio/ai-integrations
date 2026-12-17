@@ -6,6 +6,8 @@ Run Vercel AI SDK agents as durable Temporal Workflows. Model and MCP requests
 execute as Activities so Temporal can record results, retry failures and replay
 completed calls.
 
+The package supports native ES module imports and CommonJS `require()`.
+
 ```typescript
 // Worker setup
 import { AiSdkPlugin } from '@temporalio/vercel-ai-sdk';

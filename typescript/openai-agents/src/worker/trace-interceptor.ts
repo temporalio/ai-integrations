@@ -8,8 +8,8 @@ import type {
   NexusStartOperationInput,
   NexusStartOperationOutput,
 } from '@temporalio/worker';
-import { extractAgentsTraceHeader, extractAgentsTraceHeaderNexus } from '../common/headers';
-import { withRestoredAgentsTraceContext } from '../common/trace-context';
+import { extractAgentsTraceHeader, extractAgentsTraceHeaderNexus } from '../common/headers.js';
+import { withRestoredAgentsTraceContext } from '../common/trace-context.js';
 
 /**
  * What the Worker knows about a trace it exports spans for. `traceName` is set
