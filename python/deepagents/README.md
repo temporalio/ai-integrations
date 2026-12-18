@@ -23,8 +23,9 @@ uv add "temporalio-deepagents"
 (or `pip install "temporalio-deepagents"`). Requires Python ≥ 3.11 (the same
 floor `deepagents` sets).
 
-The plugin supports `langchain-core>=1.6.6,<1.10`. With 1.9.x, messages
-constructed in a new Workflow run without an `id` argument receive replay-safe
+The plugin supports `langchain-core>=1.5.2,<2`. With LangChain Core's automatic
+message ID factory, introduced in 1.9, messages constructed in a new Workflow
+run without an `id` argument receive replay-safe
 `lc_<uuid>` IDs. The `deepagents.langchain-message-ids` patch preserves earlier
 message defaults, equality and JSON schema during replay. Messages with an
 explicit ID and messages restored from a checkpoint retain their IDs. Assign an
@@ -32,8 +33,15 @@ explicit ID if you need one during a Workflow module import, Query or Update
 validator. [LangChain Core 1.9.0 release notes](https://github.com/langchain-ai/langchain/releases/tag/langchain-core%3D%3D1.9.0)
 
 Replay histories that recorded `deepagents.langchain-message-ids` with a Worker
-or Replayer using LangChain Core 1.9.x. Use Worker Versioning to route those runs
-if Workers with older LangChain Core versions poll the same Task Queue.
+or Replayer using a LangChain Core version with the compatible automatic ID
+factory. Use Worker Versioning to route those runs if Workers with older
+LangChain Core versions poll the same Task Queue.
+
+LangChain 1.3.x can raise `KeyError('model')` when middleware supplies tool
+results and routes back to the model. Reusing a tool-call ID across independent
+calls can hit the same error. Give independent calls distinct IDs, and use
+LangChain 1.4.0 or later if middleware needs to route synthetic tool results
+back to the model. LangChain 1.4.0 requires LangChain Core 1.6.0 or newer. [LangChain routing fix](https://github.com/langchain-ai/langchain/pull/38355)
 
 ## Hello world
 

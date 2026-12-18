@@ -8,12 +8,12 @@ tool schemas and the cache keys in older histories.
 
 from __future__ import annotations
 
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from random import Random
 from threading import Lock
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from temporalio import workflow
@@ -71,24 +71,28 @@ def _install_message_hooks() -> None:
             return
 
         from langchain_core.messages import base
-        from langchain_core.utils.utils import ensure_id
+        from langchain_core.utils import utils
         from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 
         message_class = base.BaseMessage
         id_factory = message_class.model_fields["id"].default_factory
         factory_code = getattr(id_factory, "__code__", None)
+        original_ensure_id = getattr(utils, "ensure_id", None)
         # The 1.9 default factory looks up ensure_id on the message module at
         # call time. Existing Pydantic models already hold the factory itself.
         if (
-            getattr(base, "ensure_id", None) is not ensure_id
+            not callable(original_ensure_id)
+            or getattr(base, "ensure_id", None) is not original_ensure_id
             or getattr(id_factory, "__globals__", None) is not vars(base)
             or factory_code is None
             or "ensure_id" not in factory_code.co_names
         ):
             raise RuntimeError(
-                "DeepAgentsPlugin requires the LangChain 1.9 message ID factory."
+                "DeepAgentsPlugin cannot adapt this LangChain message ID factory "
+                "for workflow replay. Use a supported LangChain Core release."
             )
 
+        ensure_id = cast(Callable[[str | None], str], original_ensure_id)
         original_eq = message_class.__eq__
         original_default_schema = GenerateJsonSchema.default_schema
 
@@ -129,7 +133,22 @@ def _message_scope(context: _MessageContext) -> Generator[None]:
         _message_context.reset(token)
 
 
-class MessageWorkflowRunner(WorkflowRunner):
+def message_workflow_runner(runner: WorkflowRunner) -> WorkflowRunner:
+    """Adapt automatic message IDs and keep the native legacy implementation."""
+    from langchain_core.load.serializable import Serializable
+    from langchain_core.messages import BaseMessage
+
+    id_field = BaseMessage.model_fields["id"]
+    if (
+        id_field.default_factory is None
+        and id_field.default is None
+        and BaseMessage.__eq__ is Serializable.__eq__
+    ):
+        return runner
+    return _MessageWorkflowRunner(runner)
+
+
+class _MessageWorkflowRunner(WorkflowRunner):
     """Scope the message hooks to workflow imports and activations on this runner."""
 
     def __init__(self, runner: WorkflowRunner) -> None:

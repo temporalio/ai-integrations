@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Annotated, Any
 from unittest.mock import patch
 
@@ -320,10 +321,13 @@ class MessageIdCheckpointWorkflow:
         }
 
 
-@pytest.mark.skipif(
+_requires_automatic_message_ids = pytest.mark.skipif(
     BaseMessage.model_fields["id"].default_factory is None,
-    reason="requires LangChain Core 1.9 message ID generation",
+    reason="requires LangChain Core's automatic message ID factory",
 )
+
+
+@_requires_automatic_message_ids
 async def test_generated_message_ids_replay_and_survive_checkpoint(
     env: WorkflowEnvironment,
 ) -> None:
@@ -342,6 +346,25 @@ async def test_generated_message_ids_replay_and_survive_checkpoint(
     )
     assert result["messages"] == [["caller-id", "keep"], [edit_id, "edited"]]
     assert HumanMessage(content="outside the workflow").id is not None
+
+
+REPLAY_MAJOR = 0
+
+
+@_requires_automatic_message_ids
+async def test_recorded_generated_message_id_histories_replay() -> None:
+    """Replay both runs recorded on LangChain Core 1.9.0 across a checkpoint."""
+    folder = Path(__file__).parent / "histories" / f"{REPLAY_MAJOR}.x"
+    histories = [
+        WorkflowHistory.from_json(
+            "generated-message-ids", (folder / filename).read_text()
+        )
+        for filename in (
+            "generated_message_ids_run_1.json",
+            "generated_message_ids_run_2.json",
+        )
+    ]
+    await _replay(MessageIdCheckpointWorkflow, histories)
 
 
 @pytest.mark.parametrize("suggested", [False, True])
@@ -418,7 +441,7 @@ async def test_recursion_budget_survives_rollovers(env: WorkflowEnvironment) -> 
         env,
         RecursionBudgetWorkflow,
         {"messages": [{"role": "user", "content": "Loop."}]},
-        responses=[_call("ls", {"path": "/"}, "loop")],
+        responses=[_call("ls", {"path": "/"}, f"loop-{index}") for index in range(8)],
     )
     assert result == "limited"
     assert 1 < len(histories) < 8

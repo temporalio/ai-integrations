@@ -50,7 +50,7 @@ from temporalio import activity as activity_mod
 from temporalio.converter import DataConverter
 from temporalio.deepagents import _serde, _sync_calls, _tools
 from temporalio.deepagents._activity import DeepAgentActivities
-from temporalio.deepagents._message_ids import MessageWorkflowRunner
+from temporalio.deepagents._message_ids import message_workflow_runner
 from temporalio.deepagents.workflow import DeepAgentsWorkflowError
 from temporalio.plugin import SimplePlugin
 from temporalio.worker import WorkflowRunner
@@ -210,11 +210,7 @@ class DeepAgentsPlugin(SimplePlugin):
                     runner,
                     restrictions=runner.restrictions.with_passthrough_modules(*modules),
                 )
-            # Earlier LangChain releases implement the legacy message behavior.
-            core_version = importlib.metadata.version("langchain-core")
-            if core_version.split(".", 2)[:2] == ["1", "9"]:
-                return MessageWorkflowRunner(runner)
-            return runner
+            return message_workflow_runner(runner)
 
         return workflow_runner
 
