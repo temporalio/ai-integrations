@@ -49,7 +49,10 @@ from temporalio.converter import (
     JSONPlainPayloadConverter,
 )
 from temporalio.openai_agents._errors import AgentsWorkflowError
-from temporalio.openai_agents._invoke_model_activity import ModelActivity
+from temporalio.openai_agents._invoke_model_activity import (
+    ModelActivity,
+    StreamEventList,
+)
 from temporalio.openai_agents._model_parameters import ModelActivityParameters
 from temporalio.openai_agents._openai_runner import (
     TemporalOpenAIRunner,
@@ -207,6 +210,15 @@ def _lenient_construct(type_: typing.Any, value: typing.Any) -> typing.Any:
                 if field.name in value
             }
         )
+    if type_ is StreamEventList and isinstance(value, list):
+        # StreamEventList is a Pydantic model that is not from openai. Thus the
+        # _holds_caller_class check below sends it to _validated, which does
+        # strict validation. Strict validation fails on the event that caused
+        # this lenient fallback. The list holds only openai events, so build
+        # them with construct_type from the root annotation. That annotation
+        # keeps the discriminator.
+        root_type = StreamEventList.model_fields["root"].annotation
+        return StreamEventList.model_construct(_lenient_construct(root_type, value))
     if _holds_caller_class(type_):
         # construct_type returns these as decoded JSON.
         return _validated(type_, value)

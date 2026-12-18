@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextvars import ContextVar
-from typing import Any, get_type_hints
+from typing import Any
 
 from agents import (
     Agent,
@@ -53,20 +53,11 @@ from temporalio.openai_agents._invoke_model_activity import (
     ModelActivity,
     ModelTracingInput,
     ShellToolInput,
+    StreamEventList,
     StreamingActivityModelInput,
     ToolInput,
 )
 from temporalio.openai_agents._model_parameters import ModelActivityParameters
-
-# The SDK reads an Activity's return type with typing.get_type_hints, which drops
-# the type discriminator that TResponseStreamEvent carries in Annotated. When an
-# event fails strict validation, the converter's lenient fallback then takes the
-# first union member unless this process has cached the discriminator, so another
-# Worker process could read response.completed as another event. The converter
-# gets the full type instead, read from the Activity with Annotated kept.
-_STREAM_EVENTS_TYPE: Any = get_type_hints(
-    ModelActivity.invoke_model_activity_streaming, include_extras=True
-)["return"]
 
 
 class _StreamedRun:
@@ -396,12 +387,24 @@ class _TemporalModelStub(Model):  # type:ignore[reportUnusedClass]
             if triggered is not None:
                 raise InputGuardrailTripwireTriggered(triggered)
 
+        # The result type is a model class for two reasons:
+        # - Pydantic keeps the validator of a model class on the class. Each
+        #   workflow run has its own payload converter, and a new converter
+        #   builds the validator of a plain list type again. The union of stream
+        #   events is large, so that build is slow.
+        # - The class keeps the type discriminator that TResponseStreamEvent has
+        #   in Annotated. The SDK reads an Activity's return type without
+        #   Annotated. When an event fails strict validation, the lenient fallback
+        #   of the converter needs the discriminator. Without it, the fallback
+        #   takes the first union member, unless this process has the
+        #   discriminator in its cache. Thus another Worker process could read
+        #   response.completed as another event.
         # Scheduled by name, so that result_type applies (a callable's declared
         # return type would replace it).
         handle = workflow.start_activity(
             ModelActivity.invoke_model_activity_streaming.__name__,
             streaming_input,
-            result_type=_STREAM_EVENTS_TYPE,
+            result_type=StreamEventList,
             summary=summary,
             task_queue=self.model_params.task_queue,
             schedule_to_close_timeout=self.model_params.schedule_to_close_timeout,
@@ -432,7 +435,7 @@ class _TemporalModelStub(Model):  # type:ignore[reportUnusedClass]
 
             watcher = asyncio.create_task(cancel_on_tripwire())
         try:
-            events: list[TResponseStreamEvent] = await handle
+            events: list[TResponseStreamEvent] = (await handle).root
         except ActivityError:
             if cancelled_for:
                 raise InputGuardrailTripwireTriggered(cancelled_for[0]) from None
