@@ -572,6 +572,115 @@ number against what is pending and fails the Update with an
 `ApplicationError`. Register `book_trip` on the Worker with
 `activities=[book_trip]`.
 
+`interrupt_on` pauses the whole graph, and LangGraph raises the interrupt at the
+end of a step. When sub-agents run in parallel (several `task` calls in one
+model message), a sub-agent's approval request is not visible until every
+sibling has finished, and the resume waits for all decisions. To have each
+guarded call wait on its own, pass `approval_handler=`: `interrupt_on` stays
+the policy, and each call it guards awaits `approval_handler(request_id,
+request)` instead of interrupting the graph, while sibling sub-agents keep
+running. `request_id` is the model's tool call id, `request` a native
+`HITLRequest` with one action, and the handler returns a native `HITLResponse`
+with one decision. A model can reuse a call id in a later turn, so when the
+agent already asked under that id, the next request gets `#2`, then `#3`, and
+so on: an id is never reused, even after its decision, so a late decision
+cannot be applied to a different call. No checkpointer is needed.
+
+```python
+from langchain.agents.middleware.human_in_the_loop import HITLRequest, HITLResponse
+from temporalio import workflow
+from temporalio.deepagents import create_temporal_deep_agent
+
+
+@workflow.defn
+class RefundAgent:
+    def __init__(self) -> None:
+        self.pending: dict[str, HITLRequest] = {}
+        self.responses: dict[str, HITLResponse] = {}
+
+    @workflow.run
+    async def run(self, request: str) -> str:
+        agent = create_temporal_deep_agent(
+            model="anthropic:claude-sonnet-5-5",
+            tools=[refund_tool],
+            interrupt_on={"issue_refund": {"allowed_decisions": ["approve", "reject"]}},
+            approval_handler=self.review_tool_call,
+        )
+        result = await agent.ainvoke({"messages": [{"role": "user", "content": request}]})
+        return result["messages"][-1].content
+
+    async def review_tool_call(self, request_id: str, request: HITLRequest) -> HITLResponse:
+        self.pending[request_id] = request
+        try:
+            await workflow.wait_condition(lambda: request_id in self.responses)
+            return self.responses.pop(request_id)
+        finally:
+            self.pending.pop(request_id, None)
+
+    @workflow.query
+    def pending_approvals(self) -> dict[str, HITLRequest]:
+        return self.pending
+
+    @workflow.update
+    def decide(self, request_id: str, response: HITLResponse) -> None:
+        self.responses[request_id] = response
+
+    @decide.validator
+    def check_decide(self, request_id: str, response: HITLResponse) -> None:
+        if request_id not in self.pending or request_id in self.responses:
+            raise ValueError(f"No pending tool call {request_id!r}.")
+        allowed = self.pending[request_id]["review_configs"][0]["allowed_decisions"]
+        decisions = response.get("decisions", [])
+        if len(decisions) != 1 or decisions[0].get("type") not in allowed:
+            raise ValueError(f"Send one decision out of {allowed}.")
+```
+
+`refund_tool` stands for your own tool, for example an Activity wrapped with
+`activity_as_tool`. A client queries `pending_approvals` and calls `decide`
+with, for example, `{"decisions": [{"type": "approve"}]}` or
+`{"decisions": [{"type": "reject", "message": "Refund exceeds the limit"}]}`.
+The validator checks the decision as well as the id, so a wrong one is
+rejected with the Update and the call stays pending. A response that reaches
+the agent without exactly one decision, or with a type the tool does not
+allow, raises in the workflow like a wrong `Command(resume=...)` does, and
+fails the workflow task.
+
+Decisions follow `interrupt_on` as the native interrupt applies it:
+`allowed_decisions` holds, sub-agents inherit or override `interrupt_on`, a
+harness profile that excludes `HumanInTheLoopMiddleware` removes the approvals,
+a rejected or answered (`respond`) call does not run, and an edited one runs
+with the reviewer's arguments (the model's message keeps its own). `when` and
+`description` are evaluated after the model call, at the native middleware's
+place among the after-model hooks, so they see the same state and call. The
+handler is asked from the tool call, before every other tool middleware (from
+`middleware=`, a sub-agent's `middleware`, or a harness profile) runs, so none
+of them can run, retry or skip a guarded call before it is decided, and a
+retry such as `ToolRetryMiddleware` keeps the decision instead of asking
+again. An after-model hook that runs after the native middleware's place (one
+listed before it, such as one from `middleware=`) sees the guarded calls
+before they are decided, so it must not run them; one that changes a call
+that needs a decision fails the run. As with the native
+interrupt, a tool middleware that runs the tool itself instead of calling the
+next handler also skips where an edit is applied. A
+sub-agent that Deep Agents compiles again while the agent runs, for a task call
+whose config carries a response schema, asks the handler too; an agent that
+one of the sub-agent's tools builds keeps its own setting. The agent still
+collects every result of a message before its next model call.
+
+The handler needs `ainvoke`. These fail when the agent is built: a
+`HumanInTheLoopMiddleware` passed in `middleware=` (configure approvals with
+`interrupt_on`), a langchain too old to apply decisions per call, a guarded
+`return_direct` tool (rejecting it would end the agent as if the tool had run;
+one that middleware adds is refused when it is called), and a guarded
+structured-output schema returned through a tool (`ToolStrategy`, or a bare
+schema on a model without native structured output): LangChain returns it from
+the model call, so it never reaches the tool call where the handler waits. A
+response format chosen at run time is refused after the model call instead,
+also when the schema call fails validation; other tool calls in the same
+message are still asked. Use the native interrupt for those. Adding or
+removing `approval_handler` changes what open runs do next, so ship it with
+Worker Versioning or after they finish.
+
 ## Streaming
 
 Configure the Activity worker with a callback factory. The built-in
