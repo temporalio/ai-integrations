@@ -8,6 +8,7 @@ tool schemas and the cache keys in older histories.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -15,7 +16,7 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property, wraps
 from random import Random
 from threading import Lock
-from types import MethodType
+from types import FrameType, MethodType
 from typing import TYPE_CHECKING, Any, Self, cast
 from uuid import UUID
 from weakref import WeakSet
@@ -34,39 +35,58 @@ from temporalio.worker import WorkflowInstance, WorkflowInstanceDetails, Workflo
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
 if TYPE_CHECKING:
+    from langchain_core.messages import BaseMessage
     from pydantic_core.core_schema import WithDefaultSchema
 
 MESSAGE_IDS_PATCH = "deepagents.langchain-message-ids"
 
 
+def _is_importing() -> bool:
+    # Lazy module execution can run on the Workflow thread, even when it is
+    # loading a shared passthrough module. Check the Python loader so both
+    # ordinary imports and importlib.import_module are covered on either runner.
+    frame: FrameType | None = sys._getframe(1)
+    while frame is not None:
+        if (
+            frame.f_code.co_name in {"_load_unlocked", "_exec"}
+            and frame.f_globals.get("__name__") == "importlib._bootstrap"
+        ):
+            return True
+        frame = frame.f_back
+    return False
+
+
 class _MessageContext:
-    def __init__(self) -> None:
+    def __init__(self, legacy_langchain_core_1_9: bool) -> None:
         self.in_activation = False
+        self._legacy_langchain_core_1_9 = legacy_langchain_core_1_9
         self._use_generated_ids: bool | None = None
         self._random: Random | None = None
+
+    def _can_use_workflow_state(self) -> bool:
+        return (
+            self.in_activation
+            and workflow.in_workflow()
+            and not _decoding_payloads.get()
+            and not workflow.unsafe.is_read_only()
+            and not _is_importing()
+        )
 
     def uses_generated_ids(self, *, decide: bool = True) -> bool:
         if (
             decide
             and self._use_generated_ids is None
-            and self.in_activation
-            and workflow.in_workflow()
-            and not _decoding_payloads.get()
-            and not workflow.unsafe.is_read_only()
+            and self._can_use_workflow_state()
         ):
             self._use_generated_ids = workflow.patched(MESSAGE_IDS_PATCH)
         return self._use_generated_ids is True
 
+    def uses_core_1_9(self, *, decide: bool = True) -> bool:
+        return self.uses_generated_ids(decide=decide) or self._legacy_langchain_core_1_9
+
     def new_id(self) -> str | None:
-        # Missing IDs in payloads stay absent. Queries and validators also
-        # leave the workflow's random stream alone.
-        if (
-            not self.in_activation
-            or _decoding_payloads.get()
-            or not workflow.in_workflow()
-            or workflow.unsafe.is_read_only()
-            or not self.uses_generated_ids()
-        ):
+        # Imports, payload decoding, Queries and validators leave the stream alone.
+        if not self._can_use_workflow_state() or not self.uses_core_1_9():
             return None
         if self._random is None:
             self._random = workflow.new_random(MESSAGE_IDS_PATCH)
@@ -81,6 +101,27 @@ _decoding_payloads: ContextVar[bool] = ContextVar(
 )
 _install_lock = Lock()
 _installed = False
+
+
+def legacy_reply_ids() -> bool:
+    """Whether to use callback run IDs for missing replies in an unmarked run."""
+    context = _message_context.get()
+    return context is not None and not context.uses_generated_ids()
+
+
+def normalize_model_prompt(message: BaseMessage) -> BaseMessage:
+    """Restore the pre-1.9 form of a prompt constructed before Workflow startup."""
+    context = _message_context.get()
+    if (
+        context is not None
+        and message.id is not None
+        and "id" not in message.model_fields_set
+        and not context.uses_core_1_9()
+    ):
+        # The host assigned the ID through the default factory. Leave explicit
+        # and deserialized IDs alone, including those with an lc_ prefix.
+        return message.model_copy(update={"id": None})
+    return message
 
 
 def _install_message_hooks() -> None:
@@ -123,7 +164,7 @@ def _install_message_hooks() -> None:
 
         def message_eq(message: Any, other: object) -> Any:
             context = _message_context.get()
-            if context is not None and not context.uses_generated_ids():
+            if context is not None and not context.uses_core_1_9():
                 return super(message_class, message).__eq__(other)
             return original_eq(message, other)
 
@@ -133,7 +174,7 @@ def _install_message_hooks() -> None:
             result = original_default_schema(generator, schema)
             if schema.get("default_factory") is id_factory:
                 context = _message_context.get()
-                if context is not None and not context.uses_generated_ids():
+                if context is not None and not context.uses_core_1_9():
                     result = {**result, "default": None}
             return result
 
@@ -200,7 +241,9 @@ def _message_scope(context: _MessageContext) -> Generator[None]:
         _message_context.reset(token)
 
 
-def message_workflow_runner(runner: WorkflowRunner) -> WorkflowRunner:
+def message_workflow_runner(
+    runner: WorkflowRunner, *, legacy_langchain_core_1_9: bool
+) -> WorkflowRunner:
     """Adapt automatic message IDs and keep the native legacy implementation."""
     from langchain_core.load.serializable import Serializable
     from langchain_core.messages import BaseMessage
@@ -211,6 +254,11 @@ def message_workflow_runner(runner: WorkflowRunner) -> WorkflowRunner:
         and id_field.default is None
         and BaseMessage.__eq__ is Serializable.__eq__
     ):
+        if legacy_langchain_core_1_9:
+            raise ValueError(
+                "legacy_langchain_core_1_9 requires a LangChain Core version "
+                "with automatic message IDs."
+            )
         return runner
     if isinstance(runner, (_MessageWorkflowRunner, _MessageSandboxedWorkflowRunner)):
         return runner
@@ -220,24 +268,26 @@ def message_workflow_runner(runner: WorkflowRunner) -> WorkflowRunner:
             restrictions=runner.restrictions,
             runner_class=runner.runner_class,
             sandbox_runner=runner,
+            legacy_langchain_core_1_9=legacy_langchain_core_1_9,
         )
-    return _MessageWorkflowRunner(runner)
+    return _MessageWorkflowRunner(runner, legacy_langchain_core_1_9)
 
 
 class _MessageWorkflowRunner(WorkflowRunner):
     """Scope the message hooks to workflow imports and activations on this runner."""
 
-    def __init__(self, runner: WorkflowRunner) -> None:
+    def __init__(self, runner: WorkflowRunner, legacy_langchain_core_1_9: bool) -> None:
         self._runner = runner
+        self._legacy_langchain_core_1_9 = legacy_langchain_core_1_9
 
     def prepare_workflow(self, defn: Any) -> None:
         """Validate imports with the same message defaults as at run start."""
-        with _message_scope(_MessageContext()):
+        with _message_scope(_MessageContext(self._legacy_langchain_core_1_9)):
             self._runner.prepare_workflow(defn)
 
     def create_instance(self, det: WorkflowInstanceDetails) -> WorkflowInstance:
         """Preserve the message context across activations of this instance."""
-        context = _MessageContext()
+        context = _MessageContext(self._legacy_langchain_core_1_9)
         updated = replace(
             det,
             payload_converter_factory=lambda: _MessagePayloadConverter(
@@ -258,6 +308,7 @@ class _MessageWorkflowRunner(WorkflowRunner):
 @dataclass(frozen=True)
 class _MessageSandboxedWorkflowRunner(SandboxedWorkflowRunner):
     sandbox_runner: SandboxedWorkflowRunner = field(kw_only=True)
+    legacy_langchain_core_1_9: bool = field(kw_only=True)
 
     @cached_property
     def _runner(self) -> _MessageWorkflowRunner:
@@ -268,7 +319,8 @@ class _MessageSandboxedWorkflowRunner(SandboxedWorkflowRunner):
                 self.sandbox_runner,
                 restrictions=self.restrictions,
                 runner_class=self.runner_class,
-            )
+            ),
+            self.legacy_langchain_core_1_9,
         )
 
     def prepare_workflow(self, defn: Any) -> None:

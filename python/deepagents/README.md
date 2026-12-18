@@ -38,6 +38,14 @@ or Replayer using a LangChain Core version with the compatible automatic ID
 factory. Use Worker Versioning to route those runs if Workers with older
 LangChain Core versions poll the same Task Queue.
 
+For histories from an earlier plugin release already running Core 1.9, use
+`DeepAgentsPlugin(legacy_langchain_core_1_9=True)` on the Worker or Replayer.
+This retains Core 1.9 equality and schema for histories without the patch
+marker. The marker does not encode the original Core version, so route
+unmarked pre-1.9 runs to Workers with the default setting. Workflows that
+branched on the exact value of an unrecorded, randomly generated Core 1.9 ID
+can still fail replay.
+
 LangChain 1.3.x can raise `KeyError('model')` when middleware supplies tool
 results and routes back to the model. Reusing a tool-call ID across independent
 calls can hit the same error. Give independent calls distinct IDs, and use
