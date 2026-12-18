@@ -320,6 +320,10 @@ class MessageIdCheckpointWorkflow:
         }
 
 
+@pytest.mark.skipif(
+    BaseMessage.model_fields["id"].default_factory is None,
+    reason="requires LangChain Core 1.9 message ID generation",
+)
 async def test_generated_message_ids_replay_and_survive_checkpoint(
     env: WorkflowEnvironment,
 ) -> None:

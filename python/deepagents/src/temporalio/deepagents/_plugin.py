@@ -210,7 +210,11 @@ class DeepAgentsPlugin(SimplePlugin):
                     runner,
                     restrictions=runner.restrictions.with_passthrough_modules(*modules),
                 )
-            return MessageWorkflowRunner(runner)
+            # Earlier LangChain releases implement the legacy message behavior.
+            core_version = importlib.metadata.version("langchain-core")
+            if core_version.split(".", 2)[:2] == ["1", "9"]:
+                return MessageWorkflowRunner(runner)
+            return runner
 
         return workflow_runner
 
