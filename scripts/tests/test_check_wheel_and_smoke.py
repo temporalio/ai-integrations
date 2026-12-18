@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import check_wheel
 import pytest
@@ -59,8 +60,11 @@ def test_check_wheel_uses_the_published_readme(tmp_path: Path, readme: str) -> N
 
 def test_smoke_orchestrator_passes(built: tuple[Path, Path, Path]) -> None:
     _, plugin, dist = built
-    rc = smoke.main(["--plugin", str(plugin), "--dist", str(dist)])
-    assert rc == 0
+    with patch("smoke.subprocess.run", wraps=subprocess.run) as run:
+        assert smoke.main(["--plugin", str(plugin), "--dist", str(dist)]) == 0
+    installs = [call.args[0] for call in run.call_args_list if call.args[0][1:3] == ["pip", "install"]]
+    assert len(installs) == 2
+    assert all("--exclude-newer=false" in install for install in installs)
 
 
 def test_smoke_uses_the_running_interpreter(tmp_path: Path) -> None:
