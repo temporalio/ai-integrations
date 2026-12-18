@@ -572,6 +572,25 @@ number against what is pending and fails the Update with an
 `ApplicationError`. Register `book_trip` on the Worker with
 `activities=[book_trip]`.
 
+Interrupt ids (`result["__interrupt__"][0].id`) can be keyed on within one
+run: LangGraph normally derives them from wall-clock-time checkpoint ids,
+which change every time the same history is replayed, but under this plugin
+checkpoint ids are minted from replay-safe workflow state while a worker is
+running, so the id a reviewer was shown live is the id the workflow computes
+again on replay, worker restart, or eviction. The guarantee is per run and per
+code version, for runs started on a version with this behavior (see Runtime
+behavior). A reset keeps the ids of the history it copies into the new run, so
+a decision already recorded against one still matches; a workflow retry, cron
+run, continue-as-new, or a code change that alters checkpoint ordering mints
+different ids. Different executions of the same workflow are
+overwhelmingly unlikely to share an id (the id carries the run's recorded time
+plus 48 hash bits of the run id on its `WorkflowExecutionStarted` event, which
+a reset preserves, so ids a reset run mints past the reset point differ from
+the original run's by recorded time alone), not provably distinct. Query
+handlers, Update validators and other read-only workflow code do not run on
+replay, so an id minted there comes from LangGraph's own generator and is not
+reproduced.
+
 ## Streaming
 
 Configure the Activity worker with a callback factory. The built-in
@@ -918,6 +937,38 @@ auto-routed through an Activity. The wrapper only rewrites arguments when called
 worker is unaffected, and the original function is restored when the worker
 stops. If you would rather be explicit, use `create_temporal_deep_agent` or
 pass `TemporalModel("provider:name")` yourself.
+
+Over the same worker lifetime the plugin also replaces LangGraph's checkpoint-id
+generator (`langgraph.checkpoint.base.id.uuid6`, wall-clock time plus `random`)
+with a replay-stable drop-in. Task ids, `checkpoint_ns`, and `Interrupt.id` are
+all derived from checkpoint ids, so this is what makes them identical across
+replay of one history. The drop-in only answers inside workflow runs on a Worker
+with this plugin: outside workflows, and in workflows on another Worker of the
+same process that runs LangGraph without the plugin (for example
+`temporalio-langgraph` workflows), LangGraph's own `uuid6` answers as before. A
+reference to `uuid6` imported while the worker runs keeps working after it
+stops.
+
+The drop-in is gated with the patch id
+`deepagents.replay-stable-checkpoint-ids`, recorded at a run's first checkpoint
+id. A run that minted checkpoint ids before you deploy this version has no
+marker there, so it keeps LangGraph's own generator for its whole life and
+replays exactly as it did; its ids stay as unstable as they were, so re-query
+its pending approvals after the deploy rather than trusting ids shown earlier.
+A run that had not minted one yet records the marker and gets stable ids
+(unless a patch activation callback on the Worker declines the patch). As
+with any patch, runs that recorded the marker must finish on this version or a
+later one: a Worker on an earlier version fails their replay.
+
+The drop-in replaces the `uuid6` bindings of LangGraph's own modules. A
+reference bound before the worker started, such as
+`from langgraph.checkpoint.base.id import uuid6` at the top of a module of a
+workflow that runs outside the sandbox, keeps the wall-clock generator; don't
+compare ids it mints with checkpoint ids in workflow code. Ids minted in a
+Query, while the SDK decodes or validates an Update, or in an Update
+interceptor before it calls the plugin's also come from LangGraph's own
+generator, and a run whose first checkpoint id is minted in an interceptor's
+`init()` keeps that generator for its whole life.
 
 Each plugin instance registers four Activities: `deepagents.invoke_model`,
 `deepagents.invoke_tool`, `deepagents.backend_op` and
