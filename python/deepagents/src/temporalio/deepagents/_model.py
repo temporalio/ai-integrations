@@ -34,7 +34,11 @@ from typing import Any
 
 from temporalio import workflow
 from temporalio.deepagents import _activity, _serde
-from temporalio.deepagents._message_ids import legacy_reply_ids, normalize_model_prompt
+from temporalio.deepagents._message_ids import (
+    missing_model_reply_id,
+    normalize_legacy_message_id,
+    uses_native_legacy_reply_ids,
+)
 from temporalio.exceptions import ActivityError, ApplicationError
 
 with workflow.unsafe.imports_passed_through():
@@ -227,7 +231,7 @@ class TemporalModel(BaseChatModel):
         return _activity.ModelActivityInput(
             model_name=self.model,
             messages=_serde.dump_messages(
-                [normalize_model_prompt(m) for m in messages]
+                [normalize_legacy_message_id(m) for m in messages]
             ),
             tool_schemas=tool_schemas,
             bind_kwargs=bind_kwargs,
@@ -256,12 +260,12 @@ class TemporalModel(BaseChatModel):
         run_manager: AsyncCallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
-        # Core 1.9 can replace an lc_ reply ID with the (random) callback run
-        # ID. The Activity already handled streaming and recorded the reply's
-        # ID. agenerate still reports normal start/end callbacks to its caller.
+        # Keep the Activity's recorded reply ID except when replaying the native
+        # Core 1.9 rewrite. agenerate still reports start/end callbacks.
         preserve_recorded_ids = (
             workflow.in_workflow()
             and BaseMessage.model_fields["id"].default_factory is not None
+            and not uses_native_legacy_reply_ids()
         )
         result = await super()._agenerate_with_cache(
             messages,
@@ -269,12 +273,13 @@ class TemporalModel(BaseChatModel):
             run_manager=None if preserve_recorded_ids else run_manager,
             **kwargs,
         )
-        if preserve_recorded_ids and run_manager is not None:
-            # Reproduce the legacy callback fallback only for missing IDs.
+        if preserve_recorded_ids:
             for index, generation in enumerate(result.generations):
-                if generation.message.id is None and legacy_reply_ids():
-                    generation.message.id = (
+                if generation.message.id is None:
+                    generation.message.id = missing_model_reply_id(
                         f"{LC_ID_PREFIX}-{run_manager.run_id}-{index}"
+                        if run_manager is not None
+                        else None
                     )
         return result
 

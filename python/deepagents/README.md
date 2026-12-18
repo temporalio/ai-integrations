@@ -31,7 +31,8 @@ message defaults, equality and JSON schema during replay. Messages with an
 explicit ID and messages restored from a checkpoint retain their IDs. Assign an
 explicit ID if you need one during a Workflow module import, interceptor
 initialization, Query or Update validator. Decoding a Workflow payload does not
-allocate an ID. [LangChain Core 1.9.0 release notes](https://github.com/langchain-ai/langchain/releases/tag/langchain-core%3D%3D1.9.0)
+allocate an ID. If a model reply has no ID, the patched Workflow assigns a
+replay-safe `lc_<uuid>` before LangGraph adds it to the transcript. [LangChain Core 1.9.0 release notes](https://github.com/langchain-ai/langchain/releases/tag/langchain-core%3D%3D1.9.0)
 
 Replay histories that recorded `deepagents.langchain-message-ids` with a Worker
 or Replayer using a LangChain Core version with the compatible automatic ID
@@ -40,11 +41,17 @@ LangChain Core versions poll the same Task Queue.
 
 For histories from an earlier plugin release already running Core 1.9, use
 `DeepAgentsPlugin(legacy_langchain_core_1_9=True)` on the Worker or Replayer.
-This retains Core 1.9 equality and schema for histories without the patch
-marker. The marker does not encode the original Core version, so route
-unmarked pre-1.9 runs to Workers with the default setting. Workflows that
-branched on the exact value of an unrecorded, randomly generated Core 1.9 ID
-can still fail replay.
+This retains Core 1.9 equality, schema and model reply ID rewriting for histories
+without the patch marker. The marker does not encode the original Core version,
+so route unmarked pre-1.9 runs to Workers with the default setting.
+
+Earlier Core 1.9 Workers generated an ID when decoding a typed message from a
+payload that omitted `id`. The current converter decodes the omitted field as
+`None` in both modes. If an in-flight Workflow relied on that ID being present,
+use Worker Versioning to keep the run on its original Worker build until it
+completes. This includes typed Workflow arguments, Signals, and Updates, even if
+the Workflow only checks `message.id is None`. Runs that branched on the exact
+value of an unrecorded random ID can still fail replay. [Worker Versioning](https://docs.temporal.io/production-deployment/worker-deployments/worker-versioning)
 
 LangChain 1.3.x can raise `KeyError('model')` when middleware supplies tool
 results and routes back to the model. Reusing a tool-call ID across independent

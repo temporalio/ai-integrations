@@ -59,7 +59,7 @@ def _is_importing() -> bool:
 class _MessageContext:
     def __init__(self, legacy_langchain_core_1_9: bool) -> None:
         self.in_activation = False
-        self._legacy_langchain_core_1_9 = legacy_langchain_core_1_9
+        self.legacy_langchain_core_1_9 = legacy_langchain_core_1_9
         self._use_generated_ids: bool | None = None
         self._random: Random | None = None
 
@@ -82,7 +82,7 @@ class _MessageContext:
         return self._use_generated_ids is True
 
     def uses_core_1_9(self, *, decide: bool = True) -> bool:
-        return self.uses_generated_ids(decide=decide) or self._legacy_langchain_core_1_9
+        return self.uses_generated_ids(decide=decide) or self.legacy_langchain_core_1_9
 
     def new_id(self) -> str | None:
         # Imports, payload decoding, Queries and validators leave the stream alone.
@@ -103,14 +103,30 @@ _install_lock = Lock()
 _installed = False
 
 
-def legacy_reply_ids() -> bool:
-    """Whether to use callback run IDs for missing replies in an unmarked run."""
+def uses_native_legacy_reply_ids() -> bool:
+    """Whether to let Core 1.9 rewrite IDs for an unmarked Core 1.9 run."""
     context = _message_context.get()
-    return context is not None and not context.uses_generated_ids()
+    # Decide before the model Activity in both modes so a marked history can
+    # replay with either setting, even when the prompt has an explicit ID.
+    return (
+        context is not None
+        and not context.uses_generated_ids()
+        and context.legacy_langchain_core_1_9
+    )
 
 
-def normalize_model_prompt(message: BaseMessage) -> BaseMessage:
-    """Restore the pre-1.9 form of a prompt constructed before Workflow startup."""
+def missing_model_reply_id(legacy_id: str | None) -> str | None:
+    """Fill a missing reply ID using the Workflow's active ID policy."""
+    context = _message_context.get()
+    if context is None:
+        return None
+    if context.uses_generated_ids():
+        return context.new_id()
+    return legacy_id
+
+
+def normalize_legacy_message_id(message: BaseMessage) -> BaseMessage:
+    """Restore the pre-1.9 ID default on a host-created message."""
     context = _message_context.get()
     if (
         context is not None
@@ -165,6 +181,9 @@ def _install_message_hooks() -> None:
         def message_eq(message: Any, other: object) -> Any:
             context = _message_context.get()
             if context is not None and not context.uses_core_1_9():
+                message = normalize_legacy_message_id(message)
+                if isinstance(other, message_class):
+                    other = normalize_legacy_message_id(other)
                 return super(message_class, message).__eq__(other)
             return original_eq(message, other)
 

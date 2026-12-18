@@ -31,6 +31,7 @@ from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 from tests.helpers.deepagents import count_scheduled_activities
 
 with workflow.unsafe.imports_passed_through():
+    from langchain_core.language_models import BaseChatModel
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.tools import tool
 
@@ -197,6 +198,52 @@ _EXPLICIT_PROMPT = HumanMessage(content="explicit prompt", id="lc_explicit")
 
 
 @workflow.defn
+class LegacyHostMessageEquality:
+    @workflow.run
+    async def run(self) -> str | None:
+        fresh = HumanMessage(content=_HOST_PROMPT.content)
+        explicit = fresh.model_copy(update={"id": "lc_explicit"})
+        if fresh == _HOST_PROMPT and _HOST_PROMPT == fresh and explicit != fresh:
+            return await workflow.execute_activity(
+                echo_id, "equal", start_to_close_timeout=timedelta(seconds=5)
+            )
+        return None
+
+
+@_requires_automatic_message_ids
+async def test_pre_1_9_replay_ignores_implicit_host_ids_in_comparisons(
+    env: WorkflowEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = f"legacy-host-equality-{uuid.uuid4()}"
+    plugin = DeepAgentsPlugin(passthrough_modules=[__name__])
+    host_id = _HOST_PROMPT.id
+    assert host_id is not None
+    with monkeypatch.context() as patch:
+        # Record with the pre-1.9 host default, then replay with Core 1.9's ID.
+        patch.setattr(
+            sys.modules[__name__],
+            "_HOST_PROMPT",
+            _HOST_PROMPT.model_copy(update={"id": None}),
+        )
+        async with Worker(
+            env.client,
+            task_queue=queue,
+            workflows=[LegacyHostMessageEquality],
+            activities=[echo_id],
+            plugins=[plugin],
+            patch_activation_callback=lambda patch: patch.patch_id != MESSAGE_IDS_PATCH,
+        ):
+            handle = await env.client.start_workflow(
+                LegacyHostMessageEquality.run, id=queue, task_queue=queue
+            )
+            assert await handle.result() == "equal"
+    await Replayer(
+        workflows=[LegacyHostMessageEquality], plugins=[plugin]
+    ).replay_workflow(await handle.fetch_history())
+    assert _HOST_PROMPT.id == host_id
+
+
+@workflow.defn
 class LegacySharedToolSchema:
     @workflow.run
     async def run(self, carried_cache: dict[str, Any]) -> str:
@@ -263,13 +310,14 @@ class RecordedReplyID:
     @workflow.run
     async def run(self) -> str | None:
         reply = await TemporalModel(model="fake:recorded").ainvoke(
-            "Hello", config={"run_id": uuid.UUID(int=42)}
+            [HumanMessage(content="Hello", id=None)],
+            config={"run_id": uuid.UUID(int=42)},
         )
-        if reply.id is not None:
-            return await workflow.execute_activity(
-                echo_id, reply.id, start_to_close_timeout=timedelta(seconds=5)
-            )
-        return None
+        recorded = await workflow.execute_activity(
+            echo_id, reply.id, start_to_close_timeout=timedelta(seconds=5)
+        )
+        assert reply.id == recorded
+        return recorded
 
 
 @pytest.mark.parametrize("recorded_id", ["lc_recorded", None])
@@ -299,6 +347,72 @@ async def test_legacy_model_reply_ids(
     await Replayer(workflows=[RecordedReplyID], plugins=[plugin]).replay_workflow(
         await handle.fetch_history()
     )
+
+
+@_requires_automatic_message_ids
+async def test_unmarked_core_1_9_replay_rewrites_automatic_reply_ids(
+    env: WorkflowEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = f"core-1-9-reply-{uuid.uuid4()}"
+    plugin = DeepAgentsPlugin(
+        legacy_langchain_core_1_9=True,
+        model_provider=lambda _: RecordedReplyModel(
+            responses=["unused"], reply_id=f"lc_{uuid.uuid4()}"
+        ),
+    )
+    with monkeypatch.context() as patch:
+        # Record with the native LangChain generation path used by old Workers.
+        patch.setattr(
+            TemporalModel, "_agenerate_with_cache", BaseChatModel._agenerate_with_cache
+        )
+        async with Worker(
+            env.client,
+            task_queue=queue,
+            workflows=[RecordedReplyID],
+            activities=[echo_id],
+            plugins=[plugin],
+            patch_activation_callback=lambda patch: patch.patch_id != MESSAGE_IDS_PATCH,
+        ):
+            handle = await env.client.start_workflow(
+                RecordedReplyID.run, id=queue, task_queue=queue
+            )
+            assert await handle.result() == f"lc_run--{uuid.UUID(int=42)}-0"
+    await Replayer(workflows=[RecordedReplyID], plugins=[plugin]).replay_workflow(
+        await handle.fetch_history()
+    )
+
+
+@_requires_automatic_message_ids
+@pytest.mark.parametrize("recorded_id", ["lc_recorded", None])
+async def test_patched_model_reply_ids_replay(
+    env: WorkflowEnvironment, recorded_id: str | None
+) -> None:
+    queue = f"patched-reply-{uuid.uuid4()}"
+    plugin = DeepAgentsPlugin(
+        model_provider=lambda _: RecordedReplyModel(
+            responses=["unused"], reply_id=recorded_id
+        )
+    )
+    async with Worker(
+        env.client,
+        task_queue=queue,
+        workflows=[RecordedReplyID],
+        activities=[echo_id],
+        plugins=[plugin],
+    ):
+        handle = await env.client.start_workflow(
+            RecordedReplyID.run, id=queue, task_queue=queue
+        )
+        result = await handle.result()
+        if recorded_id is None:
+            assert result and result.startswith("lc_")
+            assert uuid.UUID(result[3:]).version == 4
+        else:
+            assert result == recorded_id
+    await Replayer(
+        workflows=[RecordedReplyID],
+        plugins=[DeepAgentsPlugin(legacy_langchain_core_1_9=True)],
+    ).replay_workflow(await handle.fetch_history())
 
 
 @workflow.defn
