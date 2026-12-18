@@ -101,6 +101,58 @@ object. To use models from more than one provider, give one `AiSdkPlugin` a
 `modelProvider` that combines them, for example
 `customProvider({ languageModels, fallbackProvider })` from `ai`.
 
+## Nexus-backed MCP servers
+
+`NexusMCPServer` gets MCP tools from a Nexus service and runs each tool call as
+a Nexus operation from the Workflow. The Worker registers nothing for it.
+Import it from `@temporalio/vercel-ai-sdk/nexus-mcp`, so Workflows that import
+only `@temporalio/vercel-ai-sdk/workflow` do not bundle the MCP libraries.
+
+```typescript
+// Workflow code
+import { generateText, isStepCount } from 'ai';
+import { NexusMCPServer } from '@temporalio/vercel-ai-sdk/nexus-mcp';
+import { temporalProvider } from '@temporalio/vercel-ai-sdk/workflow';
+
+export async function forecast(prompt: string): Promise<string> {
+  const server = new NexusMCPServer({ service: 'Weather', endpoint: 'weather-endpoint' });
+  const result = await generateText({
+    model: temporalProvider.languageModel('gpt-4o-mini'),
+    prompt,
+    tools: await server.tools(),
+    // Lets the model answer after a tool result.
+    stopWhen: isStepCount(5),
+  });
+  return result.text;
+}
+```
+
+The service needs a `list_tools` operation and one operation per tool. The
+[`@temporalio/nexus-mcp`](https://github.com/temporalio/nexus-connector-mcp/tree/main/typescript)
+helpers build both from a Nexus service handler. Create the Nexus endpoint
+before Workflows use it. Without it, the Workflow Task fails and retries until
+the run times out. `NexusMCPServer` needs `@ai-sdk/mcp` 2.0.105 or later.
+
+- Workflow cancellation, or an aborted `abortSignal`, cancels the operation as
+  its `cancellationType` defines. `generateText` and `streamText` turn the
+  cancellation into a tool error, so the Workflow completes unless it checks
+  `CancellationScope.current().consideredCancelled`.
+- A failed operation returns a tool result with `isError` set, as the AI SDK
+  MCP client does.
+- `nexusOperationOptions` applies to every operation. Without a timeout, each
+  operation gets a one-minute `scheduleToCloseTimeout`. `startToCloseTimeout`
+  does not limit synchronous operations.
+- Bad options and an invalid tool list fail the Workflow with a non-retryable
+  `ApplicationFailure`.
+- `list_tools` must return every tool in one response. The client ignores
+  `nextCursor`. Results are not checked against `outputSchema`.
+- Tool inputs and results are recorded in Event History, so the payload size
+  limit applies to them.
+
+Switching a Workflow between `TemporalMCPClient` and `NexusMCPServer` changes
+the commands it schedules, so guard the change with `patched()` or let open
+runs finish first.
+
 ## Heartbeats and streaming
 
 The model and embedding Activities get a 10-second `heartbeatTimeout` unless you
