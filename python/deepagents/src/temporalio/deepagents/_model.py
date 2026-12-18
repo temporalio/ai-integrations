@@ -245,6 +245,22 @@ class TemporalModel(BaseChatModel):
             "the async model path."
         )
 
+    async def _agenerate_with_cache(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        # Core 1.9 can replace an lc_ reply ID with the (random) callback run
+        # ID. The Activity already handled streaming and recorded the reply's
+        # ID. agenerate still reports normal start/end callbacks to its caller.
+        if workflow.in_workflow() and BaseMessage.model_fields["id"].default_factory:
+            run_manager = None
+        return await super()._agenerate_with_cache(
+            messages, stop=stop, run_manager=run_manager, **kwargs
+        )
+
     async def _agenerate(
         self,
         messages: list[BaseMessage],

@@ -11,16 +11,27 @@ from __future__ import annotations
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
+from functools import cached_property, wraps
 from random import Random
 from threading import Lock
-from typing import TYPE_CHECKING, Any, cast
+from types import MethodType
+from typing import TYPE_CHECKING, Any, Self, cast
 from uuid import UUID
+from weakref import WeakSet
 
 from temporalio import workflow
+from temporalio.api.common.v1 import Payload
 from temporalio.bridge.proto.workflow_activation import WorkflowActivation
 from temporalio.bridge.proto.workflow_completion import WorkflowActivationCompletion
-from temporalio.converter import SerializationContext, StorageDriverStoreContext
+from temporalio.converter import (
+    PayloadConverter,
+    SerializationContext,
+    StorageDriverStoreContext,
+    WithSerializationContext,
+)
 from temporalio.worker import WorkflowInstance, WorkflowInstanceDetails, WorkflowRunner
+from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
 if TYPE_CHECKING:
     from pydantic_core.core_schema import WithDefaultSchema
@@ -30,24 +41,29 @@ MESSAGE_IDS_PATCH = "deepagents.langchain-message-ids"
 
 class _MessageContext:
     def __init__(self) -> None:
+        self.in_activation = False
         self._use_generated_ids: bool | None = None
         self._random: Random | None = None
 
-    def uses_generated_ids(self) -> bool:
+    def uses_generated_ids(self, *, decide: bool = True) -> bool:
         if (
-            self._use_generated_ids is None
+            decide
+            and self._use_generated_ids is None
+            and self.in_activation
             and workflow.in_workflow()
+            and not _decoding_payloads.get()
             and not workflow.unsafe.is_read_only()
         ):
             self._use_generated_ids = workflow.patched(MESSAGE_IDS_PATCH)
         return self._use_generated_ids is True
 
     def new_id(self) -> str | None:
-        # Payload decoding can run before the workflow loop is entered. Missing
-        # IDs in historical inputs stay absent. Queries and validators also
+        # Missing IDs in payloads stay absent. Queries and validators also
         # leave the workflow's random stream alone.
         if (
-            not workflow.in_workflow()
+            not self.in_activation
+            or _decoding_payloads.get()
+            or not workflow.in_workflow()
             or workflow.unsafe.is_read_only()
             or not self.uses_generated_ids()
         ):
@@ -59,6 +75,9 @@ class _MessageContext:
 
 _message_context: ContextVar[_MessageContext | None] = ContextVar(
     "deepagents_message_context", default=None
+)
+_decoding_payloads: ContextVar[bool] = ContextVar(
+    "deepagents_decoding_payloads", default=False
 )
 _install_lock = Lock()
 _installed = False
@@ -121,7 +140,55 @@ def _install_message_hooks() -> None:
         setattr(base, "ensure_id", message_id)
         setattr(message_class, "__eq__", message_eq)
         setattr(GenerateJsonSchema, "default_schema", default_schema)
+        _install_tool_schema_hook()
         _installed = True
+
+
+def _install_tool_schema_hook() -> None:
+    from langchain_core.tools import BaseTool
+    from pydantic import BaseModel
+
+    original = cast(property, BaseTool.tool_call_schema).fget
+    assert original is not None
+    wrapped: WeakSet[type[BaseModel]] = WeakSet()
+    lock = Lock()
+
+    @wraps(original)
+    def tool_call_schema(tool: BaseTool) -> Any:
+        schema = original(tool)
+        if (
+            _message_context.get() is None
+            or not isinstance(schema, type)
+            or not issubclass(schema, BaseModel)
+        ):
+            return schema
+        with lock:
+            if schema not in wrapped:
+                # LangChain only uses its shared per-class cache for calls with
+                # no arguments. Legacy schema generation must bypass both reads
+                # and writes, even on a schema already used outside a Workflow.
+                generate = cast(MethodType, schema.model_json_schema).__func__
+
+                def model_json_schema(
+                    cls: type[BaseModel], *args: Any, **kwargs: Any
+                ) -> Any:
+                    context = _message_context.get()
+                    if (
+                        not args
+                        and not kwargs
+                        and context is not None
+                        and not context.uses_generated_ids(decide=False)
+                    ):
+                        # An undecided policy first reaches the patch at the
+                        # message field, so tools without messages add no marker.
+                        return generate(cls, by_alias=True)
+                    return generate(cls, *args, **kwargs)
+
+                setattr(schema, "model_json_schema", classmethod(model_json_schema))
+                wrapped.add(schema)
+        return schema
+
+    setattr(BaseTool, "tool_call_schema", property(tool_call_schema))
 
 
 @contextmanager
@@ -145,6 +212,15 @@ def message_workflow_runner(runner: WorkflowRunner) -> WorkflowRunner:
         and BaseMessage.__eq__ is Serializable.__eq__
     ):
         return runner
+    if isinstance(runner, (_MessageWorkflowRunner, _MessageSandboxedWorkflowRunner)):
+        return runner
+    _install_message_hooks()
+    if isinstance(runner, SandboxedWorkflowRunner):
+        return _MessageSandboxedWorkflowRunner(
+            restrictions=runner.restrictions,
+            runner_class=runner.runner_class,
+            sandbox_runner=runner,
+        )
     return _MessageWorkflowRunner(runner)
 
 
@@ -152,8 +228,6 @@ class _MessageWorkflowRunner(WorkflowRunner):
     """Scope the message hooks to workflow imports and activations on this runner."""
 
     def __init__(self, runner: WorkflowRunner) -> None:
-        """Install the hooks and wrap the caller's runner."""
-        _install_message_hooks()
         self._runner = runner
 
     def prepare_workflow(self, defn: Any) -> None:
@@ -164,14 +238,48 @@ class _MessageWorkflowRunner(WorkflowRunner):
     def create_instance(self, det: WorkflowInstanceDetails) -> WorkflowInstance:
         """Preserve the message context across activations of this instance."""
         context = _MessageContext()
+        updated = replace(
+            det,
+            payload_converter_factory=lambda: _MessagePayloadConverter(
+                det.payload_converter_factory()
+            ),
+        )
         with _message_scope(context):
-            instance = self._runner.create_instance(det)
+            instance = self._runner.create_instance(updated)
         return _MessageWorkflowInstance(instance, context)
 
     def set_worker_level_failure_exception_types(
         self, types: Sequence[type[BaseException]]
     ) -> None:
         """Forward workflow failure type configuration to the runner."""
+        self._runner.set_worker_level_failure_exception_types(types)
+
+
+@dataclass(frozen=True)
+class _MessageSandboxedWorkflowRunner(SandboxedWorkflowRunner):
+    sandbox_runner: SandboxedWorkflowRunner = field(kw_only=True)
+
+    @cached_property
+    def _runner(self) -> _MessageWorkflowRunner:
+        # Plugins and SDK debug mode can replace the sandbox configuration.
+        # Apply their final settings to the caller's original runner.
+        return _MessageWorkflowRunner(
+            replace(
+                self.sandbox_runner,
+                restrictions=self.restrictions,
+                runner_class=self.runner_class,
+            )
+        )
+
+    def prepare_workflow(self, defn: Any) -> None:
+        self._runner.prepare_workflow(defn)
+
+    def create_instance(self, det: WorkflowInstanceDetails) -> WorkflowInstance:
+        return self._runner.create_instance(det)
+
+    def set_worker_level_failure_exception_types(
+        self, types: Sequence[type[BaseException]]
+    ) -> None:
         self._runner.set_worker_level_failure_exception_types(types)
 
 
@@ -182,7 +290,11 @@ class _MessageWorkflowInstance(WorkflowInstance):
 
     def activate(self, act: WorkflowActivation) -> WorkflowActivationCompletion:
         with _message_scope(self._context):
-            return self._instance.activate(act)
+            self._context.in_activation = True
+            try:
+                return self._instance.activate(act)
+            finally:
+                self._context.in_activation = False
 
     def get_serialization_context(
         self, command_info: Any
@@ -199,3 +311,31 @@ class _MessageWorkflowInstance(WorkflowInstance):
 
     def get_thread_id(self) -> int | None:
         return self._instance.get_thread_id()
+
+
+class _MessagePayloadConverter(PayloadConverter, WithSerializationContext):
+    """Use the configured converter and keep omitted IDs absent during decoding."""
+
+    def __init__(self, converter: PayloadConverter) -> None:
+        self._converter = converter
+
+    def from_payloads(
+        self, payloads: Sequence[Payload], type_hints: list[type] | None = None
+    ) -> list[Any]:
+        # An Update with a validator decodes twice live and once on replay.
+        # Decode without allocating an ID or consuming the Workflow RNG.
+        token = _decoding_payloads.set(True)
+        try:
+            return self._converter.from_payloads(payloads, type_hints)
+        finally:
+            _decoding_payloads.reset(token)
+
+    def to_payloads(self, values: Sequence[Any]) -> list[Payload]:
+        return self._converter.to_payloads(values)
+
+    def with_context(self, context: SerializationContext) -> Self:
+        if isinstance(self._converter, WithSerializationContext):
+            converter = self._converter.with_context(context)
+            if converter is not self._converter:
+                return type(self)(converter)
+        return self

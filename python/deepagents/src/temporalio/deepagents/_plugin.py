@@ -53,7 +53,7 @@ from temporalio.deepagents._activity import DeepAgentActivities
 from temporalio.deepagents._message_ids import message_workflow_runner
 from temporalio.deepagents.workflow import DeepAgentsWorkflowError
 from temporalio.plugin import SimplePlugin
-from temporalio.worker import WorkflowRunner
+from temporalio.worker import ReplayerConfig, WorkflowRunner
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
 if TYPE_CHECKING:
@@ -284,11 +284,20 @@ class DeepAgentsPlugin(SimplePlugin):
             # ``activities`` setting may append to the list it gets.
             config["activities"] = list(before)
         config = super().configure_worker(config)
+        if runner := config.get("unsandboxed_workflow_runner"):
+            config["unsandboxed_workflow_runner"] = message_workflow_runner(runner)
         if client_instance is not None:
             # A list: an ``activities`` callable may return a one-shot iterable.
             config["activities"] = self._without_repeats(
                 before, list(config.get("activities") or []), client_instance
             )
+        return config
+
+    def configure_replayer(self, config: ReplayerConfig) -> ReplayerConfig:
+        """Configure both runner slots for replay."""
+        config = super().configure_replayer(config)
+        if runner := config.get("unsandboxed_workflow_runner"):
+            config["unsandboxed_workflow_runner"] = message_workflow_runner(runner)
         return config
 
     def _client_instance(self, config: Any) -> DeepAgentsPlugin | None:

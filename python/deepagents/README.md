@@ -29,8 +29,9 @@ run without an `id` argument receive replay-safe
 `lc_<uuid>` IDs. The `deepagents.langchain-message-ids` patch preserves earlier
 message defaults, equality and JSON schema during replay. Messages with an
 explicit ID and messages restored from a checkpoint retain their IDs. Assign an
-explicit ID if you need one during a Workflow module import, Query or Update
-validator. [LangChain Core 1.9.0 release notes](https://github.com/langchain-ai/langchain/releases/tag/langchain-core%3D%3D1.9.0)
+explicit ID if you need one during a Workflow module import, interceptor
+initialization, Query or Update validator. Decoding a Workflow payload does not
+allocate an ID. [LangChain Core 1.9.0 release notes](https://github.com/langchain-ai/langchain/releases/tag/langchain-core%3D%3D1.9.0)
 
 Replay histories that recorded `deepagents.langchain-message-ids` with a Worker
 or Replayer using a LangChain Core version with the compatible automatic ID
