@@ -694,7 +694,7 @@ func TestModelErrorClassification(t *testing.T) {
 	env, _ := newEnv(t, &s, googleadk.Config{
 		Models: map[string]googleadk.ModelFactory{
 			"broken-model": func(context.Context, string) (model.LLM, error) {
-				return &errorModel{name: "broken-model", code: 400}, nil
+				return googleadk.AdaptModelForTest(&errorModel{name: "broken-model", code: 400}), nil
 			},
 		},
 	})

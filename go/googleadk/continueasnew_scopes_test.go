@@ -107,7 +107,7 @@ func scopedStateWorkflow(ctx workflow.Context) (scopedStateResult, error) {
 	root, err := llmagent.New(llmagent.Config{
 		Name:        "assistant",
 		Description: "root assistant",
-		Model:       googleadk.NewModel("fake-model"),
+		Model:       googleadk.NewModelWithCapabilities("fake-model"),
 		Instruction: "be helpful",
 		Tools:       []tool.Tool{scatter},
 	})

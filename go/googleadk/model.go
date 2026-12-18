@@ -1,11 +1,14 @@
 package googleadk
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
 	"maps"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -36,22 +39,63 @@ func StreamServer(ctx workflow.Context) error {
 	return err
 }
 
-// TemporalModel is a model.LLM that makes an ADK agent's model calls durable:
-// its GenerateContent dispatches to the InvokeModel Activity instead of calling
-// a real model inside the workflow. Set it as your agent's Model; the real
-// model.LLM is reconstructed worker-side by a ModelFactory (see Config.Models /
-// NewActivities) keyed by the model name. Only the model name crosses into the
-// workflow — credentials never leave the worker.
+// TemporalModel makes an ADK agent's model calls durable.
+// Its GenerateContent dispatches to the InvokeModel Activity instead of calling
+// a real model inside the workflow. The Worker reconstructs the real model
+// using a ModelFactory keyed by the name (see Config.Models and NewActivities).
+// Provider credentials stay on the Worker.
+//
+// Deprecated: Use NewModelWithCapabilities for new agents.
 type TemporalModel struct {
 	name                   string
 	activityOptions        workflow.ActivityOptions
 	summaryFn              func(*model.LLMRequest) string
 	streamingTopic         string
 	streamingBatchInterval time.Duration
+	nativeOutputSchema     *bool
+	runHTTPOptionsFilter   func(*genai.HTTPOptions) *genai.HTTPOptions
+	runLabelsFilter        func(map[string]string) map[string]string
+	allowedRequestHeaders  []string
 }
 
-// ModelOption customizes a TemporalModel.
+// ModelOption configures a durable model before it is passed to ADK.
 type ModelOption func(*TemporalModel)
+
+// WithNativeOutputSchemaAndTools tells ADK v2.9 and later whether the Worker
+// model accepts a native output schema and tools in the same request. Pass it to
+// NewModelWithCapabilities. Earlier ADK versions choose the strategy from
+// the model name. Keep this setting stable for in-flight Workflows.
+func WithNativeOutputSchemaAndTools(supported bool) ModelOption {
+	return func(m *TemporalModel) { m.nativeOutputSchema = &supported }
+}
+
+// WithRunHTTPOptionsFilter configures how ADK v2.9 and later filters
+// run-level HTTP options before merging them with the agent's own options.
+// The filter runs in the Workflow. It must be deterministic and leave its
+// input untouched. Return nil to drop all run-level HTTP options.
+func WithRunHTTPOptionsFilter(filter func(*genai.HTTPOptions) *genai.HTTPOptions) ModelOption {
+	return func(m *TemporalModel) { m.runHTTPOptionsFilter = filter }
+}
+
+// WithRunLabelsFilter configures how ADK v2.9 and later filters run-level
+// labels before merging them with the agent's own labels. The filter runs in
+// the Workflow. It must be deterministic and leave its input untouched.
+// Return nil to drop all run-level labels.
+func WithRunLabelsFilter(filter func(map[string]string) map[string]string) ModelOption {
+	return func(m *TemporalModel) { m.runLabelsFilter = filter }
+}
+
+// WithAllowedRequestHeaders approves non-secret HTTP request headers by name,
+// ignoring case. Their values are stored in Workflow History. Configure
+// authentication headers in the Worker ModelFactory. Keep the approved names
+// stable for in-flight Workflows.
+func WithAllowedRequestHeaders(names ...string) ModelOption {
+	allowed := make([]string, len(names))
+	for i, name := range names {
+		allowed[i] = http.CanonicalHeaderKey(name)
+	}
+	return func(m *TemporalModel) { m.allowedRequestHeaders = allowed }
+}
 
 // WithModelActivityOptions sets the base Activity options for the InvokeModel
 // Activity (StartToCloseTimeout, RetryPolicy, TaskQueue, ...). A zero
@@ -82,11 +126,12 @@ func WithStreaming(topic string, batchInterval time.Duration) ModelOption {
 	}
 }
 
-// NewModel returns a TemporalModel for the given model name. Use it as the Model
-// on your llmagent.Config; the matching real model is built worker-side by a
-// ModelFactory registered in NewActivities, by the application-owned ADK model
-// registry (model.Register), or — for gemini-* names neither of those knows —
-// by a built-in zero-config Gemini fallback.
+// NewModel returns a TemporalModel for the given model name. The Worker
+// builds the matching model using a ModelFactory registered in
+// NewActivities, the application-owned ADK registry (model.Register), or the
+// built-in Gemini fallback for unregistered gemini-* names.
+//
+// Deprecated: Use NewModelWithCapabilities for new agents.
 func NewModel(name string, opts ...ModelOption) *TemporalModel {
 	m := &TemporalModel{name: name}
 	for _, o := range opts {
@@ -114,9 +159,37 @@ func (m *TemporalModel) GenerateContent(ctx context.Context, req *model.LLMReque
 			yield(nil, errMissingContext)
 			return
 		}
+		// Preserve the Activity command when replaying a history that already
+		// used explicit context caching.
+		if err := rejectContextCache(req); err != nil &&
+			workflow.GetVersion(wfCtx, "googleadk-reject-runner-context-cache", workflow.DefaultVersion, 1) != workflow.DefaultVersion {
+			yield(nil, err)
+			return
+		}
 		if err := rejectRemoteAgents(ctx, req); err != nil {
 			yield(nil, err)
 			return
+		}
+		in := invokeModelInput{
+			Model:                  &m.name,
+			Request:                req,
+			Stream:                 m.streamingTopic != "",
+			StreamingTopic:         m.streamingTopic,
+			StreamingBatchInterval: m.streamingBatchInterval,
+		}
+		if rejection := m.rejectRequestHTTPOptions(req); rejection != "" {
+			changeID := "googleadk-validate-model-request-http-options"
+			if rejection == workerModelHTTPConfig {
+				changeID = "googleadk-worker-model-http-config"
+			}
+			if workflow.GetVersion(wfCtx, changeID, workflow.DefaultVersion, 1) != workflow.DefaultVersion {
+				yield(nil, rejection.err())
+				return
+			}
+			// Keep the Activity command for replay. New Activity commands on
+			// this path carry only the reason for rejection.
+			in.Request = nil
+			in.HTTPOptionsRejection = rejection
 		}
 		// ADK has just drawn one ID for each tool and toolset it prepared. Start
 		// a new ID generator so the IDs it draws for this response do not depend
@@ -127,16 +200,9 @@ func (m *TemporalModel) GenerateContent(ctx context.Context, req *model.LLMReque
 			ao.StartToCloseTimeout = defaultModelTimeout
 		}
 		ao = resolveHeartbeatTimeout(ao)
-		ao.Summary = m.modelSummary(req)
+		ao.Summary = m.modelSummary(in.Request)
 		actx := workflow.WithActivityOptions(wfCtx, ao)
 
-		in := invokeModelInput{
-			Model:                  &m.name,
-			Request:                req,
-			Stream:                 m.streamingTopic != "",
-			StreamingTopic:         m.streamingTopic,
-			StreamingBatchInterval: m.streamingBatchInterval,
-		}
 		var resp model.LLMResponse
 		if err := workflow.ExecuteActivity(actx, InvokeModelActivityName, in).Get(wfCtx, &resp); err != nil {
 			yield(nil, err)
@@ -144,6 +210,79 @@ func (m *TemporalModel) GenerateContent(ctx context.Context, req *model.LLMReque
 		}
 		yield(&resp, nil)
 	}
+}
+
+// ADK v2.9 and later copy runner.Config.ContextCache into CacheConfig. The
+// runner's cache cleanup depends on the session outcome and an invocation
+// ledger that does not reach the Activity.
+func rejectContextCache(req *model.LLMRequest) error {
+	if config := reflectField(reflect.ValueOf(req), "CacheConfig"); config.IsValid() && !config.IsZero() {
+		return newApplicationError(ErrorTypeModel, false, nil,
+			"InvokeModel: explicit context caching is unsupported for durable model calls; leave runner.Config.ContextCache unset")
+	}
+	return nil
+}
+
+// A model request becomes an Activity payload. Keep credentials out of that
+// payload, and keep the endpoint that receives the Worker's credentials under
+// Worker control.
+func hasWorkerHTTPOverrides(req *model.LLMRequest) bool {
+	if req == nil || req.Config == nil || req.Config.HTTPOptions == nil {
+		return false
+	}
+	opts := req.Config.HTTPOptions
+	if opts.BaseURL != "" {
+		return true
+	}
+	for name := range opts.Headers {
+		if strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "X-Goog-Api-Key") {
+			return true
+		}
+	}
+	return false
+}
+
+type modelHTTPOptionsRejection string
+
+const (
+	workerModelHTTPConfig    modelHTTPOptionsRejection = "worker-config"
+	unapprovedRequestHeaders modelHTTPOptionsRejection = "unapproved-headers"
+	requestBodyCallback      modelHTTPOptionsRejection = "request-body-callback"
+)
+
+func (m *TemporalModel) rejectRequestHTTPOptions(req *model.LLMRequest) modelHTTPOptionsRejection {
+	if req == nil || req.Config == nil || req.Config.HTTPOptions == nil {
+		return ""
+	}
+	if hasWorkerHTTPOverrides(req) {
+		return workerModelHTTPConfig
+	}
+	opts := req.Config.HTTPOptions
+	if opts.ExtrasRequestProvider != nil {
+		return requestBodyCallback
+	}
+	for name := range opts.Headers {
+		name = http.CanonicalHeaderKey(name)
+		if name == "Cookie" || name == "Proxy-Authorization" || name == "X-Api-Key" || !slices.Contains(m.allowedRequestHeaders, name) {
+			return unapprovedRequestHeaders
+		}
+	}
+	return ""
+}
+
+func (r modelHTTPOptionsRejection) err() error {
+	var message string
+	switch r {
+	case workerModelHTTPConfig:
+		message = "configure Authorization and X-Goog-Api-Key headers and HTTPOptions.BaseURL in the Worker ModelFactory"
+	case unapprovedRequestHeaders:
+		message = "configure authentication headers in the Worker ModelFactory and approve non-secret request headers with googleadk.WithAllowedRequestHeaders"
+	case requestBodyCallback:
+		message = "HTTPOptions.ExtrasRequestProvider cannot cross the Activity boundary. Configure request-body callbacks in the Worker model"
+	default:
+		message = "unsupported model HTTP options"
+	}
+	return newApplicationError(ErrorTypeModel, false, nil, "InvokeModel: %s", message)
 }
 
 // rejectRemoteAgents returns an error when an agent below the agent making
@@ -269,7 +408,7 @@ func isMethodValue(v reflect.Value, fn any) bool {
 }
 
 func (m *TemporalModel) modelSummary(req *model.LLMRequest) string {
-	if m.summaryFn != nil {
+	if m.summaryFn != nil && req != nil {
 		return m.summaryFn(req)
 	}
 	return "InvokeModel: " + m.name
@@ -287,6 +426,12 @@ type invokeModelInput struct {
 	// Request is the ADK LLM request, passed to the worker-side model as is.
 	// Request.Config carries the tool declarations the model needs.
 	Request *model.LLMRequest
+	// RejectedHTTPOptions is read from Activities scheduled before
+	// HTTPOptionsRejection was introduced.
+	RejectedHTTPOptions bool `json:",omitempty"`
+	// HTTPOptionsRejection replaces the request when an older Workflow still
+	// needs its Activity command for replay.
+	HTTPOptionsRejection modelHTTPOptionsRejection `json:",omitempty"`
 	// Stream selects streaming mode (model called with stream=true, chunks
 	// published to StreamingTopic). The aggregated final response is still
 	// returned so replay stays deterministic.
@@ -296,6 +441,78 @@ type invokeModelInput struct {
 	// StreamingBatchInterval coalesces published chunks. Zero uses the library
 	// default.
 	StreamingBatchInterval time.Duration
+}
+
+// UnmarshalJSON preserves request-body numbers without changing the Activity
+// payload layout or the decoding of other ADK fields.
+func (in *invokeModelInput) UnmarshalJSON(data []byte) error {
+	type input invokeModelInput
+	var wire struct {
+		*input
+		Request *struct {
+			model.LLMRequest
+			Config *struct {
+				genai.GenerateContentConfig
+				HTTPOptions *struct {
+					genai.HTTPOptions
+					ExtraBody modelExtraBody `json:"extraBody"`
+				} `json:"httpOptions"`
+			}
+		}
+	}
+	wire.input = (*input)(in)
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	in.Request = nil
+	if req := wire.Request; req != nil {
+		in.Request = &req.LLMRequest
+		if cfg := req.Config; cfg != nil {
+			in.Request.Config = &cfg.GenerateContentConfig
+			if opts := cfg.HTTPOptions; opts != nil {
+				in.Request.Config.HTTPOptions = &opts.HTTPOptions
+				opts.HTTPOptions.ExtraBody = opts.ExtraBody
+			}
+		}
+	}
+	return nil
+}
+
+type modelExtraBody map[string]any
+
+func (body *modelExtraBody) UnmarshalJSON(data []byte) error {
+	var decoded map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	restoreExactFloat64(decoded)
+	*body = decoded
+	return nil
+}
+
+// Keep the default converter's float64 type where it preserves the JSON
+// number. json.Number keeps the original encoding for all other numbers.
+func restoreExactFloat64(value any) any {
+	switch v := value.(type) {
+	case json.Number:
+		if f, err := v.Float64(); err == nil {
+			encoded, _ := json.Marshal(f)
+			if string(encoded) == v.String() {
+				return f
+			}
+		}
+	case map[string]any:
+		for key, nested := range v {
+			v[key] = restoreExactFloat64(nested)
+		}
+	case []any:
+		for i, nested := range v {
+			v[i] = restoreExactFloat64(nested)
+		}
+	}
+	return value
 }
 
 // modelName is the name that selects the worker-side model: the
@@ -334,8 +551,20 @@ func requestForModel(req *model.LLMRequest, llm model.LLM, name string) *model.L
 // retryable ApplicationErrors.
 func (a *Activities) InvokeModel(ctx context.Context, in invokeModelInput) (*model.LLMResponse, error) {
 	log := activity.GetLogger(ctx)
+	if in.RejectedHTTPOptions || hasWorkerHTTPOverrides(in.Request) {
+		return nil, workerModelHTTPConfig.err()
+	}
+	if in.HTTPOptionsRejection != "" {
+		return nil, in.HTTPOptionsRejection.err()
+	}
 	if in.Request == nil {
 		return nil, newApplicationError(ErrorTypeModel, false, nil, "InvokeModel: nil request")
+	}
+	if err := rejectContextCache(in.Request); err != nil {
+		return nil, err
+	}
+	if err := rejectModelHTTPRetries(in.Request); err != nil {
+		return nil, err
 	}
 	// The Activity's HeartbeatTimeout (the 10-second default, or one the user set
 	// themselves) counts from Activity start, and a model can legitimately stay
@@ -376,6 +605,19 @@ func (a *Activities) InvokeModel(ctx context.Context, in invokeModelInput) (*mod
 			"model %q returned no response", name)
 	}
 	return agg, nil
+}
+
+// Request-level retry options override the Worker model's client settings.
+func rejectModelHTTPRetries(req *model.LLMRequest) error {
+	if req.Config == nil || req.Config.HTTPOptions == nil {
+		return nil
+	}
+	retry := req.Config.HTTPOptions.RetryOptions
+	if retry != nil && (retry.Attempts == nil || *retry.Attempts > 1) {
+		return newApplicationError(ErrorTypeModel, false, nil,
+			"InvokeModel: HTTPOptions.RetryOptions enables model SDK retries. Leave it unset or set Attempts to 1 and configure the Activity RetryPolicy with googleadk.WithModelActivityOptions")
+	}
+	return nil
 }
 
 // startPeriodicHeartbeats records Activity heartbeats on a fixed interval until
@@ -538,6 +780,10 @@ func aggregateResponses(agg, next *model.LLMResponse) *model.LLMResponse {
 	}
 	if next.UsageMetadata != nil {
 		agg.UsageMetadata = next.UsageMetadata
+	}
+	// ADK v2.9 and later can attach cache metadata to the terminal response.
+	if cache := reflectField(reflect.ValueOf(next), "CacheMetadata"); cache.IsValid() && !cache.IsZero() {
+		reflectField(reflect.ValueOf(agg), "CacheMetadata").Set(cache)
 	}
 	if next.GroundingMetadata != nil {
 		agg.GroundingMetadata = next.GroundingMetadata
