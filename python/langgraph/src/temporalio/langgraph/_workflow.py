@@ -24,6 +24,7 @@ from temporalio.langgraph._langgraph_config import refuse_idle_timeout
 from temporalio.langgraph._task_cache import (
     NO_CHECKPOINTER,
     call_scope,
+    graph_run,
     invocation_scope,
 )
 
@@ -103,30 +104,35 @@ def scope_router(name: str, path: Runnable[Any, Any]) -> Runnable[Any, Any]:
     calls in the order the nodes finish, which changes after continue-as-new
     when the nodes' results come from the cache. Like a workflow-side node,
     a router counts its calls per call of ``name`` with its input (see
-    :func:`call_scope`), and per LangGraph task, which tells apart the
-    tasks that ``Send`` makes for one node. Wraps a router once, however
-    many plugins are built with its graph, so each counts the same keys.
+    :func:`call_scope`). The routers of the tasks that ``Send`` makes for
+    one node are told apart by their input, not by the order of the
+    packets, which can change after continue-as-new; routers with the same
+    input are told apart by the order they run in, and make the same calls.
+    A router that this function wrapped is wrapped again from the original
+    under ``name``, so the router has one wrapper, named by the last
+    registration, and :func:`graph` binds it to the name it is retrieved by.
     """
-    if isinstance(path, RunnableCallable) and path in _scoped:
-        return path
+    path = _unscoped.get(path, path) if isinstance(path, RunnableCallable) else path
 
     async def aroute(value: Any, config: RunnableConfig) -> Any:
-        with call_scope(name, (_task_path(config), value)):
+        with call_scope(name, (value,)):
             return await path.ainvoke(value, config)
 
     def route(value: Any, config: RunnableConfig) -> Any:
-        with call_scope(name, (_task_path(config), value)):
+        with call_scope(name, (value,)):
             return path.invoke(value, config)
 
     scoped = RunnableCallable(
         route, aroute, name=path.get_name(), trace=False, recurse=False
     )
-    _scoped.add(scoped)
+    _unscoped[scoped] = path
     return scoped
 
 
-# The routers that scope_router() has made.
-_scoped: weakref.WeakSet[RunnableCallable] = weakref.WeakSet()
+# The routers that scope_router() has made, each with the router it wraps.
+_unscoped: weakref.WeakKeyDictionary[RunnableCallable, Runnable[Any, Any]] = (
+    weakref.WeakKeyDictionary()
+)
 # The entrypoint functions that track_invocations() has wrapped.
 _tracked: weakref.WeakSet[RunnableCallable] = weakref.WeakSet()
 
@@ -158,6 +164,37 @@ def track_invocations(runnable: RunnableCallable) -> None:
     _tracked.add(runnable)
 
 
+def key_runs(builder: StateGraph[Any, Any, Any, Any], name: str) -> None:
+    """Count the calls of each run of a graph that ``builder`` compiles by its input.
+
+    A run started with ``invoke()`` or ``ainvoke()`` of the compiled graph
+    from a node, task or entrypoint gets its key from ``name`` and its input
+    (see :func:`graph_run`).
+    """
+    compile_graph = builder.compile
+
+    @functools.wraps(compile_graph)
+    def compile_keyed(
+        *args: Any, **kwargs: Any
+    ) -> CompiledStateGraph[Any, Any, Any, Any]:
+        compiled = compile_graph(*args, **kwargs)
+        invoke, ainvoke = compiled.invoke, compiled.ainvoke
+
+        def keyed_invoke(input: Any, *rest: Any, **options: Any) -> Any:
+            with graph_run(name, input):
+                return invoke(input, *rest, **options)
+
+        async def keyed_ainvoke(input: Any, *rest: Any, **options: Any) -> Any:
+            with graph_run(name, input):
+                return await ainvoke(input, *rest, **options)
+
+        setattr(compiled, "invoke", keyed_invoke)
+        setattr(compiled, "ainvoke", keyed_ainvoke)
+        return compiled
+
+    setattr(builder, "compile", compile_keyed)
+
+
 def track_reruns(builder: StateGraph[Any, Any, Any, Any]) -> None:
     """Mark the runs of a graph that ``builder`` compiles with ``checkpointer=False``.
 
@@ -181,8 +218,3 @@ def track_reruns(builder: StateGraph[Any, Any, Any, Any]) -> None:
         return compiled
 
     setattr(builder, "compile", compile_marked)
-
-
-def _task_path(config: RunnableConfig) -> Any:
-    """Return the path of the LangGraph task that ``config`` belongs to."""
-    return (config.get("metadata") or {}).get("langgraph_path")

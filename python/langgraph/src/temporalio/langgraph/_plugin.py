@@ -40,6 +40,7 @@ from temporalio.langgraph._task_cache import (
     task_id,
 )
 from temporalio.langgraph._workflow import (
+    key_runs,
     scope_router,
     track_invocations,
     track_reruns,
@@ -632,7 +633,18 @@ def graph(
     registered = graphs[name]
     builder = copy.copy(registered)
     builder.nodes = {key: copy.copy(node) for key, node in registered.nodes.items()}
+    # Bind the routers to the name the graph runs under here, whatever other
+    # names its builder is registered under.
+    builder.branches = copy.copy(registered.branches)
+    for source, branches in registered.branches.items():
+        builder.branches[source] = {
+            branch_name: branch._replace(
+                path=scope_router(f"{name}.{source}.{branch_name}", branch.path)
+            )
+            for branch_name, branch in branches.items()
+        }
     track_reruns(builder)
+    key_runs(builder, name)
     return builder
 
 

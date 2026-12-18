@@ -74,6 +74,10 @@ def _reset():
     _execution_counts.clear()
 
 
+class Fan(TypedDict):
+    items: Annotated[list[int], operator.add]
+
+
 class State(TypedDict):
     value: int
 
@@ -827,6 +831,61 @@ def test_parallel_graph_runs_keep_their_results(monkeypatch: pytest.MonkeyPatch)
     assert ran == 0
 
 
+def test_parallel_runs_with_other_input_keep_their_calls(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Parallel runs of one graph with other input keep their calls when they start in another order.
+
+    An entrypoint runs a graph for two inputs, each after its own Activity,
+    and the second input's Activity finishes first. After continue-as-new
+    both come from the cache, so the first input's run starts first. Each
+    run still finds its calls by its input, and no Activity runs.
+    """
+    executed: list[Any] = []
+
+    async def execute_activity(*args: Any, **kwargs: Any) -> ActivityOutput:  # pyright: ignore[reportUnusedParameter]
+        executed.append(args[1].args)
+        if args[1].args == ("pre-1",):
+            await asyncio.sleep(0.02)
+        return ActivityOutput(result=len(executed))
+
+    monkeypatch.setattr(workflow, "info", lambda: SimpleNamespace(run_id="run"))
+    monkeypatch.setattr(workflow, "execute_activity", execute_activity)
+    pre = wrap_execute_activity(execute_activity, "task:pre")
+    child = wrap_execute_activity(execute_activity, "task:child")
+
+    async def work(state: State) -> dict[str, int]:
+        return {"value": await child(f"child-{state['value']}")}
+
+    sub = StateGraph(State)
+    sub.add_node("work", wrap_workflow("sub.work", work))
+    sub.add_edge(START, "work")
+    monkeypatch.setitem(_workflow_graphs, "run", {"sub": sub})
+
+    async def branch(x: int) -> int:
+        await pre(f"pre-{x}")
+        return (await graph("sub").compile().ainvoke({"value": x}))["value"]
+
+    async def run_both(inputs: list[int]) -> list[int]:
+        return list(await asyncio.gather(*(branch(x) for x in inputs)))
+
+    both: Any = lg_entrypoint()(run_both)
+    for node in both.nodes.values():
+        track_invocations(node.bound)
+
+    async def run() -> tuple[list[int], list[int], int]:
+        _new_run()
+        first = await both.ainvoke([1, 2])
+        _new_run(get_task_cache())
+        before = len(executed)
+        return first, await both.ainvoke([1, 2]), len(executed) - before
+
+    first, again, ran = asyncio.run(run())
+    assert first == [4, 3]
+    assert again == first
+    assert ran == 0
+
+
 async def _wrapped_scope(injected: frozenset[str], **kwargs: Any) -> str:
     """Return the key of a call made in a workflow-side function given ``kwargs``."""
     keys: list[str] = []
@@ -1081,35 +1140,140 @@ async def test_graph_continue_as_new_cached_node_key(client: Client):
     assert _execution_counts == {}
 
 
-async def _route_twice(order: list[int]) -> dict[int, str]:
-    """Run a router in two ``Send`` tasks of one node, in ``order``.
+async def _route_sends(jobs: list[str]) -> list[str]:
+    """Run a router in one ``Send`` task per job of one node, in packet order.
 
     Return the key of the call each task's router made.
     """
-    keys: dict[int, str] = {}
+    keys: list[str] = []
 
-    async def route(state: dict[str, Any], config: RunnableConfig) -> str:
-        index = config.get("metadata", {})["langgraph_path"][1]
-        keys[index] = occurrence_key(cache_key("task", (state["job_id"],), {}))
+    async def route(state: dict[str, Any]) -> str:
+        keys.append(occurrence_key(cache_key("task", (state["job_id"],), {})))
         return END
 
     router = scope_router("graph.node.route", RunnableCallable(None, route))
     set_task_cache({})
-    for index in order:
+    for index, job in enumerate(jobs):
         config = RunnableConfig(metadata={"langgraph_path": ("__pregel_push", index)})
-        await router.ainvoke({"job_id": "job-42"}, config)
+        await router.ainvoke({"job_id": job}, config)
     return keys
 
 
-def test_router_calls_count_per_task():
-    """The routers of two tasks with the same input keep their own keys.
+def test_router_calls_keep_their_keys_when_sends_reorder():
+    """The routers of ``Send`` tasks with other input keep their keys in any packet order.
 
-    LangGraph runs a router once its node finishes, so the order changes
-    after continue-as-new, when the nodes' results come from the cache.
+    A router can emit its packets in the order earlier calls finish, which
+    changes after continue-as-new, when those calls' results come from the
+    cache. Routers with the same input still take a key each.
     """
-    first = asyncio.run(_route_twice([1, 0]))
-    assert asyncio.run(_route_twice([0, 1])) == first
-    assert first[0] != first[1]
+    first = asyncio.run(_route_sends(["job-42", "job-43"]))
+    assert asyncio.run(_route_sends(["job-43", "job-42"])) == first[::-1]
+    same = asyncio.run(_route_sends(["job-42", "job-42"]))
+    assert same[0] != same[1]
+
+
+def test_sends_in_another_order_keep_their_routers_results(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A ``Send`` task's router gets its cached result when the packets come in another order.
+
+    The router at START emits a packet per check, in the order the checks
+    finish. After continue-as-new they come from the cache and finish in
+    the other order, and no Activity runs.
+    """
+    executed: list[Any] = []
+
+    async def execute_activity(*args: Any, **kwargs: Any) -> ActivityOutput:  # pyright: ignore[reportUnusedParameter]
+        executed.append(args[1].args)
+        if args[1].args == ("pre", 1):
+            await asyncio.sleep(0.02)
+        return ActivityOutput(result=len(executed))
+
+    monkeypatch.setattr(workflow, "info", lambda: SimpleNamespace(run_id="run"))
+    monkeypatch.setattr(workflow, "execute_activity", execute_activity)
+    check = wrap_execute_activity(execute_activity, "task:check")
+
+    async def fan_out(state: Fan) -> list[Send]:  # pyright: ignore[reportUnusedParameter]
+        done: list[int] = []
+
+        async def one(x: int) -> None:
+            await check("pre", x)
+            done.append(x)
+
+        await asyncio.gather(one(1), one(2))
+        return [Send("leaf", {"items": [x]}) for x in done]
+
+    async def leaf(state: Fan) -> dict[str, list[int]]:
+        return {"items": state["items"]}
+
+    async def route_leaf(state: Fan) -> str:
+        await check("leaf", state["items"][-1])
+        return END
+
+    builder = StateGraph(Fan)
+    builder.add_node("leaf", leaf, metadata={"execute_in": "workflow"})
+    builder.add_conditional_edges(START, fan_out, ["leaf"])
+    builder.add_conditional_edges("leaf", route_leaf, [END])
+    LangGraphPlugin(graphs={"fan": builder})
+
+    async def run() -> list[Any]:
+        _new_run()
+        await builder.compile().ainvoke({"items": []})
+        _new_run(get_task_cache())
+        before = len(executed)
+        await builder.compile().ainvoke({"items": []})
+        return executed[before:]
+
+    assert asyncio.run(run()) == []
+
+
+@pytest.mark.parametrize("first", ["alias", "routed"])
+def test_router_keys_follow_the_name_a_graph_runs_under(
+    monkeypatch: pytest.MonkeyPatch, first: str
+):
+    """A graph registered under two names keys its router by the name it runs under.
+
+    A Worker or Replayer that registered the graph only under that name
+    then finds the router's cached result after continue-as-new, in
+    whichever order the names were registered, and no Activity runs.
+    """
+    executed: list[Any] = []
+
+    async def execute_activity(*args: Any, **kwargs: Any) -> ActivityOutput:  # pyright: ignore[reportUnusedParameter]
+        executed.append(args)
+        return ActivityOutput(result="done")
+
+    monkeypatch.setattr(workflow, "info", lambda: SimpleNamespace(run_id="run"))
+    monkeypatch.setattr(workflow, "execute_activity", execute_activity)
+    check = wrap_execute_activity(execute_activity, "task:check")
+
+    async def route(state: State) -> str:
+        await check(state["value"])
+        return END
+
+    def routed() -> StateGraph[Any, Any, Any, Any]:
+        builder = StateGraph(State)
+        builder.add_conditional_edges(START, route, [END])
+        return builder
+
+    shared, alone = routed(), routed()
+    names = ["alias", "routed"] if first == "alias" else ["routed", "alias"]
+    LangGraphPlugin(graphs={name: shared for name in names})
+    LangGraphPlugin(graphs={"routed": alone})
+
+    async def run() -> int:
+        monkeypatch.setitem(
+            _workflow_graphs, "run", {"alias": shared, "routed": shared}
+        )
+        _new_run()
+        await graph("routed").compile().ainvoke({"value": 1})
+        monkeypatch.setitem(_workflow_graphs, "run", {"routed": alone})
+        _new_run(get_task_cache())
+        before = len(executed)
+        await graph("routed").compile().ainvoke({"value": 1})
+        return len(executed) - before
+
+    assert asyncio.run(run()) == 0
 
 
 def test_router_registered_twice_keeps_its_keys(monkeypatch: pytest.MonkeyPatch):

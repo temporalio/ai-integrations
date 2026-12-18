@@ -113,6 +113,16 @@ _scope: ContextVar[str] = ContextVar("_temporal_task_scope", default="")
 _scope_task: ContextVar[str] = ContextVar("_temporal_task_scope_task", default="")
 # The keys that the calls made in that call took, its nested calls' included.
 _taken: ContextVar[list[str] | None] = ContextVar("_temporal_task_taken", default=None)
+# The task namespace that the current graph run was invoked from, with the key
+# of that invocation (see graph_run()), or None outside such a run.
+_run_key: ContextVar[tuple[str, str] | None] = ContextVar(
+    "_temporal_task_run_key", default=None
+)
+# How many runs of each graph with each input the current call or invocation
+# has started (see graph_run()), or None outside one.
+_runs: ContextVar[dict[str, int] | None] = ContextVar(
+    "_temporal_task_runs", default=None
+)
 # The keys whose places the calls of the current entrypoint invocation gave
 # back (see invocation_scope()), or None outside one.
 _returned: ContextVar[list[str] | None] = ContextVar(
@@ -270,6 +280,7 @@ def invocation_scope(
         scope = sha256(key.encode()).hexdigest()[:16]
     scope_token = _scope.set(scope)
     task_token = _scope_task.set(task or "")
+    runs_token = _runs.set({})
     _reclaim(restored)
     taken: list[str] = list(restored)
     returned: list[str] = []
@@ -295,6 +306,7 @@ def invocation_scope(
     finally:
         _returned.reset(returned_token)
         _taken.reset(taken_token)
+        _runs.reset(runs_token)
         _scope_task.reset(task_token)
         _scope.reset(scope_token)
         if outer_taken is not None:
@@ -350,6 +362,7 @@ def call_scope(
     taken: list[str] = list(restored)
     token = _scope.set(scope)
     task_token = _scope_task.set(task or "")
+    runs_token = _runs.set({})
     taken_token = _taken.set(taken)
     try:
         yield
@@ -366,6 +379,7 @@ def call_scope(
         raise
     finally:
         _taken.reset(taken_token)
+        _runs.reset(runs_token)
         _scope_task.reset(task_token)
         _scope.reset(token)
         outer = _taken.get()
@@ -393,14 +407,51 @@ def _subgraph_runs() -> str:
     task of the current scope count (see :func:`call_scope`), so parallel
     runs of one graph keep their calls apart even when they reach the same
     input in another order after continue-as-new, when the calls before it
-    come from the cache. An entrypoint invoked again keeps its key (see
-    :func:`invocation_scope`), and its calls count from its own task.
+    come from the cache. A run of a graph from :func:`graph` is counted by
+    its graph and input instead (see :func:`graph_run`), since the order
+    its runs start in can change after continue-as-new too. An entrypoint
+    invoked again keeps its key (see :func:`invocation_scope`), and its
+    calls count from its own task.
     """
     namespace = _langgraph_task() or ""
     outer = _scope_task.get()
-    if outer and namespace.startswith(outer):
-        namespace = namespace[len(outer) :]
-    return ".".join(part for part in namespace.split("|") if part.isdigit())
+    if not outer or not namespace.startswith(outer):
+        return ".".join(part for part in namespace.split("|") if part.isdigit())
+    parts = namespace[len(outer) :].split("|")
+    run = _run_key.get()
+    if run is None or run[0] != outer or len(parts) < 2:
+        return ".".join(part for part in parts if part.isdigit())
+    # parts[1] is the run's number, if it is not the task's first run.
+    inner = parts[2:] if parts[1].isdigit() else parts[1:]
+    return ".".join([run[1], *(part for part in inner if part.isdigit())])
+
+
+@contextmanager
+def graph_run(name: str, value: Any) -> Generator[None, None, None]:
+    """Count the calls of a run of the graph ``name`` by its input.
+
+    A run that a node, task or entrypoint starts gets a key from ``name``,
+    its input ``value`` and its place among the identical runs that the
+    same attempt of that node, task or entrypoint started, in place of the
+    number LangGraph gives it in the order the runs start. So runs with
+    other input keep their calls apart in every order, identical runs are
+    told apart by their order, and a resumed attempt gives its runs the
+    same keys again. A run started outside a node, task or entrypoint keeps
+    its keys.
+    """
+    outer, runs = _scope_task.get(), _runs.get()
+    if _langgraph_task() is None or not outer or runs is None:
+        yield
+        return
+    base = _scope_key(f"graph:{name}", (value,), {})
+    n = runs.get(base, 0)
+    runs[base] = n + 1
+    key = sha256(f"{_scope.get()}/{base}#{n}".encode()).hexdigest()[:16]
+    token = _run_key.set((outer, key))
+    try:
+        yield
+    finally:
+        _run_key.reset(token)
 
 
 def _retire(keys: list[str]) -> None:
