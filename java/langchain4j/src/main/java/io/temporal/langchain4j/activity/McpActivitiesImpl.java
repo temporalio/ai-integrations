@@ -3,6 +3,7 @@ package io.temporal.langchain4j.activity;
 import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.exception.AsyncNotSupportedException;
 import dev.langchain4j.exception.ToolErrorVisibleToLlm;
+import dev.langchain4j.mcp.client.DefaultMcpClient;
 import dev.langchain4j.mcp.client.McpClient;
 import dev.langchain4j.service.tool.ToolExecutionResult;
 import io.temporal.activity.Activity;
@@ -192,13 +193,15 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
       // Cancelled while the client was being created: don't start a side-effecting call.
       throw new CancellationException("Cancelled before the MCP tool call started");
     }
-    // DefaultMcpClient builds a call's Mcp-Param-* headers, for the server's x-mcp-header
-    // parameters, from its own list of the tools, and sends none before it has one. Tools may
-    // have been listed on another worker, so list them here; the client answers from its cache
-    // unless that is turned off or the server reported a change.
-    client.listTools();
-    if (heartbeats.completion() != null) {
-      throw new CancellationException("Cancelled before the MCP tool call started");
+    if (needsToolList(client)) {
+      // DefaultMcpClient builds a call's Mcp-Param-* headers, for the server's x-mcp-header
+      // parameters, from its own list of the tools, and sends none before it has one. Tools may
+      // have been listed on another worker, so list them here; the client answers from its cache
+      // unless that is turned off or the server reported a change.
+      client.listTools();
+      if (heartbeats.completion() != null) {
+        throw new CancellationException("Cancelled before the MCP tool call started");
+      }
     }
     CompletableFuture<ToolExecutionResult> future =
         client.executeToolAsync(McpCodec.decode(input), null);
@@ -235,6 +238,15 @@ public final class McpActivitiesImpl implements McpActivities, AutoCloseable {
       Thread.currentThread().interrupt();
       throw new CancellationException("Interrupted while waiting for the MCP tool");
     }
+  }
+
+  /**
+   * Whether the client needs its own list of the tools before it can send a call correctly. Only
+   * LangChain4j's {@link DefaultMcpClient} does; any other client runs a known tool without one, so
+   * a failing list doesn't stop its call.
+   */
+  static boolean needsToolList(McpClient client) {
+    return client instanceof DefaultMcpClient;
   }
 
   /** Returns the error LangChain4j shows the model, as thrown by the client or wrapped once. */

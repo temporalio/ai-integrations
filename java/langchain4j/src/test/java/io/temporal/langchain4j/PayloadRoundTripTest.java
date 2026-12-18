@@ -449,6 +449,41 @@ class PayloadRoundTripTest {
   }
 
   @Test
+  void plainJsonUnderTheMcpKeysComesBackUnchanged() {
+    // A plain tool may use these keys for its own JSON: only values the MCP client typed are
+    // typed again, so a list of maps stays a list of maps.
+    ToolSpecification tool =
+        ToolSpecification.builder()
+            .name("render")
+            .addMetadata(
+                McpToolMetadataKeys.ICONS,
+                List.of(Map.of("src", "https://example.com/a.png", "label", "chart")))
+            .addMetadata(
+                McpToolMetadataKeys.MCP_PARAM_HEADERS,
+                List.of(Map.of("path", List.of("region"), "header", "Region")))
+            .addMetadata(ToolSpecification.METADATA_SEARCH_BEHAVIOR, "ALWAYS_VISIBLE")
+            .build();
+    ChatRequest request =
+        ChatRequest.builder().messages(UserMessage.from("Hi")).toolSpecifications(tool).build();
+
+    assertEquals(request, roundTrip(request));
+    assertEquals(tool, ToolSpecificationCodec.decode(ToolSpecificationCodec.encode(tool)));
+  }
+
+  @Test
+  void theKeyThatNamesTypedMetadataIsReserved() {
+    ToolSpecification tool =
+        ToolSpecification.builder()
+            .name("lookup")
+            .addMetadata("io.temporal.langchain4j.typed-metadata", List.of("icons"))
+            .build();
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, () -> ToolSpecificationCodec.encode(tool));
+    assertTrue(error.getMessage().contains("reserved"), error.getMessage());
+  }
+
+  @Test
   void toolMetadataThatJsonWouldChangeIsRefused() {
     ToolSpecification tool =
         ToolSpecification.builder().name("upload").addMetadata("key", new byte[] {1, 2}).build();

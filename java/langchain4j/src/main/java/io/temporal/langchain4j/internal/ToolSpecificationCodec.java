@@ -16,7 +16,8 @@ import javax.annotation.Nullable;
  * Metadata is untyped in that form: the metadata LangChain4j itself declares with a non-JSON type,
  * a tool's {@link SearchBehavior} and, from its MCP client, the {@code x-mcp-header} mappings and
  * the tool's icons, is given its type back, and any other metadata value that JSON would change is
- * refused.
+ * refused. Only values that had that type when encoded are typed again: the encoder names them
+ * under {@link #TYPED}, so plain JSON under the same keys comes back as it was.
  */
 public final class ToolSpecificationCodec {
 
@@ -27,6 +28,14 @@ public final class ToolSpecificationCodec {
 
   /** {@code McpToolMetadataKeys.ICONS}: a list of {@code McpIcon}. */
   static final String ICONS = "icons";
+
+  /**
+   * Lists the metadata keys whose values the encoder wrote from a non-JSON type; removed again by
+   * the decoder.
+   */
+  static final String TYPED = "io.temporal.langchain4j.typed-metadata";
+
+  private static final String MCP_ICON = "dev.langchain4j.mcp.client.McpIcon";
 
   private static final String PATH = "path";
   private static final String HEADER = "header";
@@ -41,6 +50,10 @@ public final class ToolSpecificationCodec {
    */
   public static String encode(ToolSpecification spec) {
     Map<String, Object> metadata = spec.metadata();
+    if (metadata != null && metadata.containsKey(TYPED)) {
+      throw new ChatCodec.UnsupportedValueException(
+          "Metadata key '" + TYPED + "' of tool '" + spec.name() + "' is reserved", null);
+    }
     String json;
     try {
       json = withMetadata(spec, jsonSafe(metadata)).toJson();
@@ -73,21 +86,20 @@ public final class ToolSpecificationCodec {
   public static ToolSpecification decode(String json) {
     ToolSpecification spec = ToolSpecification.fromJson(json);
     Map<String, Object> metadata = spec.metadata();
-    if (metadata == null
-        || (!(metadata.get(MCP_PARAM_HEADERS) instanceof List<?>)
-            && !(metadata.get(ICONS) instanceof List<?>)
-            && !(metadata.get(SEARCH_BEHAVIOR) instanceof String))) {
+    if (metadata == null || !(metadata.get(TYPED) instanceof List<?> keys)) {
       return spec;
     }
     Map<String, Object> typed = new LinkedHashMap<>(metadata);
-    if (metadata.get(SEARCH_BEHAVIOR) instanceof String behavior) {
+    typed.remove(TYPED);
+    if (keys.contains(SEARCH_BEHAVIOR)
+        && metadata.get(SEARCH_BEHAVIOR) instanceof String behavior) {
       typed.put(SEARCH_BEHAVIOR, SearchBehavior.valueOf(behavior));
     }
-    if (metadata.get(MCP_PARAM_HEADERS) instanceof List<?> mappings) {
+    if (keys.contains(MCP_PARAM_HEADERS)
+        && metadata.get(MCP_PARAM_HEADERS) instanceof List<?> mappings) {
       typed.put(MCP_PARAM_HEADERS, headers(mappings));
     }
-    if (metadata.get(ICONS) instanceof List<?> icons
-        && icons.stream().anyMatch(Map.class::isInstance)) {
+    if (keys.contains(ICONS) && metadata.get(ICONS) instanceof List<?> icons) {
       try {
         typed.put(ICONS, Icons.typed(icons));
       } catch (NoClassDefFoundError e) {
@@ -101,26 +113,55 @@ public final class ToolSpecificationCodec {
     return withMetadata(spec, typed);
   }
 
-  /** Writes the header mappings, whose keys are lists, as a list of path and header pairs. */
+  /**
+   * Writes the header mappings, whose keys are lists, as a list of path and header pairs, and names
+   * under {@link #TYPED} the keys whose values have a type that decoding gives back.
+   */
   @Nullable
   private static Map<String, Object> jsonSafe(@Nullable Map<String, Object> metadata) {
-    if (metadata == null || !(metadata.get(MCP_PARAM_HEADERS) instanceof Map<?, ?> headers)) {
+    if (metadata == null) {
+      return null;
+    }
+    Map<String, Object> safe = new LinkedHashMap<>(metadata);
+    List<String> typed = new ArrayList<>();
+    if (metadata.get(SEARCH_BEHAVIOR) instanceof SearchBehavior) {
+      typed.add(SEARCH_BEHAVIOR);
+    }
+    if (metadata.get(ICONS) instanceof List<?> icons
+        && icons.stream()
+            .anyMatch(icon -> icon != null && MCP_ICON.equals(icon.getClass().getName()))) {
+      typed.add(ICONS);
+    }
+    List<Map<String, Object>> mappings = mappings(metadata.get(MCP_PARAM_HEADERS));
+    if (mappings != null) {
+      safe.put(MCP_PARAM_HEADERS, mappings);
+      typed.add(MCP_PARAM_HEADERS);
+    }
+    if (typed.isEmpty()) {
       return metadata;
+    }
+    safe.put(TYPED, typed);
+    return safe;
+  }
+
+  /** The MCP client's header mappings as path and header pairs, or null if not in its form. */
+  @Nullable
+  private static List<Map<String, Object>> mappings(@Nullable Object value) {
+    if (!(value instanceof Map<?, ?> headers) || headers.isEmpty()) {
+      return null;
     }
     List<Map<String, Object>> mappings = new ArrayList<>();
     for (Map.Entry<?, ?> entry : headers.entrySet()) {
       if (!(entry.getKey() instanceof List<?>) || !(entry.getValue() instanceof String)) {
         // Not the MCP client's form: left as it is, and refused if JSON changes it.
-        return metadata;
+        return null;
       }
       Map<String, Object> mapping = new LinkedHashMap<>();
       mapping.put(PATH, entry.getKey());
       mapping.put(HEADER, entry.getValue());
       mappings.add(mapping);
     }
-    Map<String, Object> safe = new LinkedHashMap<>(metadata);
-    safe.put(MCP_PARAM_HEADERS, mappings);
-    return safe;
+    return mappings;
   }
 
   private static Map<List<String>, String> headers(List<?> mappings) {

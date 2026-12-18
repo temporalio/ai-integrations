@@ -3,6 +3,7 @@ package io.temporal.langchain4j;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.request.ChatRequest;
@@ -29,6 +30,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -129,6 +131,18 @@ class OptionalDependencyTest {
       } finally {
         workflows.close();
       }
+
+      // A plain tool's own JSON under the key the MCP client uses for icons needs no MCP class.
+      ToolSpecification tool =
+          ToolSpecification.builder()
+              .name("render")
+              .addMetadata("icons", List.of(Map.of("src", "https://example.com/a.png")))
+              .build();
+      ChatRequest withTool =
+          ChatRequest.builder().messages(UserMessage.from("Hi")).toolSpecifications(tool).build();
+      check(
+          withTool.equals(ChatCodec.decode(ChatCodec.encode("model", withTool))),
+          "plain icons metadata must cross the activity boundary without langchain4j-mcp");
 
       TestActivityEnvironment environment = TestActivityEnvironment.newInstance();
       try {

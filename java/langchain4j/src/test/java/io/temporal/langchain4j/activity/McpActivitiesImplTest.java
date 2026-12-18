@@ -8,7 +8,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.internal.AsyncNotSupported;
+import dev.langchain4j.mcp.client.DefaultMcpClient;
+import dev.langchain4j.mcp.client.McpCallContext;
 import dev.langchain4j.mcp.client.McpClient;
+import dev.langchain4j.mcp.client.transport.McpTransport;
+import dev.langchain4j.mcp.protocol.McpClientMessage;
 import dev.langchain4j.service.tool.ToolExecutionResult;
 import io.temporal.activity.ActivityOptions;
 import io.temporal.common.RetryOptions;
@@ -22,6 +26,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -66,7 +71,7 @@ class McpActivitiesImplTest {
       };
   private final AtomicInteger asyncCalls = new AtomicInteger();
   private final AtomicInteger listCalls = new AtomicInteger();
-  private volatile int listCallsAtExecution = -1;
+  private volatile boolean listFails;
   private volatile Map<String, Object> toolMetadata = Map.of();
   private volatile Error executionError;
   private volatile long asyncDelayMillis;
@@ -99,6 +104,9 @@ class McpActivitiesImplTest {
                   case "key" -> "fake";
                   case "listTools" -> {
                     listCalls.incrementAndGet();
+                    if (listFails) {
+                      throw new IllegalStateException("listing failed");
+                    }
                     yield List.of(
                         ToolSpecification.builder()
                             .name("wait")
@@ -108,7 +116,6 @@ class McpActivitiesImplTest {
                   }
                   case "executeToolAsync" -> {
                     asyncCalls.incrementAndGet();
-                    listCallsAtExecution = listCalls.get();
                     if (executionError != null) {
                       throw executionError;
                     }
@@ -173,14 +180,72 @@ class McpActivitiesImplTest {
   }
 
   @Test
-  void aCallListsTheToolsOnItsOwnWorkerBeforeItRuns() {
+  void aDefaultMcpClientListsTheToolsOnItsOwnWorkerBeforeTheCall() {
     // As on a worker that didn't run the discovery: DefaultMcpClient builds the Mcp-Param-*
-    // headers from its own tool list.
+    // headers from its own tool list, so it lists the tools before it sends the call.
+    List<String> methods = new CopyOnWriteArrayList<>();
+    McpActivities activities =
+        register(
+            new McpActivitiesImpl(
+                Map.of(
+                    "fake",
+                    () ->
+                        DefaultMcpClient.builder()
+                            .key("fake")
+                            .protocolVersion("2025-11-25")
+                            .transport(fakeTransport(methods))
+                            .build())));
+
+    activities.callMcpTool(new CallMcpToolInput("fake", "call-1", "wait", "{}"));
+    assertEquals(List.of("TOOLS_LIST", "TOOLS_CALL"), methods);
+  }
+
+  @Test
+  void anotherClientRunsAKnownToolWithoutListingIt() {
+    // A custom client may run a tool it already knows without a list; a failing list must not
+    // stop the call, which would otherwise be retried without ever running.
     asyncSupported = false;
+    listFails = true;
     McpActivities activities = register(new McpActivitiesImpl(Map.of("fake", this::newClient)));
 
     activities.callMcpTool(new CallMcpToolInput("fake", "call-1", "wait", "{}"));
-    assertEquals(1, listCallsAtExecution, "the tools are listed before the call is sent");
+    assertEquals(0, listCalls.get(), "the tools are not listed for a client that doesn't need it");
+    assertEquals(1, asyncCalls.get());
+  }
+
+  /** A transport that answers like an MCP server with one tool and records the methods called. */
+  private static McpTransport fakeTransport(List<String> methods) {
+    return (McpTransport)
+        Proxy.newProxyInstance(
+            McpTransport.class.getClassLoader(),
+            new Class<?>[] {McpTransport.class},
+            (proxy, method, args) ->
+                switch (method.getName()) {
+                  case "sendInitializeRequest" ->
+                      CompletableFuture.completedFuture(
+                          "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":"
+                              + "\"2025-11-25\",\"capabilities\":{\"tools\":{}},"
+                              + "\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}");
+                  case "sendRequest" -> {
+                    McpClientMessage message =
+                        args[0] instanceof McpCallContext context
+                            ? context.message()
+                            : (McpClientMessage) args[0];
+                    String name = message.method.name();
+                    methods.add(name);
+                    yield CompletableFuture.completedFuture(
+                        name.equals("TOOLS_LIST")
+                            ? "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":"
+                                + "\"wait\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+                            : "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":"
+                                + "[{\"type\":\"text\",\"text\":\"done\"}]}}");
+                  }
+                  case "hashCode" -> System.identityHashCode(proxy);
+                  case "equals" -> proxy == args[0];
+                  case "toString" -> "fake MCP transport";
+                  case "requiresCancellationNotification" -> false;
+                  default -> null;
+                });
   }
 
   @Test
