@@ -50,10 +50,10 @@ importers:
         version: 9.39.5
       '@openai/agents-core':
         specifier: ~0.22.0
-        version: 0.22.0(zod@4.6.5)
+        version: 0.22.0(zod@4.6.6)
       '@openai/agents-openai':
         specifier: ~0.22.0
-        version: 0.22.0(zod@4.6.5)
+        version: 0.22.0(zod@4.6.6)
       '@opentelemetry/core':
         specifier: ^2.0.0
         version: 2.12.0(@opentelemetry/api@1.9.1)
@@ -113,7 +113,7 @@ importers:
         version: 0.0.3
       openai:
         specifier: ^7.45.1
-        version: 7.45.1(zod@4.6.5)
+        version: 7.45.1(zod@4.6.6)
       protobufjs:
         specifier: ^8.7.1
         version: 8.8.0
@@ -131,7 +131,7 @@ importers:
         version: 8.73.0(eslint@9.39.5)(typescript@5.9.3)
       zod:
         specifier: ^4.6.5
-        version: 4.6.5
+        version: 4.6.6
 
 packages:
 
@@ -2914,8 +2914,8 @@ packages:
     peerDependencies:
       zod: ^3.25.28 || ^4
 
-  zod@4.6.5:
-    resolution: {integrity: sha512-v5l/aFXZQeai4awLbOpSoHecE9UiMrnfx75tEXLjNonXVARxQ5mOeipTjROUchszUNCqnE+hqAMujRsRHsut2Q==}
+  zod@4.6.6:
+    resolution: {integrity: sha512-4UmzQUF5fxvfcYHlbjBmejU+w+hbDnWFx4aS8kBx7nPBHcO2SqPbpAG8snbdg+Xse4pRefR98hgjFgIMCI/UhA==}
 
 snapshots:
 
@@ -3252,15 +3252,15 @@ snapshots:
       eventsource-parser: 3.1.1
       jose: 6.2.12
       pkce-challenge: 5.0.1
-      zod: 4.6.5
+      zod: 4.6.6
     optional: true
 
   '@modelcontextprotocol/core@2.4.0':
     dependencies:
-      zod: 4.6.5
+      zod: 4.6.6
     optional: true
 
-  '@modelcontextprotocol/sdk@1.32.2(zod@4.6.5)':
+  '@modelcontextprotocol/sdk@1.32.2(zod@4.6.6)':
     dependencies:
       '@hono/node-server': 2.1.11(hono@4.13.23)
       ajv: 8.20.0
@@ -3277,8 +3277,8 @@ snapshots:
       json-schema-typed: 8.0.2
       pkce-challenge: 5.0.1
       raw-body: 3.0.2
-      zod: 4.6.5
-      zod-to-json-schema: 3.25.2(zod@4.6.5)
+      zod: 4.6.6
+      zod-to-json-schema: 3.25.2(zod@4.6.6)
     transitivePeerDependencies:
       - supports-color
 
@@ -3303,15 +3303,15 @@ snapshots:
 
   '@nolyfill/is-core-module@1.0.39': {}
 
-  '@openai/agents-core@0.22.0(zod@4.6.5)':
+  '@openai/agents-core@0.22.0(zod@4.6.6)':
     dependencies:
       '@standard-schema/spec': 1.1.0
       debug: 4.4.3
-      openai: 7.45.1(zod@4.6.5)
+      openai: 7.45.1(zod@4.6.6)
       tar: 8.0.2
     optionalDependencies:
       '@modelcontextprotocol/client': 2.4.0
-      zod: 4.6.5
+      zod: 4.6.6
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
       - '@smithy/hash-node'
@@ -3321,11 +3321,11 @@ snapshots:
       - undici
       - ws
 
-  '@openai/agents-openai@0.22.0(zod@4.6.5)':
+  '@openai/agents-openai@0.22.0(zod@4.6.6)':
     dependencies:
-      '@openai/agents-core': 0.22.0(zod@4.6.5)
-      openai: 7.45.1(zod@4.6.5)
-      zod: 4.6.5
+      '@openai/agents-core': 0.22.0(zod@4.6.6)
+      openai: 7.45.1(zod@4.6.6)
+      zod: 4.6.6
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
       - '@smithy/hash-node'
@@ -3484,10 +3484,10 @@ snapshots:
 
   '@temporalio/nexus-mcp@0.1.0':
     dependencies:
-      '@modelcontextprotocol/sdk': 1.32.2(zod@4.6.5)
+      '@modelcontextprotocol/sdk': 1.32.2(zod@4.6.6)
       '@temporalio/workflow': 1.24.0
       nexus-rpc: 0.0.3
-      zod: 4.6.5
+      zod: 4.6.6
     transitivePeerDependencies:
       - '@cfworker/json-schema'
       - supports-color
@@ -5195,9 +5195,9 @@ snapshots:
     dependencies:
       wrappy: 1.0.2
 
-  openai@7.45.1(zod@4.6.5):
+  openai@7.45.1(zod@4.6.6):
     optionalDependencies:
-      zod: 4.6.5
+      zod: 4.6.6
 
   optionator@0.9.4:
     dependencies:
@@ -5923,8 +5923,8 @@ snapshots:
 
   yocto-queue@1.2.2: {}
 
-  zod-to-json-schema@3.25.2(zod@4.6.5):
+  zod-to-json-schema@3.25.2(zod@4.6.6):
     dependencies:
-      zod: 4.6.5
+      zod: 4.6.6
 
-  zod@4.6.5: {}
+  zod@4.6.6: {}
