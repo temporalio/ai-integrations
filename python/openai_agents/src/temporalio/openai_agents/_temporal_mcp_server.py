@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from typing import Any, cast
 
@@ -21,7 +22,21 @@ from mcp.types import (
     Tool,
 )
 
+from temporalio import workflow
+from temporalio.exceptions import (
+    ApplicationError,
+    CancelledError,
+    NexusOperationError,
+)
 from temporalio.mcp import TemporalMCPClient
+from temporalio.mcp._nexus import _registration_key
+from temporalio.openai_agents._openai_runner import _track_tool_operation
+
+_NEXUS_TOOL_WAIT_PATCH = "temporalio.openai_agents.nexus-mcp-tool-wait"
+"""Patch ID that gates waiting for a stopped run's Nexus MCP tool calls.
+
+Runs that called a Nexus MCP tool before the patch replay without the wait.
+"""
 
 
 class _TemporalMCPServer(MCPServer):
@@ -51,7 +66,45 @@ class _TemporalMCPServer(MCPServer):
         run_context: RunContextWrapper[Any] | None = None,
         agent: AgentBase | None = None,
     ) -> list[Tool]:
+        # The Agents SDK sends a tool's _meta and the tool_meta_resolver result as
+        # request metadata on every call, and the Nexus route rejects request
+        # metadata. Fail at discovery, before the model can pick a tool that
+        # cannot be called. Check the resolver first, so the error does not
+        # depend on the list_tools operation.
+        if self.tool_meta_resolver is not None and self._uses_nexus():
+            raise ApplicationError(
+                f"Nexus MCP server {self.name!r} does not support tool_meta_resolver. "
+                "Nexus MCP clients do not support request metadata.",
+                type="MCPUnsupportedOption",
+                non_retryable=True,
+            )
         tools = (await self._client.list_tools()).tools
+        return self._check_nexus_tools(
+            await self._filter_tools(tools, run_context, agent)
+        )
+
+    def _check_nexus_tools(self, tools: list[Tool]) -> list[Tool]:
+        if not self._uses_nexus():
+            return tools
+        # The Agents SDK forwards an empty _meta too, so check for None.
+        names = [tool.name for tool in tools if tool.meta is not None]
+        if names:
+            raise ApplicationError(
+                f"Nexus MCP server {self.name!r} advertises _meta on tools "
+                f"{names}. The Agents SDK sends tool _meta with every call, and "
+                "Nexus MCP clients do not support request metadata. Remove _meta "
+                "from these tools or exclude them with tool_filter.",
+                type="MCPUnsupportedOption",
+                non_retryable=True,
+            )
+        return tools
+
+    async def _filter_tools(
+        self,
+        tools: list[Tool],
+        run_context: RunContextWrapper[Any] | None,
+        agent: AgentBase | None,
+    ) -> list[Tool]:
         if self._tool_filter is None:
             return tools
         if isinstance(self._tool_filter, dict):
@@ -101,9 +154,30 @@ class _TemporalMCPServer(MCPServer):
         arguments: dict[str, Any] | None,
         meta: dict[str, Any] | None = None,
     ) -> CallToolResult:
-        return await self._client.call_tool(
-            tool_name, arguments, meta=cast(RequestParamsMeta | None, meta)
+        request_meta = cast(RequestParamsMeta | None, meta)
+        if not self._uses_nexus() or not workflow.patched(_NEXUS_TOOL_WAIT_PATCH):
+            return await self._client.call_tool(tool_name, arguments, meta=request_meta)
+        # The Agents SDK cancels a stopped run's tool tasks without waiting.
+        # Tracking makes the runner wait for the Nexus operation, so it keeps its
+        # cancellation type, as with nexus_operation_as_tool.
+        with _track_tool_operation() as tracked:
+            try:
+                return await self._client.call_tool(
+                    tool_name, arguments, meta=request_meta
+                )
+            except NexusOperationError as e:
+                # The run stopped and the Agents SDK cancelled this call. End it
+                # as cancelled, so asyncio and the Agents SDK do not log its error.
+                if tracked.cancelled and isinstance(e.cause, CancelledError):
+                    raise asyncio.CancelledError() from e
+                raise
+
+    def _uses_nexus(self) -> bool:
+        """Return whether the worker registers this name as a NexusService."""
+        registration = workflow.extern_functions().get(
+            _registration_key(self._client.name)
         )
+        return registration is not None and registration() is not None
 
     async def list_prompts(self) -> ListPromptsResult:
         return await self._client.list_prompts()
