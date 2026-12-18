@@ -9,7 +9,7 @@ tool schemas and the cache keys in older histories.
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from pydantic_core.core_schema import WithDefaultSchema
 
 MESSAGE_IDS_PATCH = "deepagents.langchain-message-ids"
+SHARED_MESSAGE_IDS_PATCH = "deepagents.shared-message-ids"
 
 
 def _is_importing() -> bool:
@@ -61,6 +62,8 @@ class _MessageContext:
         self.in_activation = False
         self.legacy_langchain_core_1_9 = legacy_langchain_core_1_9
         self._use_generated_ids: bool | None = None
+        self._shared_ids_patched: bool | None = None
+        self.generated_ids: set[str] = set()
         self._random: Random | None = None
 
     def _can_use_workflow_state(self) -> bool:
@@ -84,13 +87,24 @@ class _MessageContext:
     def uses_core_1_9(self, *, decide: bool = True) -> bool:
         return self.uses_generated_ids(decide=decide) or self.legacy_langchain_core_1_9
 
+    def hides_host_ids(self) -> bool:
+        if self._shared_ids_patched is None and self._can_use_workflow_state():
+            self._shared_ids_patched = workflow.patched(SHARED_MESSAGE_IDS_PATCH)
+        # Before Workflow execution can check the patch, use the same absent ID
+        # as a message created during a sandbox import.
+        return self._shared_ids_patched is not False or not self.uses_core_1_9(
+            decide=False
+        )
+
     def new_id(self) -> str | None:
         # Imports, payload decoding, Queries and validators leave the stream alone.
         if not self._can_use_workflow_state() or not self.uses_core_1_9():
             return None
         if self._random is None:
             self._random = workflow.new_random(MESSAGE_IDS_PATCH)
-        return f"lc_{UUID(int=self._random.getrandbits(128), version=4)}"
+        message_id = f"lc_{UUID(int=self._random.getrandbits(128), version=4)}"
+        self.generated_ids.add(message_id)
+        return message_id
 
 
 _message_context: ContextVar[_MessageContext | None] = ContextVar(
@@ -130,7 +144,7 @@ def normalize_legacy_message_id(message: BaseMessage) -> BaseMessage:
     context = _message_context.get()
     if (
         context is not None
-        and message.id is not None
+        and object.__getattribute__(message, "id") is not None
         and "id" not in message.model_fields_set
         and not context.uses_core_1_9()
     ):
@@ -169,6 +183,8 @@ def _install_message_hooks() -> None:
             )
 
         ensure_id = cast(Callable[[str | None], str], original_ensure_id)
+        original_getattribute = message_class.__getattribute__
+        original_iter = message_class.__iter__
         original_eq = message_class.__eq__
         original_default_schema = GenerateJsonSchema.default_schema
 
@@ -178,6 +194,38 @@ def _install_message_hooks() -> None:
                 return ensure_id(value)
             return context.new_id()
 
+        def message_getattribute(message: BaseMessage, name: str) -> Any:
+            value = original_getattribute(message, name)
+            if name != "id" or (context := _message_context.get()) is None:
+                return value
+            if (
+                "id" not in message.model_fields_set
+                and type(message).model_fields["id"].default_factory is id_factory
+                and (
+                    value is None
+                    or (value.startswith("lc_") and value not in context.generated_ids)
+                )
+                and context.hides_host_ids()
+            ):
+                # Check the patch for both a cold import (None) and a warm one
+                # (a host-generated ID). Keep the shared instance untouched.
+                return None
+            return value
+
+        def message_iter(message: BaseMessage) -> Iterator[tuple[str, Any]]:
+            if _message_context.get() is None:
+                yield from original_iter(message)
+                return
+            # LangChain uses iteration to decide which fields to serialize.
+            for key, value in original_iter(message):
+                yield key, message.id if key == "id" else value
+
+        def without_hidden_id(message: BaseMessage) -> BaseMessage:
+            # Pydantic equality compares stored field values directly.
+            if original_getattribute(message, "id") is not None and message.id is None:
+                return message.model_copy(update={"id": None})
+            return message
+
         def message_eq(message: Any, other: object) -> Any:
             context = _message_context.get()
             if context is not None and not context.uses_core_1_9():
@@ -185,6 +233,9 @@ def _install_message_hooks() -> None:
                 if isinstance(other, message_class):
                     other = normalize_legacy_message_id(other)
                 return super(message_class, message).__eq__(other)
+            if context is not None and isinstance(other, message_class):
+                message = without_hidden_id(message)
+                other = without_hidden_id(other)
             return original_eq(message, other)
 
         def default_schema(
@@ -198,6 +249,8 @@ def _install_message_hooks() -> None:
             return result
 
         setattr(base, "ensure_id", message_id)
+        setattr(message_class, "__getattribute__", message_getattribute)
+        setattr(message_class, "__iter__", message_iter)
         setattr(message_class, "__eq__", message_eq)
         setattr(GenerateJsonSchema, "default_schema", default_schema)
         _install_tool_schema_hook()

@@ -34,6 +34,11 @@ initialization, Query or Update validator. Decoding a Workflow payload does not
 allocate an ID. If a model reply has no ID, the patched Workflow assigns a
 replay-safe `lc_<uuid>` before LangGraph adds it to the transcript. [LangChain Core 1.9.0 release notes](https://github.com/langchain-ai/langchain/releases/tag/langchain-core%3D%3D1.9.0)
 
+Under the `deepagents.shared-message-ids` patch, a shared prompt's automatic ID
+reads as `None` in Workflow code regardless of import order. Give shared messages
+explicit IDs when passing them to serializers that read stored fields directly,
+such as Pydantic's `model_dump()`.
+
 Replay histories that recorded `deepagents.langchain-message-ids` with a Worker
 or Replayer using a LangChain Core version with the compatible automatic ID
 factory. Use Worker Versioning to route those runs if Workers with older

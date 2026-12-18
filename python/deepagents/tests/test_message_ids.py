@@ -7,6 +7,7 @@ import uuid
 from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
+from importlib import import_module
 from typing import Any
 
 import pytest
@@ -151,18 +152,27 @@ async def test_unsandboxed_message_id_replays(env: WorkflowEnvironment) -> None:
 class LazyImportMessageIDs:
     @workflow.run
     async def run(self) -> None:
-        from tests.helpers.lazy_message_prompt import PROMPT
+        from tests.helpers.lazy_message_prompt import EXPLICIT_PROMPT, PROMPT
 
         assert PROMPT.content == "Module prompt"
+        if PROMPT.id is None:
+            await workflow.sleep(0.001)
+        assert EXPLICIT_PROMPT.id == "lc_explicit"
+        assert PROMPT == HumanMessage(content=PROMPT.content, id=None)
+        assert "id" not in _serde.dump_messages([PROMPT])[0]["kwargs"]
         await check_generated_id()
 
 
 @_requires_automatic_message_ids
-async def test_message_ids_replay_with_a_warm_passthrough_import(
-    env: WorkflowEnvironment, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("warm_worker", [False, True])
+async def test_message_ids_replay_across_passthrough_import_orders(
+    env: WorkflowEnvironment, monkeypatch: pytest.MonkeyPatch, warm_worker: bool
 ) -> None:
     module = "tests.helpers.lazy_message_prompt"
+    package = import_module("tests.helpers")
     monkeypatch.delitem(sys.modules, module, raising=False)
+    monkeypatch.delattr(package, "lazy_message_prompt", raising=False)
+    host_prompt = import_module(module).PROMPT if warm_worker else None
     plugin = DeepAgentsPlugin(passthrough_modules=[module])
     queue = f"lazy-message-{uuid.uuid4()}"
     async with Worker(
@@ -172,15 +182,23 @@ async def test_message_ids_replay_with_a_warm_passthrough_import(
         activities=[echo_id],
         plugins=[plugin],
     ):
-        assert module not in sys.modules
+        assert (module in sys.modules) == warm_worker
         handle = await env.client.start_workflow(
             LazyImportMessageIDs.run, id=queue, task_queue=queue
         )
         await handle.result()
     assert module in sys.modules
+    del sys.modules[module]
+    delattr(package, "lazy_message_prompt")
+    if not warm_worker:
+        host_prompt = import_module(module).PROMPT
+    assert host_prompt is not None
+    host_id = host_prompt.id
+    assert host_id is not None
     await Replayer(workflows=[LazyImportMessageIDs], plugins=[plugin]).replay_workflow(
         await handle.fetch_history()
     )
+    assert host_prompt.id == host_id
 
 
 @tool
