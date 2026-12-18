@@ -23,6 +23,14 @@ uv add "temporalio-deepagents"
 (or `pip install "temporalio-deepagents"`). Requires Python ≥ 3.11 (the same
 floor `deepagents` sets).
 
+The plugin requires `langchain-core` 1.9.x. Messages constructed in a new
+Workflow run without an `id` argument receive replay-safe `lc_<uuid>` IDs. The
+`deepagents.langchain-message-ids` patch preserves the earlier message defaults,
+equality and JSON schema for histories recorded before the patch. Messages with
+an explicit ID and messages restored from a checkpoint retain their IDs.
+Assign an explicit ID if you need one during a Workflow module import, Query
+or Update validator. [LangChain Core 1.9.0 release notes](https://github.com/langchain-ai/langchain/releases/tag/langchain-core%3D%3D1.9.0)
+
 ## Hello world
 
 ```python

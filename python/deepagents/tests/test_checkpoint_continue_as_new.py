@@ -15,9 +15,10 @@ from temporalio.client import Client, WorkflowFailureError, WorkflowHistory
 from temporalio.deepagents import (
     DeepAgentsPlugin,
     DeepAgentsWorkflowError,
+    TemporalModel,
     run_deep_agent,
 )
-from temporalio.deepagents.testing import mock_model_provider
+from temporalio.deepagents.testing import FakeModel, mock_model_provider
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
@@ -30,8 +31,14 @@ from langchain.agents.middleware import (
     TodoListMiddleware,
 )
 from langchain.agents.middleware.types import OmitFromInput
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import (  # pyright: ignore[reportMissingTypeStubs]
+    END,
+    START,
+    StateGraph,
+    add_messages,
+)
 from langgraph.types import Command
 from pydantic import BaseModel
 
@@ -233,6 +240,104 @@ async def test_completed_answer_returns_even_past_limit(
     )
     assert result["model_steps"] == result["started"] == result["finished"] == 1
     assert len(histories) == 1
+
+
+class MessageIdState(TypedDict):
+    messages: Annotated[list[BaseMessage], add_messages]
+    generated_ids: NotRequired[tuple[str, str]]
+    creation_run_id: NotRequired[str]
+    edited: NotRequired[bool]
+
+
+class EchoMessageIds(FakeModel):
+    async def ainvoke(self, input: Any, config: Any = None, **kwargs: Any) -> AIMessage:
+        return AIMessage(content=input[-1].content)
+
+
+async def _message_id_step(state: MessageIdState) -> dict[str, Any]:
+    if generated_ids := state.get("generated_ids"):
+        edit_id, remove_id = generated_ids
+        return {
+            "messages": [
+                HumanMessage(content="edited", id=edit_id),
+                RemoveMessage(id=remove_id),
+            ],
+            "edited": True,
+        }
+
+    workflow_random_state = workflow.random().getstate()
+    draft = HumanMessage(content="draft")
+    duplicate = HumanMessage(content="draft")
+    if workflow.random().getstate() != workflow_random_state:
+        raise DeepAgentsWorkflowError(
+            "Message IDs advanced the workflow random stream."
+        )
+    if (
+        not draft.id
+        or not duplicate.id
+        or draft.id == duplicate.id
+        or draft != duplicate
+    ):
+        raise DeepAgentsWorkflowError(
+            "Expected distinct automatic IDs and equal messages."
+        )
+    if "default" in HumanMessage.model_json_schema()["properties"]["id"]:
+        raise DeepAgentsWorkflowError("Expected the LangChain 1.9 message schema.")
+    # Replay gets the original Activity result and must regenerate the same IDs.
+    ids = f"{draft.id},{duplicate.id}"
+    reply = await TemporalModel(model="fake:echo").ainvoke([HumanMessage(content=ids)])
+    if reply.content != ids:
+        raise DeepAgentsWorkflowError("Message IDs changed during replay.")
+    return {
+        "messages": [draft, duplicate],
+        "generated_ids": (draft.id, duplicate.id),
+        "creation_run_id": workflow.info().run_id,
+    }
+
+
+@workflow.defn
+class MessageIdCheckpointWorkflow:
+    @workflow.run
+    async def run(self, input: dict, state_snapshot: dict | None = None) -> dict:
+        builder = StateGraph(MessageIdState)
+        builder.add_node("model", _message_id_step)
+        builder.add_edge(START, "model")
+        # The driver rolls over at the next model boundary.
+        builder.add_conditional_edges(
+            "model", lambda state: END if state.get("edited") else "model"
+        )
+        result = await run_deep_agent(
+            builder.compile(name="message-id-graph"),
+            input,
+            continue_as_new_after=1,
+            state_snapshot=state_snapshot,
+        )
+        return {
+            "messages": [[m.id, m.content] for m in result["messages"]],
+            "generated_ids": result["generated_ids"],
+            "creation_run_id": result["creation_run_id"],
+            "edit_run_id": workflow.info().run_id,
+        }
+
+
+async def test_generated_message_ids_replay_and_survive_checkpoint(
+    env: WorkflowEnvironment,
+) -> None:
+    result, histories = await _run(
+        env,
+        MessageIdCheckpointWorkflow,
+        {"messages": [{"role": "user", "content": "keep", "id": "caller-id"}]},
+        provider=lambda _: EchoMessageIds(responses=["unused"]),
+    )
+    assert len(histories) >= 2
+    assert result["creation_run_id"] != result["edit_run_id"]
+    edit_id, remove_id = result["generated_ids"]
+    assert all(
+        message_id.startswith("lc_") and uuid.UUID(message_id[3:]).version == 4
+        for message_id in (edit_id, remove_id)
+    )
+    assert result["messages"] == [["caller-id", "keep"], [edit_id, "edited"]]
+    assert HumanMessage(content="outside the workflow").id is not None
 
 
 @pytest.mark.parametrize("suggested", [False, True])

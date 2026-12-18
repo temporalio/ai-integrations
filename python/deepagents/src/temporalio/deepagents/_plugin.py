@@ -50,6 +50,7 @@ from temporalio import activity as activity_mod
 from temporalio.converter import DataConverter
 from temporalio.deepagents import _serde, _sync_calls, _tools
 from temporalio.deepagents._activity import DeepAgentActivities
+from temporalio.deepagents._message_ids import MessageWorkflowRunner
 from temporalio.deepagents.workflow import DeepAgentsWorkflowError
 from temporalio.plugin import SimplePlugin
 from temporalio.worker import WorkflowRunner
@@ -205,11 +206,11 @@ class DeepAgentsPlugin(SimplePlugin):
                 # A Worker and a Replayer both come through here before they run
                 # a Workflow, and only the sandbox needs these imported first.
                 _serde.import_optional_provider_modules()
-                return replace(
+                runner = replace(
                     runner,
                     restrictions=runner.restrictions.with_passthrough_modules(*modules),
                 )
-            return runner
+            return MessageWorkflowRunner(runner)
 
         return workflow_runner
 
@@ -224,8 +225,7 @@ class DeepAgentsPlugin(SimplePlugin):
         rewrites ``model=`` strings when running inside a workflow, so it is inert
         on plain clients / activity workers. Determinism itself
         rides on the same mechanism ``temporalio.langgraph`` uses — the loop is
-        in-workflow and every nondeterministic call is an activity — so no
-        speculative time/uuid shims are installed here.
+        in-workflow and nondeterministic calls run in activities.
 
         One shim *is* required: LangChain's ``create_agent`` factory wraps every
         model node with LangSmith's ``@traceable``, whose async path hops onto a
