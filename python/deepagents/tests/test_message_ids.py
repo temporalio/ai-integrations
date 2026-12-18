@@ -35,6 +35,7 @@ with workflow.unsafe.imports_passed_through():
     from langchain_core.language_models import BaseChatModel
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.tools import tool
+    from langgraph.graph import add_messages  # pyright: ignore[reportMissingTypeStubs]
 
 
 _requires_automatic_message_ids = pytest.mark.skipif(
@@ -161,6 +162,19 @@ class LazyImportMessageIDs:
         assert PROMPT == HumanMessage(content=PROMPT.content, id=None)
         assert "id" not in _serde.dump_messages([PROMPT])[0]["kwargs"]
         await check_generated_id()
+        # The same prompt can arrive on either side of the reducer. It should
+        # keep its graph ID when merged again without modifying the shared object.
+        merged = add_messages(PROMPT, EXPLICIT_PROMPT)
+        assert isinstance(merged, list) and len(merged) == 2
+        updated = add_messages(merged, PROMPT)
+        assert isinstance(updated, list) and len(updated) == 2
+        reduced_prompt = updated[0]
+        assert isinstance(reduced_prompt, HumanMessage)
+        assert PROMPT.id is None
+        recorded = await workflow.execute_activity(
+            echo_id, reduced_prompt.id, start_to_close_timeout=timedelta(seconds=5)
+        )
+        assert recorded is not None and recorded == reduced_prompt.id
 
 
 @_requires_automatic_message_ids
@@ -188,6 +202,10 @@ async def test_message_ids_replay_across_passthrough_import_orders(
         )
         await handle.result()
     assert module in sys.modules
+    history = await handle.fetch_history()
+    replayer = Replayer(workflows=[LazyImportMessageIDs], plugins=[plugin])
+    # Replay before clearing the import so a reducer mutation would carry over.
+    await replayer.replay_workflow(history)
     del sys.modules[module]
     delattr(package, "lazy_message_prompt")
     if not warm_worker:
@@ -195,9 +213,7 @@ async def test_message_ids_replay_across_passthrough_import_orders(
     assert host_prompt is not None
     host_id = host_prompt.id
     assert host_id is not None
-    await Replayer(workflows=[LazyImportMessageIDs], plugins=[plugin]).replay_workflow(
-        await handle.fetch_history()
-    )
+    await replayer.replay_workflow(history)
     assert host_prompt.id == host_id
 
 

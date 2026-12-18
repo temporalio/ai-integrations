@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
 MESSAGE_IDS_PATCH = "deepagents.langchain-message-ids"
 SHARED_MESSAGE_IDS_PATCH = "deepagents.shared-message-ids"
+SHARED_REDUCER_IDS_PATCH = "deepagents.shared-reducer-ids"
 
 
 def _is_importing() -> bool:
@@ -65,6 +66,8 @@ class _MessageContext:
         self._shared_ids_patched: bool | None = None
         self.generated_ids: set[str] = set()
         self._random: Random | None = None
+        self._reducer_random: Random | None = None
+        self._reducer_ids: dict[int, tuple[BaseMessage, str]] = {}
 
     def _can_use_workflow_state(self) -> bool:
         return (
@@ -105,6 +108,22 @@ class _MessageContext:
         message_id = f"lc_{UUID(int=self._random.getrandbits(128), version=4)}"
         self.generated_ids.add(message_id)
         return message_id
+
+    def copy_for_reducer(self, message: BaseMessage) -> BaseMessage:
+        if not self._can_use_workflow_state():
+            return message.model_copy(update={"id": None})
+        if not workflow.patched(SHARED_REDUCER_IDS_PATCH):
+            return message
+
+        # Keep the source alive so its identity can be reused for either side of
+        # a merge. Only the Workflow-local copy carries the assigned ID.
+        key = id(message)
+        if key not in self._reducer_ids:
+            if self._reducer_random is None:
+                self._reducer_random = workflow.new_random(SHARED_REDUCER_IDS_PATCH)
+            message_id = str(UUID(int=self._reducer_random.getrandbits(128), version=4))
+            self._reducer_ids[key] = (message, message_id)
+        return message.model_copy(update={"id": self._reducer_ids[key][1]})
 
 
 _message_context: ContextVar[_MessageContext | None] = ContextVar(
@@ -162,6 +181,9 @@ def _install_message_hooks() -> None:
 
         from langchain_core.messages import base
         from langchain_core.utils import utils
+        from langgraph.graph import (  # pyright: ignore[reportMissingTypeStubs]
+            message as graph_message,
+        )
         from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 
         message_class = base.BaseMessage
@@ -187,6 +209,7 @@ def _install_message_hooks() -> None:
         original_iter = message_class.__iter__
         original_eq = message_class.__eq__
         original_default_schema = GenerateJsonSchema.default_schema
+        original_chunk_to_message = graph_message.message_chunk_to_message
 
         def message_id(value: str | None) -> str | None:
             context = _message_context.get()
@@ -194,13 +217,18 @@ def _install_message_hooks() -> None:
                 return ensure_id(value)
             return context.new_id()
 
+        def has_implicit_id(message: BaseMessage) -> bool:
+            return (
+                "id" not in message.model_fields_set
+                and type(message).model_fields["id"].default_factory is id_factory
+            )
+
         def message_getattribute(message: BaseMessage, name: str) -> Any:
             value = original_getattribute(message, name)
             if name != "id" or (context := _message_context.get()) is None:
                 return value
             if (
-                "id" not in message.model_fields_set
-                and type(message).model_fields["id"].default_factory is id_factory
+                has_implicit_id(message)
                 and (
                     value is None
                     or (value.startswith("lc_") and value not in context.generated_ids)
@@ -211,6 +239,12 @@ def _install_message_hooks() -> None:
                 # (a host-generated ID). Keep the shared instance untouched.
                 return None
             return value
+
+        def reducer_chunk_to_message(message: BaseMessage) -> BaseMessage:
+            context = _message_context.get()
+            if context is not None and has_implicit_id(message) and message.id is None:
+                message = context.copy_for_reducer(message)
+            return original_chunk_to_message(message)
 
         def message_iter(message: BaseMessage) -> Iterator[tuple[str, Any]]:
             if _message_context.get() is None:
@@ -253,6 +287,9 @@ def _install_message_hooks() -> None:
         setattr(message_class, "__iter__", message_iter)
         setattr(message_class, "__eq__", message_eq)
         setattr(GenerateJsonSchema, "default_schema", default_schema)
+        # LangGraph calls this helper before assigning missing IDs in place.
+        # Rebind it here so already-imported reducers use it as well.
+        setattr(graph_message, "message_chunk_to_message", reducer_chunk_to_message)
         _install_tool_schema_hook()
         _installed = True
 
