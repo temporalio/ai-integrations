@@ -400,6 +400,42 @@ async def test_a_worker_run_returns_once_the_plugin_stopped_claude_code(
     assert asyncio.all_tasks() - tasks_before == set()
 
 
+@pytest.mark.usefixtures("fast_timeouts")
+async def test_claude_code_failing_on_its_own_after_a_crash_fails_the_workflow(
+    harness: Harness,
+) -> None:
+    """Claude Code's own exit code (here 1, as when a session can't be resumed) isn't retried; a crash is."""
+    pids = harness.root / "cli.pids"
+    harness.set_cli(
+        f'[ "$(wc -l < "{pids}")" -gt 1 ] && '
+        "{ echo 'No conversation found' >&2; exit 1; }\n"
+        f'exec "{CLAUDE}" "$@"'
+    )
+    reached, release = threading.Event(), threading.Event()
+
+    def answer_after_the_crash(_: dict[str, Any]) -> str:
+        reached.set()
+        release.wait(30)
+        return "Hi."
+
+    async def crash_during_the_call() -> None:
+        await until(reached.is_set)
+        harness.kill_processes()
+        release.set()
+
+    crash = asyncio.create_task(crash_during_the_call())
+    with pytest.raises(WorkflowFailureError) as raised:
+        await harness.run({"hello": answer_after_the_crash}, ["hello"], recover=True)
+    await crash
+
+    error = raised.value.cause
+    assert isinstance(error, ActivityError)
+    assert isinstance(error.cause, ApplicationError)
+    assert "exit code: 1" in error.cause.message
+    # The crashed CLI and the one that failed on its own, not one per retry.
+    assert len(harness.cli_pids()) == 2
+
+
 async def test_a_cli_that_cannot_run_fails_the_workflow(harness: Harness) -> None:
     harness.set_cli("echo bad flag >&2; exit 2")
 
