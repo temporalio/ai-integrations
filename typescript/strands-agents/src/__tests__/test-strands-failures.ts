@@ -144,3 +144,63 @@ test('a model activity that fails for good fails the run', async (t) => {
     t.deepEqual(err?.cause?.cause instanceof ApplicationFailure && err.cause.cause.type, 'ProviderError');
   });
 });
+
+/** A stub model that throws `error` on its first `failures` calls, as a provider client would. */
+class FailingModel extends StubModel {
+  calls = 0;
+  constructor(
+    private readonly error: () => Error,
+    private readonly failures: number,
+    turns: ModelStreamEvent[][]
+  ) {
+    super(turns);
+  }
+
+  override async *stream(messages: Message[], options?: StreamOptions): AsyncIterable<ModelStreamEvent> {
+    this.calls++;
+    if (this.calls <= this.failures) throw this.error();
+    yield* super.stream(messages, options);
+  }
+}
+
+/** An error shaped like an AWS SDK v3 service exception, which Strands' `BedrockModel` re-throws as it is. */
+function awsError(name: string, status: number): Error {
+  return Object.assign(new Error(`${name} from the provider`), {
+    name,
+    $fault: 'client',
+    $metadata: { httpStatusCode: status },
+  });
+}
+
+for (const [label, error] of [
+  ['a Bedrock 403', () => awsError('AccessDeniedException', 403)],
+  ['an OpenAI-style 401', () => Object.assign(new Error('bad key'), { name: 'AuthenticationError', status: 401 })],
+] as const) {
+  test(`${label} from the model fails the run as non-retryable`, async (t) => {
+    const { createWorker, startWorkflow } = helpers(t);
+    const model = new FailingModel(error, Infinity, []);
+    const worker = await createWorker({ plugins: [new StrandsPlugin({ models: { test: () => model } })] });
+    await worker.runUntil(async () => {
+      // Before, the activity was retried until the run timed out.
+      const handle = await startWorkflow(helloAgent, { args: ['hello'], workflowExecutionTimeout: '20 seconds' });
+      const err = await t.throwsAsync(handle.result(), { instanceOf: WorkflowFailedError });
+      t.true(err?.cause instanceof ActivityFailure);
+      const failure = err?.cause?.cause;
+      t.true(failure instanceof ApplicationFailure);
+      t.is((failure as ApplicationFailure).type, error().name);
+      t.true((failure as ApplicationFailure).nonRetryable);
+      t.is(model.calls, 1);
+    });
+  });
+}
+
+test('a retryable provider status from the model is retried', async (t) => {
+  const { createWorker, startWorkflow } = helpers(t);
+  const model = new FailingModel(() => awsError('ServiceUnavailableException', 503), 1, [textTurn('hi')]);
+  const worker = await createWorker({ plugins: [new StrandsPlugin({ models: { test: () => model } })] });
+  await worker.runUntil(async () => {
+    const handle = await startWorkflow(helloAgent, { args: ['hello'], workflowExecutionTimeout: '30 seconds' });
+    await handle.result();
+    t.is(model.calls, 2);
+  });
+});
