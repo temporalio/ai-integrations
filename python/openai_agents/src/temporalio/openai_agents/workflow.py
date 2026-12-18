@@ -1,6 +1,7 @@
 """Workflow-specific primitives for working with the OpenAI Agents SDK in a workflow context"""
 
 import asyncio
+import collections.abc
 import dataclasses
 import functools
 import inspect
@@ -18,10 +19,14 @@ if sys.version_info >= (3, 14):
     import annotationlib  # type: ignore[reportUnreachable]
 
 import nexusrpc
+import typing_extensions
 from agents import (
     ModelBehaviorError,
     RunContextWrapper,
     Tool,
+    ToolOutputFileContent,
+    ToolOutputImage,
+    ToolOutputText,
     _debug,
     default_tool_error_function,
 )
@@ -118,6 +123,221 @@ async def _tool_argument_error(
     if inspect.isawaitable(result):
         result = await result
     return result
+
+
+# Workflows that started before tools sent structured outputs got every activity and
+# Nexus tool result as a string, and may have branched on that.
+_STRUCTURED_TOOL_OUTPUT_PATCH = "openai-agents-structured-tool-output"
+
+_TOOL_OUTPUT_MODELS = (ToolOutputText, ToolOutputImage, ToolOutputFileContent)
+
+# A ``type`` statement (Python 3.12+) and typing_extensions.TypeAliasType (4.6+) make
+# aliases of different classes.
+_TYPE_ALIAS_TYPES: tuple[Any, ...] = tuple(
+    alias_type
+    for alias_type in (
+        getattr(typing, "TypeAliasType", None),
+        getattr(typing_extensions, "TypeAliasType", None),
+    )
+    if alias_type is not None
+)
+
+
+# Far more steps than any real return type takes to resolve. An alias that names itself,
+# through a union or its own type arguments, would otherwise be followed forever.
+_MAX_TYPE_STEPS = 100
+
+
+def _alias_value(annotation: Any) -> Any:
+    """Return the type an alias names, with a generic alias's type arguments put in.
+
+    Raises:
+        Exception: If the alias's value can't be evaluated or doesn't take the arguments.
+    """
+    if isinstance(annotation, _TYPE_ALIAS_TYPES):
+        return annotation.__value__
+    # A generic alias given its arguments, such as Batch[ToolOutputImage].
+    alias = typing.get_origin(annotation)
+    value = alias.__value__
+    params = alias.__type_params__
+    args = typing.get_args(annotation)
+    if len(args) != len(params):
+        raise TypeError(f"{annotation} doesn't give one argument per type parameter")
+    if any(value is param for param in params):
+        return args[params.index(value)]
+    # The value lists its parameters in the order they appear in it, which need not be
+    # the alias's order, so each gets the argument the alias was given for it.
+    parameters = getattr(value, "__parameters__", ())
+    if not parameters:
+        return value
+    return value[tuple(args[params.index(param)] for param in parameters)]
+
+
+def _unwrap(annotation: Any) -> Any:
+    """Return the type ``annotation`` names, under any ``Annotated`` and type aliases.
+
+    An alias that can't be resolved, or that names itself, is returned as it is, and
+    names no tool output.
+    """
+    for _ in range(_MAX_TYPE_STEPS):
+        origin = typing.get_origin(annotation)
+        if origin is typing.Annotated:
+            annotation = typing.get_args(annotation)[0]
+        elif isinstance(annotation, _TYPE_ALIAS_TYPES) or isinstance(
+            origin, _TYPE_ALIAS_TYPES
+        ):
+            try:
+                annotation = _alias_value(annotation)
+            except Exception:  # An alias that names nothing names no tool output.
+                break
+        else:
+            break
+    return annotation
+
+
+def _union_members(annotation: Any) -> tuple[Any, ...] | None:
+    """Return the types a union declares, with aliases and nested unions resolved.
+
+    Returns None if that takes more than ``_MAX_TYPE_STEPS`` steps, as it would
+    forever for an alias that names a union it is a member of.
+    """
+    members: list[Any] = []
+    pending = [annotation]
+    for _ in range(_MAX_TYPE_STEPS):
+        if not pending:
+            break
+        member = _unwrap(pending.pop())
+        origin = typing.get_origin(member)
+        if origin is typing.Union or origin is types.UnionType:  # pyright: ignore[reportDeprecated]
+            pending.extend(reversed(typing.get_args(member)))
+        else:
+            members.append(member)
+    return None if pending else tuple(members)
+
+
+def _tool_output_models(annotation: Any) -> tuple[type[BaseModel], ...]:
+    """Return the text, image and file output models ``annotation`` declares.
+
+    Returns no models unless ``annotation`` is one of these models (or a subclass), or
+    a union of only such models.
+    """
+    members = _union_members(annotation)
+    if not members or not all(
+        isinstance(member, type) and issubclass(member, _TOOL_OUTPUT_MODELS)
+        for member in members
+    ):
+        return ()
+    # Only classes are left, which can be hashed; Annotated metadata may not be.
+    return tuple(dict.fromkeys(members))
+
+
+def _item_annotations(annotation: Any, count: int) -> list[Any] | None:
+    """Return the declared type of each item of a list or tuple result of ``count`` items."""
+    annotation = _unwrap(annotation)
+    origin = typing.get_origin(annotation)
+    args = typing.get_args(annotation)
+    if origin is tuple and args and args[-1] is not Ellipsis:
+        return list(args) if len(args) == count else None
+    if origin in (list, tuple, collections.abc.Sequence) and args:
+        return [args[0]] * count
+    return None
+
+
+def _declares_tool_output(annotation: Any) -> bool:
+    """Return whether ``annotation`` is a text, image or file output, or a list or tuple of them."""
+    if _tool_output_models(annotation):
+        return True
+    annotation = _unwrap(annotation)
+    args = [arg for arg in typing.get_args(annotation) if arg is not Ellipsis]
+    return (
+        typing.get_origin(annotation) in (list, tuple, collections.abc.Sequence)
+        and bool(args)
+        and all(_tool_output_models(arg) for arg in args)
+    )
+
+
+def _as_tool_output(value: Any, annotation: Any) -> BaseModel | None:
+    """Return ``value`` as the one declared text, image or file output it fits, or None.
+
+    A Nexus result was decoded with its declared type; if that is a single model, the
+    decoded model is sent as it is. An activity result was decoded without its declared
+    type, so a model arrives as the dict of the fields that were set. Only the Agents
+    SDK's own models are rebuilt from those fields, because they are plain data. A
+    subclass's validators, default factories or aliases would run again in the workflow
+    and need not give back what the activity returned, so its value is not taken as a
+    model. A model fits only if it has every field the value records, so an image's
+    ``detail`` or a file's ``filename`` tells the two apart. A file and an image that
+    only have a ``file_id`` fit both models; such a value is not taken as either.
+    """
+    models = _tool_output_models(annotation)
+    if not models:
+        return None
+    if len(models) == 1 and isinstance(value, models[0]):
+        return value
+    if not all(model in _TOOL_OUTPUT_MODELS for model in models):
+        return None
+    fields = (
+        value.model_dump(exclude_unset=True) if isinstance(value, BaseModel) else value
+    )
+    if not isinstance(fields, dict):
+        return None
+    fits = []
+    for model in models:
+        # Validation ignores fields the model doesn't have, so check them first.
+        if not fields.keys() <= model.model_fields.keys():
+            continue
+        try:
+            fits.append(model.model_validate(fields))
+        except ValidationError:  # Fields that don't make the model keep the string.
+            pass
+    return fits[0] if len(fits) == 1 else None
+
+
+def _structured_tool_output(result: Any, annotation: Any) -> Any | None:
+    """Return ``result`` as text, image or file outputs if its declared type says so.
+
+    A result whose declared type is one of these models, or a list or tuple of them,
+    is returned as that model or list of models. Any other result returns None.
+    """
+    if isinstance(result, (list, tuple)):
+        item_annotations = _item_annotations(annotation, len(result))
+        if not result or item_annotations is None:
+            return None
+        items = [
+            _as_tool_output(item, item_annotation)
+            for item, item_annotation in zip(result, item_annotations)
+        ]
+        return items if all(item is not None for item in items) else None
+    return _as_tool_output(result, annotation)
+
+
+def _tool_output(result: Any, annotation: Any) -> Any:
+    """Return an activity or Nexus operation result as the tool's output.
+
+    If the activity's or operation's declared return type is a text, image or file
+    output (``ToolOutputText``, ``ToolOutputImage``, ``ToolOutputFileContent``), or a
+    list or tuple of them, the result goes to the Agents SDK as such, so the model
+    receives it as it would from a ``function_tool``. Any other result, including one
+    that would have to be rebuilt as a subclass of these models, and every result of a
+    run that started before this behavior, is sent as its string form.
+
+    Raises:
+        ToolSerializationError: If the result is sent as a string and ``str()`` fails.
+    """
+    # Check the patch before rebuilding any model, so runs that started before this
+    # behavior never run a model's validators.
+    if _declares_tool_output(annotation) and temporal_workflow.patched(
+        _STRUCTURED_TOOL_OUTPUT_PATCH
+    ):
+        structured = _structured_tool_output(result, annotation)
+        if structured is not None:
+            return structured
+    try:
+        return str(result)
+    except Exception as e:
+        raise ToolSerializationError(
+            "You must return a string representation of the tool output, or something we can call str() on"
+        ) from e
 
 
 def _call_function(method: Any) -> Callable | None:
@@ -422,12 +642,7 @@ def activity_as_tool(
             summary=summary or schema.description,
             priority=priority,
         )
-        try:
-            return str(result)
-        except Exception as e:
-            raise ToolSerializationError(
-                "You must return a string representation of the tool output, or something we can call str() on"
-            ) from e
+        return _tool_output(result, ret.ret_type)
 
     return FunctionTool(
         name=schema.name,
@@ -538,12 +753,7 @@ def nexus_operation_as_tool(
                 if tracked.cancelled and isinstance(e.cause, CancelledError):
                     raise asyncio.CancelledError() from e
                 raise
-        try:
-            return str(result)
-        except Exception as e:
-            raise ToolSerializationError(
-                "You must return a string representation of the tool output, or something we can call str() on"
-            ) from e
+        return _tool_output(result, operation.output_type)
 
     return FunctionTool(
         name=schema.name,
@@ -779,7 +989,9 @@ class ToolSerializationError(TemporalError):
 
     This exception is raised when a tool (created from an activity or Nexus operation)
     returns a value that cannot be properly serialized for use by the OpenAI agent.
-    All tool outputs must be convertible to strings for the agent to process them.
+    A tool output whose declared type is not a text, image or file output
+    (``ToolOutputText``, ``ToolOutputImage``, ``ToolOutputFileContent``), or a list or
+    tuple of them, must be convertible to a string for the agent to process it.
 
     The error typically occurs when:
     - A tool returns a complex object that doesn't have a meaningful string representation
