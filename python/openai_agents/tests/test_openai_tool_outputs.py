@@ -15,7 +15,7 @@ import sys
 import uuid
 from datetime import timedelta
 from types import SimpleNamespace
-from typing import Any, NamedTuple
+from typing import Annotated, Any, NamedTuple, TypeVar
 
 import nexusrpc
 import pytest
@@ -195,6 +195,16 @@ async def aliased_captions() -> list[ToolOutputText | Chart]:
     return [ToolOutputText(text="Sales"), ToolOutputImage(image_url=IMAGE_URL)]
 
 
+T = TypeVar("T")
+# `type Batch[T] = list[T]`, spelled so it also runs on Python 3.11.
+Batch = TypeAliasType("Batch", list[T], type_params=(T,))
+
+
+@activity.defn
+async def batched_charts() -> Batch[ToolOutputImage]:
+    return [ToolOutputImage(image_url=IMAGE_URL)]
+
+
 @activity.defn
 async def chart_dict() -> dict[str, str]:
     return {"type": "image", "image_url": IMAGE_URL}
@@ -237,6 +247,7 @@ ACTIVITIES = {
     "named_file": named_file,
     "aliased_chart": aliased_chart,
     "aliased_captions": aliased_captions,
+    "batched_charts": batched_charts,
     "signed_text": signed_text,
     "escaped_text": escaped_text,
     "stamped_text": stamped_text,
@@ -257,6 +268,7 @@ class ChartService:
     raw: nexusrpc.Operation[str, RawValue]
     aliased: nexusrpc.Operation[str, AliasedChart]
     captioned: nexusrpc.Operation[str, CaptionedImage | ToolOutputText]
+    annotated: nexusrpc.Operation[str, list[Annotated[ToolOutputImage, {}]]]
 
 
 @nexusrpc.handler.service_handler(service=ChartService)
@@ -308,6 +320,16 @@ class ChartServiceHandler:
         input: str,  # type: ignore[reportUnusedParameter]
     ) -> CaptionedImage | ToolOutputText:
         return CaptionedImage(url=IMAGE_URL, caption="Sales")
+
+    # No return annotation: nexusrpc compares the handler's return type, read without
+    # its Annotated metadata, to the service's, so it takes the service's type instead.
+    @nexusrpc.handler.sync_operation
+    async def annotated(
+        self,
+        ctx: nexusrpc.handler.StartOperationContext,  # type: ignore[reportUnusedParameter]
+        input: str,  # type: ignore[reportUnusedParameter]
+    ):
+        return [ToolOutputImage(image_url=IMAGE_URL)]
 
 
 @workflow.defn
@@ -404,6 +426,7 @@ def _model(tool_name: str, arguments: str = "{}") -> TestModel:
         # A type alias is read as the type it names.
         ("aliased_chart", [IMAGE_ITEM]),
         ("aliased_captions", [TEXT_ITEM, IMAGE_ITEM]),
+        ("batched_charts", [IMAGE_ITEM]),
         # A subclass is sent as its string, as before: rebuilding it in the workflow
         # would run its defaults and validators again instead of using what the
         # activity returned.
@@ -485,6 +508,8 @@ async def test_activity_tool_with_default_payload_converter(client: Client):
         # A union with a subclass would have to be checked by rebuilding, so it is
         # sent as the string main sent.
         ("captioned", str(CaptionedImage(url=IMAGE_URL, caption="Sales"))),
+        # Metadata that can't be hashed doesn't stop an Annotated type being read.
+        ("annotated", [IMAGE_ITEM]),
     ],
 )
 async def test_nexus_tool_output(
@@ -568,3 +593,62 @@ def test_alias_of_undefined_name_keeps_the_string(monkeypatch: pytest.MonkeyPatc
         {"image_url": IMAGE_URL}, namespace["Chart"]
     )
     assert output == str({"image_url": IMAGE_URL})
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="type statements need Python 3.12"
+)
+@pytest.mark.parametrize(
+    "statement,annotation,result,expected",
+    [
+        # A generic alias is read with its type arguments in place of its parameters.
+        (
+            "type Batch[T] = list[T]",
+            "Batch[ToolOutputImage]",
+            [{"image_url": IMAGE_URL}],
+            [ToolOutputImage(image_url=IMAGE_URL)],
+        ),
+        (
+            "type Swap[A, B] = tuple[B, A]",
+            "Swap[ToolOutputImage, ToolOutputText]",
+            [{"text": "Sales"}, {"image_url": IMAGE_URL}],
+            [ToolOutputText(text="Sales"), ToolOutputImage(image_url=IMAGE_URL)],
+        ),
+        # An alias that names itself through a union sends the string.
+        ("type Value = int | Value", "Value", 5, "5"),
+        (
+            "type Same[T] = T | Same[T]",
+            "Same[ToolOutputImage]",
+            {"image_url": IMAGE_URL},
+            str({"image_url": IMAGE_URL}),
+        ),
+        (
+            "type Nested[T] = T | Nested[list[T]]",
+            "Nested[ToolOutputImage]",
+            {"image_url": IMAGE_URL},
+            str({"image_url": IMAGE_URL}),
+        ),
+    ],
+)
+def test_type_statement_annotations(
+    monkeypatch: pytest.MonkeyPatch,
+    statement: str,
+    annotation: str,
+    result: Any,
+    expected: Any,
+):
+    """A return type written with ``type`` statements is read as the type it names."""
+    monkeypatch.setattr(
+        openai_agents.workflow,
+        "temporal_workflow",
+        SimpleNamespace(patched=lambda _: True),
+    )
+    namespace: dict[str, Any] = {
+        "ToolOutputImage": ToolOutputImage,
+        "ToolOutputText": ToolOutputText,
+    }
+    exec(statement, namespace)
+    output = openai_agents.workflow._tool_output(  # type: ignore[reportPrivateUsage]
+        result, eval(annotation, namespace)
+    )
+    assert output == expected

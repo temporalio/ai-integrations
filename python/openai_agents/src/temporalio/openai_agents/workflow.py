@@ -143,32 +143,76 @@ _TYPE_ALIAS_TYPES: tuple[Any, ...] = tuple(
 )
 
 
+# Far more steps than any real return type takes to resolve. An alias that names itself,
+# through a union or its own type arguments, would otherwise be followed forever.
+_MAX_TYPE_STEPS = 100
+
+
+def _alias_value(annotation: Any) -> Any:
+    """Return the type an alias names, with a generic alias's type arguments put in.
+
+    Raises:
+        Exception: If the alias's value can't be evaluated or doesn't take the arguments.
+    """
+    if isinstance(annotation, _TYPE_ALIAS_TYPES):
+        return annotation.__value__
+    # A generic alias given its arguments, such as Batch[ToolOutputImage].
+    alias = typing.get_origin(annotation)
+    value = alias.__value__
+    params = alias.__type_params__
+    args = typing.get_args(annotation)
+    if len(args) != len(params):
+        raise TypeError(f"{annotation} doesn't give one argument per type parameter")
+    if any(value is param for param in params):
+        return args[params.index(value)]
+    # The value lists its parameters in the order they appear in it, which need not be
+    # the alias's order, so each gets the argument the alias was given for it.
+    parameters = getattr(value, "__parameters__", ())
+    if not parameters:
+        return value
+    return value[tuple(args[params.index(param)] for param in parameters)]
+
+
 def _unwrap(annotation: Any) -> Any:
-    """Return the type ``annotation`` names, under any ``Annotated`` and type aliases."""
-    seen: list[Any] = []
-    while not any(annotation is earlier for earlier in seen):
-        seen.append(annotation)
-        if isinstance(annotation, _TYPE_ALIAS_TYPES):
+    """Return the type ``annotation`` names, under any ``Annotated`` and type aliases.
+
+    An alias that can't be resolved, or that names itself, is returned as it is, and
+    names no tool output.
+    """
+    for _ in range(_MAX_TYPE_STEPS):
+        origin = typing.get_origin(annotation)
+        if origin is typing.Annotated:
+            annotation = typing.get_args(annotation)[0]
+        elif isinstance(annotation, _TYPE_ALIAS_TYPES) or isinstance(
+            origin, _TYPE_ALIAS_TYPES
+        ):
             try:
-                annotation = annotation.__value__
+                annotation = _alias_value(annotation)
             except Exception:  # An alias that names nothing names no tool output.
                 break
-        elif typing.get_origin(annotation) is typing.Annotated:
-            annotation = typing.get_args(annotation)[0]
+        else:
+            break
     return annotation
 
 
-def _union_members(annotation: Any) -> tuple[Any, ...]:
-    """Return the types a union declares, with aliases and nested unions resolved."""
-    annotation = _unwrap(annotation)
-    origin = typing.get_origin(annotation)
-    if origin is typing.Union or origin is types.UnionType:  # pyright: ignore[reportDeprecated]
-        return tuple(
-            member
-            for arg in typing.get_args(annotation)
-            for member in _union_members(arg)
-        )
-    return (annotation,)
+def _union_members(annotation: Any) -> tuple[Any, ...] | None:
+    """Return the types a union declares, with aliases and nested unions resolved.
+
+    Returns None if that takes more than ``_MAX_TYPE_STEPS`` steps, as it would
+    forever for an alias that names a union it is a member of.
+    """
+    members: list[Any] = []
+    pending = [annotation]
+    for _ in range(_MAX_TYPE_STEPS):
+        if not pending:
+            break
+        member = _unwrap(pending.pop())
+        origin = typing.get_origin(member)
+        if origin is typing.Union or origin is types.UnionType:  # pyright: ignore[reportDeprecated]
+            pending.extend(reversed(typing.get_args(member)))
+        else:
+            members.append(member)
+    return None if pending else tuple(members)
 
 
 def _tool_output_models(annotation: Any) -> tuple[type[BaseModel], ...]:
@@ -177,13 +221,14 @@ def _tool_output_models(annotation: Any) -> tuple[type[BaseModel], ...]:
     Returns no models unless ``annotation`` is one of these models (or a subclass), or
     a union of only such models.
     """
-    members = tuple(dict.fromkeys(_union_members(annotation)))
-    if all(
+    members = _union_members(annotation)
+    if not members or not all(
         isinstance(member, type) and issubclass(member, _TOOL_OUTPUT_MODELS)
         for member in members
     ):
-        return members
-    return ()
+        return ()
+    # Only classes are left, which can be hashed; Annotated metadata may not be.
+    return tuple(dict.fromkeys(members))
 
 
 def _item_annotations(annotation: Any, count: int) -> list[Any] | None:
