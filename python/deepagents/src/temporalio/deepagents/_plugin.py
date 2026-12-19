@@ -50,9 +50,10 @@ from temporalio import activity as activity_mod
 from temporalio.converter import DataConverter
 from temporalio.deepagents import _serde, _sync_calls, _tools
 from temporalio.deepagents._activity import DeepAgentActivities
+from temporalio.deepagents._message_ids import message_workflow_runner
 from temporalio.deepagents.workflow import DeepAgentsWorkflowError
 from temporalio.plugin import SimplePlugin
-from temporalio.worker import WorkflowRunner
+from temporalio.worker import ReplayerConfig, WorkflowRunner
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
 if TYPE_CHECKING:
@@ -205,11 +206,11 @@ class DeepAgentsPlugin(SimplePlugin):
                 # A Worker and a Replayer both come through here before they run
                 # a Workflow, and only the sandbox needs these imported first.
                 _serde.import_optional_provider_modules()
-                return replace(
+                runner = replace(
                     runner,
                     restrictions=runner.restrictions.with_passthrough_modules(*modules),
                 )
-            return runner
+            return message_workflow_runner(runner)
 
         return workflow_runner
 
@@ -224,8 +225,7 @@ class DeepAgentsPlugin(SimplePlugin):
         rewrites ``model=`` strings when running inside a workflow, so it is inert
         on plain clients / activity workers. Determinism itself
         rides on the same mechanism ``temporalio.langgraph`` uses — the loop is
-        in-workflow and every nondeterministic call is an activity — so no
-        speculative time/uuid shims are installed here.
+        in-workflow and nondeterministic calls run in activities.
 
         One shim *is* required: LangChain's ``create_agent`` factory wraps every
         model node with LangSmith's ``@traceable``, whose async path hops onto a
@@ -284,11 +284,20 @@ class DeepAgentsPlugin(SimplePlugin):
             # ``activities`` setting may append to the list it gets.
             config["activities"] = list(before)
         config = super().configure_worker(config)
+        if runner := config.get("unsandboxed_workflow_runner"):
+            config["unsandboxed_workflow_runner"] = message_workflow_runner(runner)
         if client_instance is not None:
             # A list: an ``activities`` callable may return a one-shot iterable.
             config["activities"] = self._without_repeats(
                 before, list(config.get("activities") or []), client_instance
             )
+        return config
+
+    def configure_replayer(self, config: ReplayerConfig) -> ReplayerConfig:
+        """Configure both runner slots for replay."""
+        config = super().configure_replayer(config)
+        if runner := config.get("unsandboxed_workflow_runner"):
+            config["unsandboxed_workflow_runner"] = message_workflow_runner(runner)
         return config
 
     def _client_instance(self, config: Any) -> DeepAgentsPlugin | None:
@@ -328,7 +337,7 @@ class DeepAgentsPlugin(SimplePlugin):
         )
 
     def _differences(self, other: DeepAgentsPlugin) -> list[str]:
-        """The inputs of ``other``'s activities that differ from this instance's.
+        """Configuration that must match across the Client and Worker plugins.
 
         ``model_provider`` and each backend factory must be the same object;
         ``callbacks`` and ``streaming_batch_interval`` must be equal.
