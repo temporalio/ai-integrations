@@ -32,8 +32,7 @@ from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 from tests.helpers.deepagents import count_scheduled_activities
 
 with workflow.unsafe.imports_passed_through():
-    from langchain_core.language_models import BaseChatModel
-    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.messages import AIMessage, HumanMessage, base
     from langchain_core.tools import tool
     from langgraph.graph import add_messages  # pyright: ignore[reportMissingTypeStubs]
 
@@ -384,39 +383,6 @@ async def test_legacy_model_reply_ids(
 
 
 @_requires_automatic_message_ids
-async def test_unmarked_core_1_9_replay_rewrites_automatic_reply_ids(
-    env: WorkflowEnvironment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    queue = f"core-1-9-reply-{uuid.uuid4()}"
-    plugin = DeepAgentsPlugin(
-        legacy_langchain_core_1_9=True,
-        model_provider=lambda _: RecordedReplyModel(
-            responses=["unused"], reply_id=f"lc_{uuid.uuid4()}"
-        ),
-    )
-    with monkeypatch.context() as patch:
-        # Record with the native LangChain generation path used by old Workers.
-        patch.setattr(
-            TemporalModel, "_agenerate_with_cache", BaseChatModel._agenerate_with_cache
-        )
-        async with Worker(
-            env.client,
-            task_queue=queue,
-            workflows=[RecordedReplyID],
-            activities=[echo_id],
-            plugins=[plugin],
-            patch_activation_callback=lambda patch: patch.patch_id != MESSAGE_IDS_PATCH,
-        ):
-            handle = await env.client.start_workflow(
-                RecordedReplyID.run, id=queue, task_queue=queue
-            )
-            assert await handle.result() == f"lc_run--{uuid.UUID(int=42)}-0"
-    await Replayer(workflows=[RecordedReplyID], plugins=[plugin]).replay_workflow(
-        await handle.fetch_history()
-    )
-
-
-@_requires_automatic_message_ids
 @pytest.mark.parametrize("recorded_id", ["lc_recorded", None])
 async def test_patched_model_reply_ids_replay(
     env: WorkflowEnvironment, recorded_id: str | None
@@ -443,47 +409,42 @@ async def test_patched_model_reply_ids_replay(
             assert uuid.UUID(result[3:]).version == 4
         else:
             assert result == recorded_id
-    await Replayer(
-        workflows=[RecordedReplyID],
-        plugins=[DeepAgentsPlugin(legacy_langchain_core_1_9=True)],
-    ).replay_workflow(await handle.fetch_history())
+    await Replayer(workflows=[RecordedReplyID], plugins=[plugin]).replay_workflow(
+        await handle.fetch_history()
+    )
 
 
 @workflow.defn
-class Core19MessageEquality:
+class ImportTimePromptID:
     @workflow.run
-    async def run(self, ids: list[str]) -> str | None:
-        first = HumanMessage(content="same text", id=ids[0])
-        second = HumanMessage(content="same text", id=ids[1])
-        if first == second:
-            return await workflow.execute_activity(
-                echo_id, "equal", start_to_close_timeout=timedelta(seconds=5)
-            )
-        return None
+    async def run(self) -> bool:
+        if _HOST_PROMPT.id is not None:
+            await workflow.sleep(0.001)
+            return True
+        return False
 
 
 @_requires_automatic_message_ids
-async def test_unmarked_core_1_9_history_keeps_automatic_id_equality(
-    env: WorkflowEnvironment,
+@pytest.mark.parametrize("core_1_9", [False, True])
+async def test_import_time_id_replays_on_the_documented_worker(
+    env: WorkflowEnvironment, monkeypatch: pytest.MonkeyPatch, core_1_9: bool
 ) -> None:
-    queue = f"core-1-9-equality-{uuid.uuid4()}"
-    # Record the history with Core's native comparison, before any ID patch.
-    async with Worker(
-        env.client,
-        task_queue=queue,
-        workflows=[Core19MessageEquality],
-        activities=[echo_id],
-    ):
-        handle = await env.client.start_workflow(
-            Core19MessageEquality.run,
-            [f"lc_{uuid.uuid4()}", f"lc_{uuid.uuid4()}"],
-            id=queue,
-            task_queue=queue,
-        )
-        assert await handle.result() == "equal"
+    queue = f"import-time-id-{uuid.uuid4()}"
+    with monkeypatch.context() as patch:
+        if not core_1_9:
+            # Simulate the pre-1.9 default on the recording Worker.
+            patch.setattr(base, "ensure_id", lambda value: value)
+        async with Worker(env.client, task_queue=queue, workflows=[ImportTimePromptID]):
+            handle = await env.client.start_workflow(
+                ImportTimePromptID.run, id=queue, task_queue=queue
+            )
+            assert await handle.result() is core_1_9
+
+    # Replay the Core 1.9 history with the original ID behavior, and the
+    # pre-1.9 history with the upgraded plugin on Core 1.9.
     await Replayer(
-        workflows=[Core19MessageEquality],
-        plugins=[DeepAgentsPlugin(legacy_langchain_core_1_9=True)],
+        workflows=[ImportTimePromptID],
+        plugins=[] if core_1_9 else [DeepAgentsPlugin()],
     ).replay_workflow(await handle.fetch_history())
 
 

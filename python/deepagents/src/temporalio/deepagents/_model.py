@@ -37,7 +37,7 @@ from temporalio.deepagents import _activity, _serde
 from temporalio.deepagents._message_ids import (
     missing_model_reply_id,
     normalize_legacy_message_id,
-    uses_native_legacy_reply_ids,
+    prepare_model_reply_ids,
 )
 from temporalio.exceptions import ActivityError, ApplicationError
 
@@ -260,13 +260,14 @@ class TemporalModel(BaseChatModel):
         run_manager: AsyncCallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
-        # Keep the Activity's recorded reply ID except when replaying the native
-        # Core 1.9 rewrite. agenerate still reports start/end callbacks.
+        # Keep the Activity's recorded reply ID on Core 1.9.
+        # agenerate still reports start/end callbacks.
         preserve_recorded_ids = (
             workflow.in_workflow()
             and BaseMessage.model_fields["id"].default_factory is not None
-            and not uses_native_legacy_reply_ids()
         )
+        if preserve_recorded_ids:
+            prepare_model_reply_ids()
         result = await super()._agenerate_with_cache(
             messages,
             stop=stop,

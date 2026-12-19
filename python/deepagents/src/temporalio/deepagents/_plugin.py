@@ -99,9 +99,6 @@ class DeepAgentsPlugin(SimplePlugin):
             settings. The SDK default payload converter is replaced with the
             plugin's Pydantic payload converter; a converter that already
             uses it is kept; other payload converters raise ``ValueError``.
-        legacy_langchain_core_1_9: Use Core 1.9 message semantics when replaying
-            unmarked histories recorded by a Worker already on Core 1.9.
-            Defaults to the pre-1.9 behavior for unmarked histories.
     """
 
     def __init__(
@@ -115,7 +112,6 @@ class DeepAgentsPlugin(SimplePlugin):
         streaming_batch_interval: timedelta = timedelta(milliseconds=100),
         passthrough_modules: Sequence[str] | None = None,
         data_converter: DataConverter | None = None,
-        legacy_langchain_core_1_9: bool = False,
     ) -> None:
         """Configure the plugin; see the class docstring for parameters."""
         if sys.version_info < _MIN_PYTHON:
@@ -127,7 +123,6 @@ class DeepAgentsPlugin(SimplePlugin):
             )
 
         self._passthrough_modules = passthrough_modules
-        self._legacy_langchain_core_1_9 = legacy_langchain_core_1_9
         # Held on the instance so the wiring is statically traceable: each is
         # passed straight into the call that consumes it (below), not stashed as
         # dead config.
@@ -215,14 +210,9 @@ class DeepAgentsPlugin(SimplePlugin):
                     runner,
                     restrictions=runner.restrictions.with_passthrough_modules(*modules),
                 )
-            return self._adapt_message_runner(runner)
+            return message_workflow_runner(runner)
 
         return workflow_runner
-
-    def _adapt_message_runner(self, runner: WorkflowRunner) -> WorkflowRunner:
-        return message_workflow_runner(
-            runner, legacy_langchain_core_1_9=self._legacy_langchain_core_1_9
-        )
 
     # -- run context ---------------------------------------------------------
 
@@ -295,7 +285,7 @@ class DeepAgentsPlugin(SimplePlugin):
             config["activities"] = list(before)
         config = super().configure_worker(config)
         if runner := config.get("unsandboxed_workflow_runner"):
-            config["unsandboxed_workflow_runner"] = self._adapt_message_runner(runner)
+            config["unsandboxed_workflow_runner"] = message_workflow_runner(runner)
         if client_instance is not None:
             # A list: an ``activities`` callable may return a one-shot iterable.
             config["activities"] = self._without_repeats(
@@ -307,7 +297,7 @@ class DeepAgentsPlugin(SimplePlugin):
         """Configure both runner slots for replay."""
         config = super().configure_replayer(config)
         if runner := config.get("unsandboxed_workflow_runner"):
-            config["unsandboxed_workflow_runner"] = self._adapt_message_runner(runner)
+            config["unsandboxed_workflow_runner"] = message_workflow_runner(runner)
         return config
 
     def _client_instance(self, config: Any) -> DeepAgentsPlugin | None:
@@ -364,9 +354,6 @@ class DeepAgentsPlugin(SimplePlugin):
             "callbacks": self._callbacks == other._callbacks,
             "streaming_batch_interval": (
                 self._streaming_batch_interval == other._streaming_batch_interval
-            ),
-            "legacy_langchain_core_1_9": (
-                self._legacy_langchain_core_1_9 == other._legacy_langchain_core_1_9
             ),
         }
         return [name for name, is_same in same.items() if not is_same]
