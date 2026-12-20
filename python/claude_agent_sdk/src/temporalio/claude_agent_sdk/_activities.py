@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
-from collections.abc import AsyncIterator
 from typing import Any
 
-from claude_agent_sdk import CLIConnectionError, ProcessError, Transport
-from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+from claude_agent_sdk import Transport
 
 from temporalio import activity
 from temporalio.claude_agent_sdk._constants import (
@@ -33,10 +30,6 @@ from temporalio.claude_agent_sdk._types import (
 from temporalio.exceptions import ApplicationError
 
 logger = logging.getLogger(__name__)
-
-# How long a failed write waits for Claude Code to exit: a closed stdin
-# doesn't mean the process has ended.
-_EXIT_WAIT_SECONDS = 5.0
 
 
 class TemporalTransportActivities:
@@ -152,13 +145,7 @@ class _ClaudeCodeConnection:
         """Write to Claude Code's stdin."""
         transport = self._running_transport()
         self._query_context = request.query_context
-        try:
-            await transport.write(request.text)
-        except CLIConnectionError as error:
-            # Writing can see Claude Code's exit before reading does.
-            if not self._input_ended and _is_own_failure(await _exit_code(transport)):
-                raise _non_retryable(error) from error
-            raise
+        await transport.write(request.text)
 
     async def end_input(self) -> None:
         """Close Claude Code's stdin."""
@@ -181,7 +168,7 @@ class _ClaudeCodeConnection:
         transport = self._running_transport()
 
         try:
-            async for message in _failing_on_own_exit(transport.read_messages()):
+            async for message in transport.read_messages():
                 # TODO: Remove the shield once https://github.com/temporalio/sdk-python/pull/2214 is released.
                 await asyncio.shield(
                     self._connection_hooks.on_message(message, self._query_context)
@@ -212,60 +199,3 @@ class _ClaudeCodeConnection:
                 "No Claude Code connection established.", non_retryable=True
             )
         return self._transport
-
-
-async def _exit_code(transport: Transport) -> int | None:
-    """Claude Code's exit code, if the SDK's own subprocess transport runs it and it exits soon.
-
-    Any other transport keeps its errors as they are: its exit status, if it has
-    one, isn't something this plugin can read.
-    """
-    # On Windows no exit code counts (see _is_own_failure), so don't wait for one.
-    if sys.platform == "win32" or not isinstance(transport, SubprocessCLITransport):
-        return None
-
-    process = transport._process
-    if process is None:
-        return None
-
-    try:
-        return await asyncio.wait_for(process.wait(), _EXIT_WAIT_SECONDS)
-    except asyncio.TimeoutError:
-        return None
-
-
-async def _failing_on_own_exit(
-    messages: AsyncIterator[dict[str, Any]],
-) -> AsyncIterator[dict[str, Any]]:
-    """Pass on the transport's messages, and fail without retries if Claude Code exits on its own.
-
-    Only the transport's own ProcessError says how Claude Code exited, not one
-    raised while a message is handled, such as by a hook.
-    """
-    try:
-        async for message in messages:
-            yield message
-    except ProcessError as error:
-        if _is_own_failure(error.exit_code):
-            raise _non_retryable(error) from error
-        raise
-
-
-def _non_retryable(error: Exception) -> ApplicationError:
-    """Claude Code's own failure, which a new connection would repeat."""
-    return ApplicationError(str(error), type="ProcessError", non_retryable=True)
-
-
-def _is_own_failure(exit_code: int | None) -> bool:
-    """Whether Claude Code exited with its own failure, which a new connection would repeat.
-
-    An exit code below 128 is Claude Code's own, such as a flag it rejects or a
-    session it can't resume. A signal, from a crash or a kill, stays retryable:
-    a negative code, or 128 plus the signal when Claude Code catches it (143 for
-    SIGTERM). Windows has no such split: ``TerminateProcess`` exits with 1, so
-    there every exit stays retryable.
-    """
-    if exit_code is None or sys.platform == "win32":
-        return False
-
-    return 0 < exit_code < 128

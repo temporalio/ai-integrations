@@ -431,7 +431,7 @@ async def test_claude_code_failing_on_its_own_after_a_crash_fails_the_workflow(
     error = raised.value.cause
     assert isinstance(error, ActivityError)
     assert isinstance(error.cause, ApplicationError)
-    assert "exit code: 1" in error.cause.message
+    assert "exited with code 1" in error.cause.message
     # The crashed CLI and the one that failed on its own, not one per retry.
     assert len(harness.cli_pids()) == 2
 
