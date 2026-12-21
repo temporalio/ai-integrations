@@ -6,7 +6,7 @@ import dataclasses
 import importlib.metadata
 from collections.abc import Callable, Sequence
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from locus.models.base import ModelProtocol
 from temporalio.contrib.pydantic import PydanticPayloadConverter
@@ -21,8 +21,22 @@ from ._payload_converter import LocusPayloadConverter
 from ._sync_tools import run_sync_tools_in_workflows
 from ._workflow_determinism import install_workflow_determinism
 
+# The value type of mcp_clients. It is bound at run time, so the evaluated
+# constructor annotations resolve. Without the mcp extra, or with a
+# temporalio-mcp that has no NexusService, the type is only the factory.
 if TYPE_CHECKING:
     from mcp import Client as MCPClient
+
+    from temporalio.mcp import NexusService
+
+    _MCPClientValue: TypeAlias = Callable[[], MCPClient] | NexusService
+else:
+    try:
+        from temporalio.mcp import NexusService
+    except ImportError:
+        _MCPClientValue = Callable[[], Any]
+    else:
+        _MCPClientValue = Callable[[], Any] | NexusService
 
 
 class LocusPlugin(SimplePlugin):
@@ -48,6 +62,10 @@ class LocusPlugin(SimplePlugin):
     not also register the same server name through ``MCPPlugin`` or another
     plugin on the same worker.
 
+    A ``temporalio.mcp.NexusService`` in ``mcp_clients`` routes that name to a
+    Nexus-backed MCP server. Its tools run as Nexus operations started by the
+    workflow, with no Activities. It needs ``temporalio-mcp[nexus]``.
+
     ``mcp_connection_idle_timeout`` is how long the worker keeps an idle MCP
     connection open for reuse; ``None`` keeps it, zero disables reuse.
     """
@@ -56,7 +74,7 @@ class LocusPlugin(SimplePlugin):
         self,
         *,
         models: dict[str, Callable[[], ModelProtocol]],
-        mcp_clients: dict[str, Callable[[], MCPClient]] | None = None,
+        mcp_clients: dict[str, _MCPClientValue] | None = None,
         mcp_connection_idle_timeout: timedelta | None = timedelta(minutes=5),
     ) -> None:
         """Register the model activities for ``models`` and the MCP activities."""
@@ -76,8 +94,8 @@ class LocusPlugin(SimplePlugin):
                 ) from err
             mcp_plugin = MCPPlugin(
                 {
-                    server: _no_argument_factory(server, factory)
-                    for server, factory in mcp_clients.items()
+                    server: _mcp_registration(server, value)
+                    for server, value in mcp_clients.items()
                 },
                 connection_idle_timeout=mcp_connection_idle_timeout,
             )
@@ -87,6 +105,9 @@ class LocusPlugin(SimplePlugin):
             "oracle.LocusPlugin",
             data_converter=_data_converter,
             activities=activities,
+            # MCPPlugin's interceptor tells TemporalMCPClient in the workflow
+            # which names are Nexus services.
+            interceptors=mcp_plugin.interceptors if mcp_plugin else None,
             workflow_runner=_workflow_runner,
             run_context=mcp_plugin.run_context if mcp_plugin else None,
         )
@@ -97,6 +118,17 @@ class LocusPlugin(SimplePlugin):
             return importlib.metadata.version("temporalio-locus")
         except importlib.metadata.PackageNotFoundError:
             return ""
+
+
+def _mcp_registration(server: str, value: Any) -> Any:
+    try:
+        from temporalio.mcp import NexusService
+    except ImportError:
+        pass
+    else:
+        if isinstance(value, NexusService):
+            return value
+    return _no_argument_factory(server, value)
 
 
 def _no_argument_factory(

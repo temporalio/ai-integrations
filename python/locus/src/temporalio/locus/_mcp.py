@@ -12,7 +12,9 @@ from typing import TYPE_CHECKING, Any
 from locus.core.media import encode_image
 from locus.tools.decorator import Tool
 from locus.tools.output import ToolOutput
+from temporalio import workflow
 from temporalio.common import Priority, RetryPolicy
+from temporalio.exceptions import ApplicationError
 from temporalio.workflow import (
     ActivityCancellationType,
     ActivityConfig,
@@ -63,6 +65,14 @@ class TemporalMCPClient:
     A tool the server reports as failed (``isError``) is handed to the model
     as a tool error. So is a tool call whose Activity fails after its
     retries, as Locus does for any tool that raises.
+
+    When the Worker registers the name as a ``temporalio.mcp.NexusService``,
+    listing and tool calls are Nexus operations, configured by the
+    registration. Set ``summary`` only: an Activity option raises a
+    non-retryable ``ApplicationError`` of type ``MCPUnsupportedOption`` when
+    the client is built in workflow code. A failed operation is a tool error.
+    A tool call's operation summary is ``summary``, else the registration's
+    summary, else the tool's name.
     """
 
     def __init__(
@@ -101,7 +111,39 @@ class TemporalMCPClient:
         if heartbeat_timeout is not None:
             # Left out, temporalio-mcp applies its own default.
             self._config["heartbeat_timeout"] = heartbeat_timeout
-        self._lister = self._durable(summary, cache_tools_list=cache_tools)
+        # Only the defaults are allowed on a Nexus route, which has no
+        # Activities.
+        self._activity_options = [
+            name
+            for name, value, default in (
+                ("task_queue", task_queue, None),
+                ("schedule_to_close_timeout", schedule_to_close_timeout, None),
+                ("schedule_to_start_timeout", schedule_to_start_timeout, None),
+                ("start_to_close_timeout", start_to_close_timeout, None),
+                ("heartbeat_timeout", heartbeat_timeout, None),
+                ("retry_policy", retry_policy, None),
+                (
+                    "cancellation_type",
+                    cancellation_type,
+                    ActivityCancellationType.TRY_CANCEL,
+                ),
+                ("versioning_intent", versioning_intent, None),
+                ("priority", priority, Priority.default),
+            )
+            if value != default
+        ]
+        self._cache_tools = cache_tools
+        # The Nexus registration's operation options, or None for a factory.
+        # Read in the workflow, where the registration is known.
+        self._nexus_config: Mapping[str, Any] | None = None
+        self._route_checked = False
+        self._lister: DurableMCPClient | None = None
+        # Fail here, not on first use, when the mcp extra is missing.
+        self._durable(None, cache_tools_list=False)
+        # Locus logs and skips a server whose load_tools raises, so a bad
+        # option fails here, where the workflow code builds the client.
+        if workflow.in_workflow():
+            self._check_route()
 
     @property
     def server(self) -> str:
@@ -113,6 +155,36 @@ class TemporalMCPClient:
         """The name Locus logs this server under."""
         return f"mcp:{self._server}"
 
+    @property
+    def _nexus(self) -> bool:
+        return self._nexus_config is not None
+
+    def _check_route(self) -> None:
+        """Read the Worker's registration of this name and check the options."""
+        if self._route_checked:
+            return
+        try:
+            from temporalio.mcp._nexus import _registration_key
+        except ImportError:
+            # This temporalio-mcp has no NexusService.
+            registration = None
+        else:
+            registration = workflow.extern_functions().get(
+                _registration_key(self._server)
+            )
+        route = registration() if registration is not None else None
+        if route is not None:
+            if self._activity_options:
+                raise ApplicationError(
+                    f"Nexus MCP server {self._server!r} does not support Activity "
+                    f"options: {', '.join(self._activity_options)}. Set Nexus "
+                    "operation options on its NexusService registration.",
+                    type="MCPUnsupportedOption",
+                    non_retryable=True,
+                )
+            self._nexus_config = route.get("nexus_operation_config") or {}
+        self._route_checked = True
+
     def _durable(
         self, summary: str | None, *, cache_tools_list: bool
     ) -> DurableMCPClient:
@@ -120,6 +192,10 @@ class TemporalMCPClient:
             from temporalio.mcp import TemporalMCPClient as DurableMCPClient
         except ImportError as err:
             raise RuntimeError(f"TemporalMCPClient {_INSTALL_HINT}") from err
+        if self._nexus:
+            # A Nexus route refuses activity_config. The summary goes with each
+            # operation instead, in _nexus_options.
+            return DurableMCPClient(self._server, cache_tools_list=cache_tools_list)
         config = ActivityConfig(**self._config)
         if summary is not None:
             config["summary"] = summary
@@ -127,14 +203,25 @@ class TemporalMCPClient:
             self._server, activity_config=config, cache_tools_list=cache_tools_list
         )
 
+    def _nexus_options(self, summary: str | None) -> dict[str, Any]:
+        """The Nexus operation options of one list_tools or call_tool."""
+        if not self._nexus or summary is None:
+            return {}
+        return {"nexus_operation_config": {"summary": summary}}
+
     async def load_tools(self, metadata: Mapping[str, Any] | None = None) -> list[Tool]:
-        """List the server's tools in an Activity and return them as Locus tools.
+        """List the server's tools and return them as Locus tools.
 
         ``metadata`` is the run's metadata, which Locus passes when it attaches
         ``mcp_servers``. It is not sent to the Worker.
         """
         del metadata
-        listed = await self._lister.list_tools()
+        if self._lister is None:
+            self._check_route()
+            self._lister = self._durable(
+                self._summary, cache_tools_list=self._cache_tools
+            )
+        listed = await self._lister.list_tools(**self._nexus_options(self._summary))
         return [
             self._tool(tool)
             for tool in listed.tools
@@ -142,11 +229,19 @@ class TemporalMCPClient:
         ]
 
     def _tool(self, tool: MCPTool) -> Tool:
-        client = self._durable(self._summary or tool.name, cache_tools_list=False)
+        summary = self._summary or tool.name
+        client = self._durable(summary, cache_tools_list=False)
+        # A summary on the NexusService registration applies unless the client
+        # sets one; the tool's name applies only when neither does.
+        options = self._nexus_options(
+            self._summary
+            if self._nexus_config and self._nexus_config.get("summary") is not None
+            else summary
+        )
         name = tool.name
 
         async def call(**arguments: Any) -> str:
-            return _tool_output(await client.call_tool(name, arguments))
+            return _tool_output(await client.call_tool(name, arguments, **options))
 
         return _locus_tool(
             name=f"{self._prefix}_{name}" if self._prefix else name,
