@@ -688,6 +688,74 @@ def uninstall_backend_async_patch() -> None:
     _original_backend_async_defaults.clear()
 
 
+_original_tool_run: dict[str, Any] = {}
+# Plugin run contexts that installed the patch and have not exited. Worker and
+# Replayer lifetimes can overlap in one process, possibly on different threads,
+# and the patch must stay until the last of them exits: Activity IDs depend on
+# it. The lock makes each count change and its patch change one step.
+_tool_call_scope_users = 0
+_tool_call_scope_lock = threading.Lock()
+
+
+def install_tool_call_scope_patch() -> None:
+    """Run each tool under its tool call ID so nested Activities know their lane.
+
+    Inside a workflow, ``BaseTool.run`` and ``BaseTool.arun`` run the tool in
+    :func:`temporalio.deepagents.workflow.tool_call_scope`. This gives a
+    sub-agent started by the ``task`` tool its parent tool call ID and a backend
+    operation the ID of the file tool that requested it. Each call must be
+    matched by one :func:`uninstall_tool_call_scope_patch`.
+    """
+    global _tool_call_scope_users
+    with _tool_call_scope_lock:
+        _tool_call_scope_users += 1
+        if not _original_tool_run:
+            _patch_tool_run()
+
+
+def _patch_tool_run() -> None:
+    """Wrap ``BaseTool.run`` and ``BaseTool.arun``; the caller holds the lock."""
+    BaseTool = importlib.import_module("langchain_core.tools").BaseTool
+    from temporalio.deepagents.workflow import tool_call_scope
+
+    run, arun = BaseTool.run, BaseTool.arun
+
+    def patched_run(
+        self: Any, tool_input: Any, *args: Any, tool_call_id: Any = None, **kwargs: Any
+    ) -> Any:
+        if tool_call_id and workflow.in_workflow():
+            with tool_call_scope(tool_call_id):
+                return run(self, tool_input, *args, tool_call_id=tool_call_id, **kwargs)
+        return run(self, tool_input, *args, tool_call_id=tool_call_id, **kwargs)
+
+    async def patched_arun(
+        self: Any, tool_input: Any, *args: Any, tool_call_id: Any = None, **kwargs: Any
+    ) -> Any:
+        if tool_call_id and workflow.in_workflow():
+            with tool_call_scope(tool_call_id):
+                return await arun(
+                    self, tool_input, *args, tool_call_id=tool_call_id, **kwargs
+                )
+        return await arun(self, tool_input, *args, tool_call_id=tool_call_id, **kwargs)
+
+    _original_tool_run.update(run=run, arun=arun)
+    setattr(BaseTool, "run", patched_run)
+    setattr(BaseTool, "arun", patched_arun)
+
+
+def uninstall_tool_call_scope_patch() -> None:
+    """Restore ``BaseTool.run`` and ``BaseTool.arun`` once no installer remains."""
+    global _tool_call_scope_users
+    with _tool_call_scope_lock:
+        _tool_call_scope_users = max(_tool_call_scope_users - 1, 0)
+        if _tool_call_scope_users or not _original_tool_run:
+            return
+        BaseTool = importlib.import_module("langchain_core.tools").BaseTool
+        for name, original in _original_tool_run.items():
+            setattr(BaseTool, name, original)
+        _original_tool_run.clear()
+
+
 # Backend METHOD names (deepagents ``BackendProtocol`` +
 # ``SandboxBackendProtocol``) whose calls must cross the activity boundary:
 # every sync I/O method, its async ``a``-prefixed twin, and the sandbox/shell
