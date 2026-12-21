@@ -6,7 +6,7 @@ import sys
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from botocore.config import Config as BotocoreConfig
 from strands.models import BedrockModel, Model
@@ -32,8 +32,32 @@ from ._worker_env_ref import AllowAllWorkerEnvVars
 from ._workflow_failure import AgentLoopErrorInterceptor
 from ._workflow_time import install_workflow_time
 
+# The value type of mcp_clients. It is bound at run time, so the evaluated
+# constructor annotations are usable types. Without the mcp extra, no caller can
+# pass a NexusService, so the type is only the factory.
 if TYPE_CHECKING:
     from mcp import Client
+
+    from temporalio.mcp import NexusService
+
+    _MCPClientValue: TypeAlias = (
+        Callable[[], Client] | Callable[[Any], Client] | NexusService
+    )
+else:
+    try:
+        from mcp import Client
+    except ImportError:
+        # MCP Python SDK v1 has no Client; mcp_clients needs v2.
+        _MCPClientValue = Callable[..., Any]
+    else:
+        try:
+            from temporalio.mcp import NexusService
+        except ImportError:
+            _MCPClientValue = Callable[[], Client] | Callable[[Any], Client]
+        else:
+            _MCPClientValue = (
+                Callable[[], Client] | Callable[[Any], Client] | NexusService
+            )
 
 
 def _default_bedrock_model() -> Model:
@@ -66,6 +90,12 @@ class StrandsPlugin(SimplePlugin):
     workflow or once per agent turn is controlled by its ``cache_tools``
     option. Don't register the same server name through ``MCPPlugin`` or
     ``OpenAIAgentsPlugin`` on the same worker: the activity names clash.
+
+    An ``mcp_clients`` value can also be a ``temporalio.mcp.NexusService``.
+    Then the workflow-side ``TemporalMCPClient`` lists and calls tools through
+    Nexus operations of that service, run directly by the workflow, and the
+    plugin registers no Activities for that name. ``NexusService`` needs
+    ``temporalio-mcp[nexus]``.
 
     A factory's signature says whether it takes the workflow's
     ``factory_argument``. A factory that can be called with no arguments, such
@@ -109,8 +139,7 @@ class StrandsPlugin(SimplePlugin):
         models: dict[str, Callable[[], Model]] | None = None,
         # A Mapping, not a dict: dict is invariant in its value type, so an existing
         # dict[str, Callable[[], Client]] would no longer type-check.
-        mcp_clients: Mapping[str, Callable[[], Client] | Callable[[Any], Client]]
-        | None = None,
+        mcp_clients: Mapping[str, _MCPClientValue] | None = None,
         sandboxes: dict[str, SandboxFactory] | None = None,
         mcp_connection_idle_timeout: timedelta | None = timedelta(minutes=5),
         resolvable_worker_env_vars: Collection[str] | AllowAllWorkerEnvVars = (),
@@ -152,6 +181,7 @@ class StrandsPlugin(SimplePlugin):
             activities.extend(sandbox_activities.activities())
 
         mcp_plugin = None
+        interceptors: list[Any] = [AgentLoopErrorInterceptor()]
         if mcp_clients:
             try:
                 from temporalio.mcp import MCPPlugin
@@ -163,13 +193,19 @@ class StrandsPlugin(SimplePlugin):
 
             mcp_plugin = MCPPlugin(
                 {
-                    server: _client_factory(server, factory)
+                    server: factory
+                    if _is_nexus_service(factory)
+                    else _client_factory(server, factory)
                     for server, factory in mcp_clients.items()
                 },
                 connection_idle_timeout=mcp_connection_idle_timeout,
             )
             # MCPPlugin passes its activities as a list.
             activities.extend(cast(Sequence[Callable], mcp_plugin.activities))
+            # MCPPlugin registers each name with a worker interceptor, which
+            # tells the workflow-side client whether the name is a Nexus
+            # service. A temporalio-mcp release without Nexus support has none.
+            interceptors.extend(cast("Sequence[Any]", mcp_plugin.interceptors or []))
 
         super().__init__(
             "aws.StrandsPlugin",
@@ -181,7 +217,7 @@ class StrandsPlugin(SimplePlugin):
             workflow_failure_exception_types=[ContextWindowOverflowException],
             # StructuredOutputException and MaxTokensReachedException come from model
             # answers already in History; fail the Workflow when one escapes it.
-            interceptors=[AgentLoopErrorInterceptor()],
+            interceptors=interceptors,
             run_context=mcp_plugin.run_context if mcp_plugin else None,
         )
 
@@ -193,9 +229,15 @@ class StrandsPlugin(SimplePlugin):
             return ""
 
 
-def _client_factory(
-    server: str, factory: Callable[[], Client] | Callable[[Any], Client]
-) -> Callable[[Any], Client]:
+def _is_nexus_service(value: object) -> bool:
+    try:
+        from temporalio.mcp import NexusService
+    except ImportError:
+        return False
+    return isinstance(value, NexusService)
+
+
+def _client_factory(server: str, factory: Any) -> Callable[[Any], Client]:
     import mcp
 
     # Fail when the plugin is built, not on every activity attempt.

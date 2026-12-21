@@ -21,6 +21,7 @@ from temporalio.exceptions import (
     ActivityError,
     ApplicationError,
     FailureError,
+    NexusOperationError,
     is_cancelled_exception,
 )
 
@@ -289,7 +290,10 @@ def _cancel_requests() -> int:
 
 
 def _activity_error_event(
-    tool_use_id: str, error: ActivityError, *, cancel_requests: int
+    tool_use_id: str,
+    error: ActivityError | NexusOperationError,
+    *,
+    cancel_requests: int,
 ) -> ToolResultEvent:
     if is_cancelled_exception(error) and _cancel_requests() > cancel_requests:
         # Strands catches Exception as a tool failure. Its concurrent executor

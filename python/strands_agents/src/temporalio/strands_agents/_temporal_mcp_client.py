@@ -11,6 +11,7 @@ from strands.tools import ToolProvider
 from strands.tools.mcp import ToolFilters
 from strands.types.tools import AgentTool
 
+from temporalio import workflow
 from temporalio.common import Priority, RetryPolicy
 from temporalio.exceptions import ApplicationError
 from temporalio.workflow import (
@@ -101,6 +102,12 @@ class TemporalMCPClient(ToolProvider):
     keeps a copy of the argument made here, so changing the list or dict you
     passed afterwards does not change what the factory receives.
 
+    When the worker registers the server as a ``temporalio.mcp.NexusService``,
+    tools are listed and called through Nexus operations instead of
+    activities. Such a handle refuses ``factory_argument`` and every activity
+    option: the first listing fails the Workflow with a non-retryable
+    ``ApplicationError`` of type ``MCPUnsupportedOption``.
+
     Construct once at module level and pass to ``TemporalAgent(tools=[...])``
     inside the workflow, or construct it in the workflow when the
     ``factory_argument`` depends on the run. Multiple handles may reference the
@@ -145,6 +152,29 @@ class TemporalMCPClient(ToolProvider):
         self._tool_filters = tool_filters
         self._tools: list[AgentTool] = []
         self._fetched = False
+        self._factory_argument = factory_argument
+        # The activity options that differ from their defaults. A Nexus
+        # registration refuses them.
+        self._activity_options = [
+            name
+            for name, value, default in (
+                ("task_queue", task_queue, None),
+                ("schedule_to_close_timeout", schedule_to_close_timeout, None),
+                ("schedule_to_start_timeout", schedule_to_start_timeout, None),
+                ("start_to_close_timeout", start_to_close_timeout, None),
+                ("heartbeat_timeout", heartbeat_timeout, None),
+                ("retry_policy", retry_policy, None),
+                (
+                    "cancellation_type",
+                    cancellation_type,
+                    ActivityCancellationType.TRY_CANCEL,
+                ),
+                ("versioning_intent", versioning_intent, None),
+                ("summary", summary, None),
+                ("priority", priority, Priority.default),
+            )
+            if value != default
+        ]
         self._client: DurableMCPClient = DurableMCPClient(
             server,
             activity_config=ActivityConfig(
@@ -187,12 +217,38 @@ class TemporalMCPClient(ToolProvider):
         Runs on the workflow event loop (dispatched from ``TemporalAgent``'s
         hook), so the activity result is recorded in history and replay-safe.
         """
-        listed = await self._client.list_tools()
-        tools = [
-            TemporalMCPTool(self._client, tool, self._prefix) for tool in listed.tools
-        ]
+        client = self._nexus_client() if self._uses_nexus() else self._client
+        listed = await client.list_tools()
+        tools = [TemporalMCPTool(client, tool, self._prefix) for tool in listed.tools]
         self._tools = [tool for tool in tools if _included(tool, self._tool_filters)]
         self._fetched = True
+
+    def _uses_nexus(self) -> bool:
+        """Return whether the worker registers this server as a ``NexusService``."""
+        return _is_nexus_registration(self._server)
+
+    def _nexus_client(self) -> DurableMCPClient:
+        """Return a client for the server's Nexus registration.
+
+        The client is built for each listing, so a handle shared by workflows
+        shares no Nexus client state between them.
+        """
+        options = list(self._activity_options)
+        if self._factory_argument is not None:
+            options.insert(0, "factory_argument")
+        if options:
+            raise ApplicationError(
+                f"MCP server {self._server!r} is registered as a NexusService, "
+                f"which does not support {', '.join(options)}. Remove them "
+                "from the TemporalMCPClient, or set Nexus operation options "
+                "in the NexusService.",
+                type="MCPUnsupportedOption",
+                non_retryable=True,
+            )
+        from temporalio.mcp import TemporalMCPClient as DurableMCPClient
+
+        # TemporalAgent caches the listing when cache_tools is set.
+        return DurableMCPClient(self._server, cache_tools_list=False)
 
     def add_consumer(self, consumer_id: Any, **_kwargs: Any) -> None:
         """No-op; consumer tracking is handled by the underlying MCP client."""
@@ -201,6 +257,19 @@ class TemporalMCPClient(ToolProvider):
     def remove_consumer(self, consumer_id: Any, **_kwargs: Any) -> None:
         """No-op; consumer tracking is handled by the underlying MCP client."""
         return None
+
+
+def _is_nexus_registration(server: str) -> bool:
+    """Return whether the worker registers ``server`` as a ``NexusService``."""
+    try:
+        from temporalio.mcp._nexus import _registration_key
+    except ImportError:
+        # A temporalio-mcp release without Nexus support.
+        return False
+    if not workflow.in_workflow():
+        return False
+    registration = workflow.extern_functions().get(_registration_key(server))
+    return registration is not None and registration() is not None
 
 
 _JSON_SCALARS = (str, int, float, bool)
