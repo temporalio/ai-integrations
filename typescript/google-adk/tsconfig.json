@@ -4,6 +4,8 @@
     "../_shared/tsconfig.json"
   ],
   "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
     "outDir": "./lib",
     "rootDir": "./src",
     "lib": [
@@ -27,7 +29,6 @@
   "references": [],
   "include": [
     "./src/**/*.ts",
-    "./src/**/*.cts",
-    "./src/load-esm-adk.mts"
+    "./src/**/*.cts"
   ]
 }

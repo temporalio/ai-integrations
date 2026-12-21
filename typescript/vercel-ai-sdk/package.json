@@ -28,9 +28,14 @@
       "default": "./lib/workflow.js"
     },
     "./nexus-mcp": {
-      "types": "./lib/nexus-mcp.d.ts",
-      "import": "./lib/nexus-mcp.js",
-      "require": "./lib/nexus-mcp.js",
+      "import": {
+        "types": "./esm/nexus-mcp.d.mts",
+        "default": "./esm/nexus-mcp.mjs"
+      },
+      "require": {
+        "types": "./lib/nexus-mcp.d.ts",
+        "default": "./lib/nexus-mcp.js"
+      },
       "default": "./lib/nexus-mcp.js"
     }
   },

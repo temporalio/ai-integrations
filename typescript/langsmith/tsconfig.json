@@ -4,6 +4,8 @@
     "../_shared/tsconfig.json"
   ],
   "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
     "outDir": "./lib",
     "rootDir": "./src",
     "stripInternal": true
@@ -11,7 +13,6 @@
   "references": [],
   "include": [
     "./src/**/*.ts",
-    "./src/**/*.cts",
-    "./src/**/*.mts"
+    "./src/**/*.cts"
   ]
 }

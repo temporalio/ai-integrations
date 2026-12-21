@@ -6,8 +6,3 @@ export type AdkModelRuntime = Pick<typeof import('@google/adk'), 'LLMRegistry' |
 };
 
 export type AlternateAdk = AdkModelRuntime & Pick<typeof import('@google/adk'), 'MCPToolset'>;
-
-// Use the native import condition and ADK's UUID resolver from CommonJS.
-export function loadAlternateAdk(): Promise<AlternateAdk> {
-  return import('#google-adk-runtime');
-}

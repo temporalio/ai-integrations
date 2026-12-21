@@ -3,7 +3,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { RunTree, RunTreeConfig } from 'langsmith/run_trees';
 import { AsyncLocalStorageProviderSingleton } from 'langsmith/singletons/traceable';
-import { loadEsmRunTree } from './esm-run-tree.mjs';
 import { requireFromPlugin } from './node-require.cjs';
 import { patchRunTree, type RunTreeOverrides } from './run-tree.js';
 import type { EmitterConfig } from './sinks.js';
@@ -42,7 +41,8 @@ export const WORKER_RUN_TREE_OVERRIDES: RunTreeOverrides = {
 
 async function installDefaults(): Promise<void> {
   const { RunTree: commonJsRunTree } = requireFromPlugin('langsmith/run_trees') as typeof import('langsmith/run_trees');
-  const esmRunTree = await loadEsmRunTree();
+  // The two builds have identical methods but distinct private fields in their declarations.
+  const { RunTree: esmRunTree } = (await import('langsmith/run_trees')) as unknown as typeof import('langsmith/run_trees');
   const constructors = [...new Set([commonJsRunTree, esmRunTree])].filter((runTree) => !patched.has(runTree));
   patchRunTree(WORKER_RUN_TREE_OVERRIDES, constructors);
   for (const runTree of constructors) patched.add(runTree);

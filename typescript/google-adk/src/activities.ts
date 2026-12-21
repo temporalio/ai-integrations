@@ -29,7 +29,7 @@ import { ApplicationFailure, CancelledFailure } from '@temporalio/common';
 import { Context as ActivityContext } from '@temporalio/activity';
 import { FlushTimeoutError, WorkflowStreamClient } from '@temporalio/workflow-streams/client';
 
-import type { AdkModelRuntime } from './load-esm-adk.mjs';
+import type { AdkModelRuntime } from './adk-runtime-types.js';
 import { requireFromPlugin } from './node-require.cjs';
 import {
   MCP_ERROR_FAILURE_TYPE,

@@ -48,7 +48,7 @@ export interface SerializedModelResponse {
 export interface InvokeModelActivityInput {
   modelName: string;
   request: SerializedModelRequest;
-  /** Set by the Workflow patch. Activities already scheduled by 2.0 have no flag. */
+  /** Activities scheduled by 2.0 keep their original input without this flag, including on retries. */
   propagateCancellation?: boolean;
 }
 

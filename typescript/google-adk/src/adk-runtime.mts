@@ -3,7 +3,7 @@ import { isMissingAdkUuid } from './adk-uuid-esm-hooks.mjs';
 // Supply ADK's UUID import when an ESM consumer also loads a CommonJS helper.
 import './adk-uuid-resolution.cjs';
 import { requireFromPlugin } from './node-require.cjs';
-import type { AlternateAdk } from './load-esm-adk.mjs';
+import type { AlternateAdk } from './adk-runtime-types.js';
 
 async function loadAdk(): Promise<typeof import('@google/adk')> {
   const adkRoot = new URL('.', import.meta.resolve('@google/adk/package.json')).href;

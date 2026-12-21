@@ -79,14 +79,13 @@ import {
   type SandboxWriteStdinInput,
   type SerializedSandboxSessionState,
 } from '../common/sandbox-activity-types.js';
-import { loadEsmErrorTypes } from './sandbox-error-types.mjs';
 import {
   findOtherSandboxSdk,
   findSandboxSdkByFormat,
   findSandboxSdkForManifest,
   isUnregisteredSandboxReference,
   loadSandboxSdkBuilds,
-} from './sandbox-sdk.mjs';
+} from './sandbox-sdk.js';
 
 export type ActivityFunction = (...args: any[]) => Promise<any>;
 
@@ -155,8 +154,11 @@ async function matchingErrorTypes(err: unknown): Promise<typeof localErrorTypes 
   if (err instanceof cjs.UserError) {
     return requireFromPlugin('@openai/agents-core/sandbox') as typeof import('@openai/agents-core/sandbox');
   }
-  const esm = await loadEsmErrorTypes();
-  return err instanceof esm.UserError ? esm : undefined;
+  const [{ UserError: EsmUserError }, sandbox] = await Promise.all([
+    import('@openai/agents-core'),
+    import('@openai/agents-core/sandbox'),
+  ]);
+  return err instanceof EsmUserError ? sandbox : undefined;
 }
 
 function sessionIdOf(input: unknown): string | undefined {

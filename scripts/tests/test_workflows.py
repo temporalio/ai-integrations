@@ -149,7 +149,11 @@ def test_typescript_checks_tarball_on_both_ubuntu_versions() -> None:
     assert "check_npm_package.py" in build["run"]
     assert build["if"] == "matrix.os == 'ubuntu-latest'"
     assert "smoke.mjs" in smoke["run"]
-    assert smoke["if"] == "matrix.os == 'ubuntu-latest' && (inputs.deps == 'latest' || inputs.version != '')"
+    assert smoke["if"] == (
+        "matrix.os == 'ubuntu-latest' && "
+        "(github.event_name == 'pull_request' || github.event_name == 'merge_group' || "
+        "inputs.deps == 'latest' || inputs.version != '')"
+    )
     assert upload["if"] == "matrix.dist && inputs.artifact-name != ''"
     sync = next(step for step in steps if step.get("name") == "Sync dependencies")
     assert "make sync-latest" in sync["run"] and "make sync" in sync["run"]
@@ -228,7 +232,6 @@ def test_latest_dependency_jobs_disable_the_cooldown_before_sync(language: str, 
 
 @pytest.mark.parametrize("language,verify_name,smoke_command", [
     ("python", "Build and verify distributions", "scripts/ci/smoke.py"),
-    ("typescript", "Build and verify npm package", "smoke.mjs"),
     ("java", "Verify tested distributions", "smoke_java.py"),
     ("dotnet", "Build and verify NuGet package", "smoke_dotnet.py"),
 ])
@@ -239,9 +242,8 @@ def test_artifact_smoke_runs_on_latest_and_release_builds(language: str, verify_
     smoke, = (step for step in steps if smoke_command in step.get("run", ""))
     upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@")
                   and "/dist" in step.get("with", {}).get("path", ""))
-    build_cell = "matrix.os == 'ubuntu-latest'" if language == "typescript" else "matrix.dist"
-    assert verify["if"] == build_cell
-    assert smoke["if"] == f"{build_cell} && (inputs.deps == 'latest' || inputs.version != '')"
+    assert verify["if"] == "matrix.dist"
+    assert smoke["if"] == "matrix.dist && (inputs.deps == 'latest' || inputs.version != '')"
     assert steps.index(verify) < steps.index(smoke) < steps.index(upload)
 
 

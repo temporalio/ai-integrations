@@ -27,7 +27,6 @@ async function load(): Promise<void> {
   builds = [commonJs, nativeEsm];
 }
 
-// Keep native import conditions even in a CommonJS Worker.
 export function loadSandboxSdkBuilds(): Promise<void> {
   return (loading ??= load());
 }

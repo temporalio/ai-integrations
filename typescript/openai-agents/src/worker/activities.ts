@@ -21,7 +21,7 @@ import {
 } from '../common/serialized-model.js';
 import { startAdaptiveHeartbeat } from './heartbeat.js';
 import { injectHostedToolCredentials, type HostedToolCredentialsResolver } from './hosted-tool-credentials.js';
-import { asOpenAIAPIError } from './openai-api-error.mjs';
+import { asOpenAIAPIError } from './openai-api-error.js';
 
 export function toSerializedModelResponse(response: ModelResponse): SerializedModelResponse {
   return {

@@ -194,7 +194,7 @@ Pass `{ stream: true }` to `run()` to stream incremental events as the model res
 
 External consumers (UIs, tracing pipelines) observe events as they arrive by hosting a [`WorkflowStream`](../workflow-streams/README.md) in the Workflow and subscribing with `WorkflowStreamClient`. The streaming Activity publishes each event to the topic configured on `modelParams.streamingTopic`. The topic is required for streaming runs; calling `run(agent, input, { stream: true })` without a configured topic throws before any Activity is scheduled.
 
-Model Activities scheduled after the Workflow applies the cancellation patch pass their cancellation signal to the provider. Once such an Activity observes cancellation, it throws `CancelledFailure` even if the provider returns normally or closes its stream without throwing. External subscribers may already have received partial events. Model Activities already scheduled by version 2.0 keep the cancellation behavior recorded in their input, including when Temporal retries them.
+OpenAI Agents 2.1 passes the cancellation signal to the provider for newly scheduled Model Activities. Once such an Activity observes cancellation, it throws `CancelledFailure` even if the provider returns normally or closes its stream without throwing. External subscribers may already have received partial events. Model Activities already scheduled by version 2.0 keep the cancellation behavior recorded in their input, including when Temporal retries them.
 
 Streaming requires a `streamingTopic`. Set it on the `modelParams` of the plugin registered on the **Client** — the Client interceptor injects the config header into every Workflow-starting call:
 

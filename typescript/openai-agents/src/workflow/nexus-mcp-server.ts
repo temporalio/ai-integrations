@@ -17,7 +17,7 @@ import { msToNumber } from '@temporalio/common/lib/time';
 import { NexusMCPClient, type NexusOperationOptions } from '@temporalio/nexus-mcp/workflow';
 import { CancellationScope, isCancellation, NexusOperationCancellationType, type EventGroupMarker } from '@temporalio/workflow';
 import { eventGroupMarkersToProto } from '@temporalio/workflow/lib/event-groups';
-import { MCP_UNSUPPORTED_OPTION_TYPE } from '../common/mcp-types';
+import { MCP_UNSUPPORTED_OPTION_TYPE } from '../common/mcp-types.js';
 
 type MCPTool = Awaited<ReturnType<MCPServer['listTools']>>[number];
 

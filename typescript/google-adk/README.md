@@ -24,6 +24,9 @@ npm install @temporalio/google-adk
 ```
 
 The package supports native ES module imports and CommonJS `require()`.
+ADK 2.2.0's CommonJS entry loads `lodash-es` and `uuid`. In Jest 29, configure
+your transformer to include `lodash-es` and any ESM-only version of `uuid`
+that ADK resolves.
 
 The supported peer range is `@google/adk` `>=2.0.0 <2.4.0` and `@google/genai`
 `^2.9.0` (ADK 2.3 itself requires `@google/genai` 2.29.1 or newer; keep your own

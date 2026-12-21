@@ -12,8 +12,6 @@ import {
   type UsageInput,
 } from '@openai/agents-core';
 import {
-  inWorkflowContext,
-  patched,
   proxyActivities,
   proxyLocalActivities,
   type ActivityInterfaceFor,
@@ -37,8 +35,6 @@ import {
   type SerializedModelResponse,
   type SerializedStreamEvent,
 } from '../common/serialized-model.js';
-
-const MODEL_ACTIVITY_CANCELLATION_PATCH = 'openai-agents-model-activity-cancellation';
 
 export function toSerializedModelRequest(request: ModelRequest): SerializedModelRequest {
   return {
@@ -192,7 +188,7 @@ export class ActivityBackedModel implements Model {
     return {
       modelName: this.modelName,
       request: wire,
-      ...(inWorkflowContext() && patched(MODEL_ACTIVITY_CANCELLATION_PATCH) && { propagateCancellation: true }),
+      propagateCancellation: true,
     };
   }
 
