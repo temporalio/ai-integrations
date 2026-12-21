@@ -139,6 +139,35 @@ function adkCommonEntry(): string {
   return path.join(path.dirname(require.resolve('@google/adk/package.json')), 'dist', 'esm', 'common.js');
 }
 
+/** The per-file ESM MCP module the Workflow bundle pins `@google/adk/tools/mcp` to. */
+function adkMcpEntry(): string {
+  return path.join(path.dirname(adkCommonEntry()), 'tools', 'mcp', 'index.js');
+}
+
+test('configureBundler pins @google/adk/tools/mcp to the same per-file ESM build', (t) => {
+  const plugin = new GoogleAdkPlugin();
+  const { webpackConfigHook } = plugin.configureBundler({ workflowsPath: 'wf' } as BundleOptions);
+  const cfg = webpackConfigHook!({ plugins: [], resolve: { alias: {} } } as never) as {
+    resolve?: { alias?: Record<string, unknown> };
+  };
+  const alias = cfg.resolve?.alias ?? {};
+  // NexusMCPToolset extends MCPTool from this subpath, so it must share the common surface's BaseTool.
+  t.true(existsSync(adkMcpEntry()));
+  t.is(alias['@google/adk/tools/mcp$'], adkMcpEntry());
+});
+
+test('resolves MCP SDK requests from @temporalio/nexus-mcp past the MCP SDK stub', (t) => {
+  const resolve = sandboxCompatResolveHook();
+  const issuer = require.resolve('@temporalio/nexus-mcp/workflow');
+  const expected = createRequire(issuer).resolve('@modelcontextprotocol/sdk/types.js');
+  t.is(resolve({ request: '@modelcontextprotocol/sdk/types.js', contextInfo: { issuer } }), expected);
+  // Other issuers keep the bundle-wide stub.
+  t.is(
+    resolve({ request: '@modelcontextprotocol/sdk/types.js', contextInfo: { issuer: '/app/src/workflows.ts' } }),
+    '@modelcontextprotocol/sdk/types.js'
+  );
+});
+
 test('configureBundler pins the bare @google/adk specifier to the per-file common surface', (t) => {
   const plugin = new GoogleAdkPlugin();
   const { webpackConfigHook } = plugin.configureBundler({ workflowsPath: 'wf' } as BundleOptions);
@@ -247,7 +276,8 @@ test('configureBundler prepends the api pin to an array-form user alias list', (
   const expected = createRequire(require.resolve('@google/adk')).resolve('@opentelemetry/api');
   t.deepEqual(alias[0], { name: '@opentelemetry/api', onlyModule: true, alias: expected });
   t.deepEqual(alias[1], { name: '@google/adk', onlyModule: true, alias: adkCommonEntry() });
-  t.is(alias[2], userEntry);
+  t.deepEqual(alias[2], { name: '@google/adk/tools/mcp', onlyModule: true, alias: adkMcpEntry() });
+  t.is(alias[3], userEntry);
 });
 
 test('configureWorker registers model activities, plus the four MCP activities per toolset', (t) => {

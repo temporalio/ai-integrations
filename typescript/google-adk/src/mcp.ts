@@ -44,7 +44,7 @@ import { type ActivityOptions, inWorkflowContext, isCancellation, log, proxyActi
 
 import { underAbortSignal } from './abort';
 import { gateOnConfirmation } from './confirmation';
-import { MCP_TOOLSET_OUTSIDE_WORKFLOW_FAILURE_TYPE } from './error-types';
+import { MCP_RESOURCES_UNSUPPORTED_FAILURE_TYPE, MCP_TOOLSET_OUTSIDE_WORKFLOW_FAILURE_TYPE } from './error-types';
 import { activityOptionsFrom, withDefaultHeartbeatTimeout } from './model';
 
 /**
@@ -87,7 +87,7 @@ export type MCPRequireConfirmation =
   | ((toolName: string, args: Record<string, unknown>, toolContext?: Context) => boolean | Promise<boolean>);
 
 /** Resolves an {@link MCPRequireConfirmation} for one call. @internal */
-function evaluateMCPRequireConfirmation(
+export function evaluateMCPRequireConfirmation(
   gate: MCPRequireConfirmation | undefined,
   toolName: string,
   args: Record<string, unknown>,
@@ -630,7 +630,22 @@ function mcpContentToPart(content: MCPResourceContents): Part {
  * model list and load the MCP server's resources, reading them through the
  * toolset's `<name>-listResources` / `<name>-readResource` Activities. Add the
  * returned tool to the agent's `tools[]` alongside the toolset.
+ *
+ * @throws ApplicationFailure of type `GoogleAdkMCPResourcesUnsupported` if the toolset has no
+ *   `listResources` or `readResource` method, as a `NexusMCPToolset` has none. The failure is
+ *   non-retryable. The tool skips a failed listing or read, so a toolset without them would
+ *   otherwise give the model no resources and no error.
  */
 export function loadMcpResourceTool(toolset: TemporalMCPToolset, options: LoadMcpResourceToolOptions = {}): BaseTool {
+  const candidate = toolset as Partial<Record<'listResources' | 'readResource', unknown>> | null | undefined;
+  if (typeof candidate?.listResources !== 'function' || typeof candidate.readResource !== 'function') {
+    throw ApplicationFailure.create({
+      message:
+        'loadMcpResourceTool needs a toolset with listResources and readResource, such as a ' +
+        'TemporalMCPToolset. A Nexus-backed MCP server serves tools only.',
+      type: MCP_RESOURCES_UNSUPPORTED_FAILURE_TYPE,
+      nonRetryable: true,
+    });
+  }
   return new TemporalLoadMcpResourceTool(toolset, options);
 }

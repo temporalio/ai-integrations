@@ -45,4 +45,8 @@ test('cjsRequireExposesPublicExports', (t) => {
   const testing = require('@temporalio/google-adk/testing');
   t.is(typeof testing.fakeModelProvider, 'function');
   t.is(typeof testing.mockMCPToolset, 'function');
+
+  const nexusMcp = require('@temporalio/google-adk/nexus-mcp');
+  t.is(typeof nexusMcp.NexusMCPToolset, 'function');
+  t.false('NexusMCPToolset' in workflow);
 });

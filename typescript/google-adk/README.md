@@ -309,6 +309,64 @@ server `notifications/cancelled`. Any other toolset with resource methods is
 raced against the signal instead, so the Activity still ends cancelled at once,
 but its request runs on until the toolset's own timeout.
 
+### Nexus-backed MCP tools
+
+`NexusMCPToolset` gets MCP tools from a Nexus service and runs each tool call as
+a Nexus operation from the Workflow. The Worker registers nothing for it. Import
+it from `@temporalio/google-adk/nexus-mcp`, so Workflows that import only
+`@temporalio/google-adk/workflow` do not bundle it.
+
+```typescript
+// workflow
+import { NexusMCPToolset } from '@temporalio/google-adk/nexus-mcp';
+
+const agent = new LlmAgent({
+  name: 'forecaster',
+  model: new TemporalModel('gemini-2.5-flash'),
+  tools: [
+    new NexusMCPToolset({
+      service: 'Weather',
+      endpoint: 'weather-endpoint',
+      nexusOperationOptions: { scheduleToCloseTimeout: '10 minutes' }, // optional
+    }),
+  ],
+});
+```
+
+The service needs a `list_tools` operation and one operation per tool. The
+[`@temporalio/nexus-mcp`](https://github.com/temporalio/nexus-connector-mcp/tree/main/typescript)
+helpers build both from a Nexus service handler. Create the Nexus endpoint
+before Workflows use it. Without it, the server rejects the command that
+schedules the operation, and the Workflow Task fails and retries until the
+endpoint exists or the Workflow times out.
+
+- The tools are ADK's `MCPTool`s, so the model sees the declaration ADK builds
+  from each MCP tool definition. `toolFilter` (names or a `ToolPredicate`) and
+  `prefix` work as on ADK's `MCPToolset`. `requireConfirmation` works as on
+  `TemporalMCPToolset`.
+- ADK calls `getTools` on each model turn, so each turn runs `list_tools`, as
+  ADK's `MCPToolset` lists the tools on each turn.
+- A failed operation returns a tool result with `isError` set.
+- Workflow cancellation, or ADK's abort signal, cancels the operation as its
+  `cancellationType` defines.
+- `nexusOperationOptions` applies to every operation. Without a timeout, each
+  operation gets a one-minute `scheduleToCloseTimeout`. A zero timeout counts as
+  unset. `startToCloseTimeout` does not limit synchronous operations.
+- Bad options and an invalid tool list fail the Workflow with a non-retryable
+  `ApplicationFailure`.
+- MCP resources are not supported. `loadMcpResourceTool` refuses the toolset.
+- `list_tools` must return every tool in one response. The client ignores
+  `nextCursor`. Results are not checked against `outputSchema`.
+- The `list_tools` result (every tool definition and schema), each tool call's
+  arguments and each tool result are recorded in Event History, so the payload
+  size limit applies to them.
+- The toolset installs an `atob` global in its Workflow, because the MCP SDK
+  checks base64 image and audio data with it.
+
+Switching a Workflow between `TemporalMCPToolset` and `NexusMCPToolset` changes
+the commands it schedules, so guard the change with `patched()` or let open runs
+finish first.
+
 ### Activities as tools
 
 Use `activityAsTool` to expose an existing Temporal Activity to the agent:
