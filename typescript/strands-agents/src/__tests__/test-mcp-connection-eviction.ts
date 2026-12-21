@@ -10,7 +10,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { McpClient } from '@strands-agents/sdk';
-import { ApplicationFailure, CancelledFailure } from '@temporalio/common';
+import { ActivityCancellationDetails, ApplicationFailure, CancelledFailure } from '@temporalio/common';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { StrandsPlugin } from '..';
 import { buildCallToolActivity, buildListToolsActivity, McpConnections } from '../temporal-mcp-client';
@@ -271,7 +271,7 @@ test('a cancelled MCP request preserves the session for the next call in the sam
   });
 });
 
-for (const { title, error, reconnect } of [
+for (const { title, error, reconnect, cancelReason, cancelDetails } of [
   {
     title: 'a transport timeout still retires the session if the Activity is also cancelled',
     error: () => new McpError(ErrorCode.RequestTimeout, 'Request timed out', { timeout: 1 }),
@@ -282,13 +282,27 @@ for (const { title, error, reconnect } of [
     error: (reason: unknown) => new McpError(ErrorCode.InternalError, String(reason)),
     reconnect: false,
   },
+  {
+    title: 'a Temporal Activity timeout retires the MCP session',
+    error: (reason: unknown) => new McpError(ErrorCode.RequestTimeout, String(reason)),
+    reconnect: true,
+    cancelReason: 'TIMED_OUT' as const,
+    cancelDetails: new ActivityCancellationDetails({ timedOut: true }),
+  },
+  {
+    title: 'a missing Temporal Activity attempt retires the MCP session',
+    error: (reason: unknown) => new McpError(ErrorCode.RequestTimeout, String(reason)),
+    reconnect: true,
+    cancelReason: 'NOT_FOUND' as const,
+    cancelDetails: new ActivityCancellationDetails({ notFound: true }),
+  },
 ]) {
   test(title, async (t) => {
     const activity = new MockActivityEnvironment();
     const { factory, state } = fakeMcpClients({
       callTool: async (clientId, toolName) => {
         if (toolName === 'cancel') {
-          activity.cancel();
+          activity.cancel(cancelReason, cancelDetails);
           throw error(activity.context.cancellationSignal.reason);
         }
         return { handledBy: clientId };

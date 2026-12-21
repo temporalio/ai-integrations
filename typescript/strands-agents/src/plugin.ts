@@ -24,7 +24,6 @@ import {
   describeValue,
   MCP_CONNECTION_IDLE_MS,
   type McpClientFactory,
-  type McpClientRegistration,
   McpConnections,
 } from './temporal-mcp-client';
 
@@ -157,32 +156,34 @@ export class StrandsPlugin extends SimplePlugin {
       activitySources.set(fn, [name, ...modelSources]);
     }
 
-    const mcpClients = new Map(Object.entries(options.mcpClients ?? {}));
-    const mcpClientsWithFactoryArgument = new Map(Object.entries(options.mcpClientsWithFactoryArgument ?? {}));
+    const registrations = [
+      ...Object.entries(options.mcpClients ?? {}).map(([server, factory]) => ({
+        server,
+        factory,
+        withFactoryArgument: false as const,
+      })),
+      ...Object.entries(options.mcpClientsWithFactoryArgument ?? {}).map(([server, factory]) => ({
+        server,
+        factory,
+        withFactoryArgument: true as const,
+      })),
+    ];
     const idleMs = msOptionalToNumber(options.mcpConnectionIdleTimeout);
     // This plugin's own MCP connections: the Workers that share this instance share
     // them, and another StrandsPlugin opens its own, even for the same server name.
     const connections = new McpConnections(idleMs);
-    for (const [server, factory] of [...mcpClients, ...mcpClientsWithFactoryArgument]) {
+    for (const registration of registrations) {
+      const { server, factory } = registration;
       // Fail when the Worker is built, not in every MCP Activity.
       if (typeof factory !== 'function') {
         throw new TypeError(`MCP client factory '${server}' is ${describeValue(factory)}, not a function.`);
       }
-    }
-
-    for (const server of new Set([...mcpClients.keys(), ...mcpClientsWithFactoryArgument.keys()])) {
-      // Register both Activity pairs so a mismatched handle gets a non-retryable configuration error.
-      const registrations: McpClientRegistration[] = [
-        { withFactoryArgument: false, factory: mcpClients.get(server) },
-        { withFactoryArgument: true, factory: mcpClientsWithFactoryArgument.get(server) },
-      ];
-      for (const registration of registrations) {
-        const listTools = buildListToolsActivity(server, registration, connections);
-        const callTool = buildCallToolActivity(server, registration, connections);
-        for (const fn of [listTools, callTool]) {
-          activities[fn.name] = fn;
-          activitySources.set(fn, [fn.name, registration.factory, idleMs ?? MCP_CONNECTION_IDLE_MS]);
-        }
+      // An unregistered variant can retry on another Worker with the matching factory.
+      const listTools = buildListToolsActivity(server, registration, connections);
+      const callTool = buildCallToolActivity(server, registration, connections);
+      for (const fn of [listTools, callTool]) {
+        activities[fn.name] = fn;
+        activitySources.set(fn, [fn.name, factory, idleMs ?? MCP_CONNECTION_IDLE_MS]);
       }
     }
 

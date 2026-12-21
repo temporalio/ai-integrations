@@ -65,32 +65,26 @@ test('StrandsPlugin refuses to replace a different Activity with the same name',
   t.is(typeof both['gamma-callTool'], 'function');
 });
 
-test('MCP Activities reject mismatched factory arguments before opening a connection', async (t) => {
+test('MCP Activities register only configured factories and reject mismatched arguments', async (t) => {
   let factoryCalls = 0;
   const factory = () => {
     factoryCalls++;
     return new StubMcpClient([]);
   };
   const plugin = new StrandsPlugin({
-    mcpClients: { shared: factory },
-    mcpClientsWithFactoryArgument: { scoped: factory },
+    mcpClients: { shared: factory, both: factory },
+    mcpClientsWithFactoryArgument: { scoped: factory, both: factory },
   });
   type Activity = (input: { factoryArgument?: string; toolName: string; args: object }) => Promise<unknown>;
   const activities = plugin.configureWorker({ taskQueue: 'q' } as WorkerOptions).activities as Record<string, Activity>;
   const tool = { toolName: 'echo', args: {} };
 
   for (const operation of ['listTools', 'callTool']) {
+    t.false(Object.hasOwn(activities, `shared-${operation}WithFactoryArgument`));
+    t.false(Object.hasOwn(activities, `scoped-${operation}`));
+    t.is(typeof activities[`both-${operation}`], 'function');
+    t.is(typeof activities[`both-${operation}WithFactoryArgument`], 'function');
     const cases = [
-      {
-        name: `shared-${operation}WithFactoryArgument`,
-        input: { ...tool, factoryArgument: 'caller' },
-        message: "No factory for MCP server 'shared' is registered in StrandsPlugin.mcpClientsWithFactoryArgument.",
-      },
-      {
-        name: `scoped-${operation}`,
-        input: tool,
-        message: "No factory for MCP server 'scoped' is registered in StrandsPlugin.mcpClients.",
-      },
       {
         name: `shared-${operation}`,
         input: { ...tool, factoryArgument: 'caller' },

@@ -380,8 +380,8 @@ export function callToolActivityName(server: string, withFactoryArgument: boolea
 export type McpClientFactory = (factoryArgument: unknown) => McpClient;
 
 export type McpClientRegistration =
-  | { withFactoryArgument: false; factory: (() => McpClient) | undefined }
-  | { withFactoryArgument: true; factory: McpClientFactory | undefined };
+  | { withFactoryArgument: false; factory: () => McpClient }
+  | { withFactoryArgument: true; factory: McpClientFactory };
 
 /** Validates and snapshots the argument before it can be changed or encoded as a payload. */
 export function copyFactoryArgument(server: string, argument: JSONValue | undefined): JSONValue | undefined {
@@ -615,13 +615,6 @@ export class McpConnections {
         'MCPClientFactoryArgumentError'
       );
     }
-    if (factory === undefined) {
-      const option = withFactoryArgument ? 'mcpClientsWithFactoryArgument' : 'mcpClients';
-      throw ApplicationFailure.nonRetryable(
-        `No factory for MCP server '${server}' is registered in StrandsPlugin.${option}.`,
-        'MCPClientFactoryArgumentError'
-      );
-    }
     const { key, argument } = connectionParameters(server, factoryArgument);
     let record = this.records.get(key);
     if (record === undefined) {
@@ -706,10 +699,16 @@ function isMcpRequestCancellation(err: unknown, signal: AbortSignal): boolean {
   if (err === reason || isAbortError(err)) return true;
   if (!(err instanceof Error)) return false;
   if (err.cause !== undefined && err.cause === reason) return true;
-  // MCP SDK 1.x wraps request aborts as RequestTimeout and aborts between task polls
-  // as InternalError. A wrapper for this cancellation carries the signal's reason.
-  if (err.name !== 'McpError' || !('code' in err)) return false;
-  return (err.code === -32001 || err.code === -32603) && err.message === `MCP error ${err.code}: ${String(reason)}`;
+  if (!('code' in err)) return false;
+  // Both SDK majors put the abort reason in their timeout wrapper. Match the
+  // reason as well as the code to distinguish it from an MCP request timeout.
+  if (err.name === 'SdkError') return err.code === 'REQUEST_TIMEOUT' && err.message === String(reason);
+  // MCP SDK 1.x also wraps aborts between task polls as InternalError.
+  return (
+    err.name === 'McpError' &&
+    (err.code === -32001 || err.code === -32603) &&
+    err.message === `MCP error ${err.code}: ${String(reason)}`
+  );
 }
 
 /**
@@ -751,8 +750,10 @@ export function buildCallToolActivity(
         throw err;
       }
     } finally {
-      // Closes the connection if it was retired and this was the last in-flight
-      // call; otherwise lets idle eviction resume.
+      // A heartbeat after a server-side timeout can report that the attempt
+      // was not found. Retire the potentially stalled session in either case.
+      const cancellation = ctx.cancellationDetails;
+      if (cancellation?.timedOut || cancellation?.notFound) connections.retire(record);
       connections.release(record);
     }
   });
