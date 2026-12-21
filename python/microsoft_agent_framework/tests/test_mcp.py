@@ -529,24 +529,15 @@ async def test_mcp_factory_failure(client: Client, kind: str, attempts: int) -> 
     assert started.attempt == attempts
 
 
-def test_provider_passes_heartbeat_timeout_only_when_set(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import temporalio.mcp
-
-    configs: list[dict[str, Any]] = []
-
-    class Recorder:
-        def __init__(
-            self, server: str, *, activity_config: Any, cache_tools_list: bool
-        ):
-            configs.append(dict(activity_config))
-
-    monkeypatch.setattr(temporalio.mcp, "TemporalMCPClient", Recorder)
-    TemporalMCPToolProvider("echo")
-    TemporalMCPToolProvider("echo", heartbeat_timeout=timedelta(seconds=3))
-    TemporalMCPToolProvider("echo", heartbeat_timeout=None)
-    default, three_seconds, off = configs
+def test_provider_passes_heartbeat_timeout_only_when_set() -> None:
+    default, three_seconds, off = (
+        dict(provider._activity_config)  # pyright: ignore[reportPrivateUsage]
+        for provider in (
+            TemporalMCPToolProvider("echo"),
+            TemporalMCPToolProvider("echo", heartbeat_timeout=timedelta(seconds=3)),
+            TemporalMCPToolProvider("echo", heartbeat_timeout=None),
+        )
+    )
     # Left unset, the key is absent so temporalio-mcp applies its own default;
     # a value, including an explicit None, reaches temporalio-mcp as given.
     assert "heartbeat_timeout" not in default

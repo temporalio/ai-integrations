@@ -17,7 +17,9 @@ from agent_framework import (
 )
 from agent_framework.exceptions import ToolExecutionException
 
+from temporalio import workflow
 from temporalio.common import Priority, RetryPolicy
+from temporalio.exceptions import ApplicationError
 from temporalio.microsoft_agent_framework.workflow import (
     ApprovalMode,
     MicrosoftAgentFrameworkWorkflowError,
@@ -71,6 +73,13 @@ class TemporalMCPToolProvider(ContextProvider):
     to content. Server prompts are not loaded, a result's ``_meta`` is not
     carried, and there is no ``tool_result_content`` choice.
 
+    When the worker registers the server as a ``temporalio.mcp.NexusService``,
+    the provider lists and calls its tools as Nexus operations from the
+    workflow, with no Activity. The Nexus operation options come from the
+    ``NexusService``. The activity options below are refused there with a
+    non-retryable ``ApplicationError`` of type ``MCPUnsupportedOption`` before
+    any operation starts.
+
     The activity options apply to every MCP Activity of this provider;
     ``summary`` defaults to the server name. Without ``start_to_close_timeout``
     or ``schedule_to_close_timeout`` the ``temporalio-mcp`` default of one
@@ -98,10 +107,10 @@ class TemporalMCPToolProvider(ContextProvider):
         start_to_close_timeout: timedelta | None = None,
         heartbeat_timeout: timedelta | None | _Unset = _UNSET,
         retry_policy: RetryPolicy | None = None,
-        cancellation_type: ActivityCancellationType = ActivityCancellationType.TRY_CANCEL,
+        cancellation_type: ActivityCancellationType | _Unset = _UNSET,
         versioning_intent: VersioningIntent | None = None,
         summary: str | None = None,
-        priority: Priority = Priority.default,
+        priority: Priority | _Unset = _UNSET,
     ) -> None:
         """Configure the server name, tool naming and filtering, and activity options.
 
@@ -151,22 +160,73 @@ class TemporalMCPToolProvider(ContextProvider):
             schedule_to_start_timeout=schedule_to_start_timeout,
             start_to_close_timeout=start_to_close_timeout,
             retry_policy=retry_policy,
-            cancellation_type=cancellation_type,
+            cancellation_type=ActivityCancellationType.TRY_CANCEL
+            if isinstance(cancellation_type, _Unset)
+            else cancellation_type,
             versioning_intent=versioning_intent,
             summary=summary if summary is not None else server,
-            priority=priority,
+            priority=Priority.default if isinstance(priority, _Unset) else priority,
         )
         if not isinstance(heartbeat_timeout, _Unset):
             # temporalio-mcp applies its 10-second default when the key is
             # absent and keeps an explicit None, which turns heartbeats off, so
             # the key is set only when the caller chose a value.
             activity_config["heartbeat_timeout"] = heartbeat_timeout
-        self._client: TemporalMCPClient = TemporalMCPClient(
-            server,
-            activity_config=activity_config,
-            # This provider decides when to list; the durable client never caches.
-            cache_tools_list=False,
-        )
+        self._activity_config = activity_config
+        # The activity options the caller set. A Nexus registration runs no
+        # Activity, so it refuses them instead of ignoring them. None is the
+        # default of the first group; heartbeat_timeout=None turns heartbeats
+        # off, so the second group uses _UNSET.
+        self._given_activity_options = [
+            name
+            for name, value in (
+                ("task_queue", task_queue),
+                ("schedule_to_close_timeout", schedule_to_close_timeout),
+                ("schedule_to_start_timeout", schedule_to_start_timeout),
+                ("start_to_close_timeout", start_to_close_timeout),
+                ("retry_policy", retry_policy),
+                ("versioning_intent", versioning_intent),
+                ("summary", summary),
+            )
+            if value is not None
+        ] + [
+            name
+            for name, value in (
+                ("heartbeat_timeout", heartbeat_timeout),
+                ("cancellation_type", cancellation_type),
+                ("priority", priority),
+            )
+            if not isinstance(value, _Unset)
+        ]
+        # Built on first use in the workflow, where the worker's registration
+        # tells an Activity route from a Nexus route.
+        self._mcp_client_type = TemporalMCPClient
+        self._mcp_client: TemporalMCPClient | None = None
+
+    @property
+    def _client(self) -> TemporalMCPClient:
+        if self._mcp_client is not None:
+            return self._mcp_client
+        if _uses_nexus(self._server):
+            if self._given_activity_options:
+                raise ApplicationError(
+                    f"TemporalMCPToolProvider({self._server!r}) got "
+                    f"{', '.join(self._given_activity_options)}, but the worker "
+                    "registers the server as a NexusService, which runs no Activity. "
+                    "Set Nexus operation options on the NexusService instead.",
+                    type="MCPUnsupportedOption",
+                    non_retryable=True,
+                )
+            client = self._mcp_client_type(self._server, cache_tools_list=False)
+        else:
+            client = self._mcp_client_type(
+                self._server,
+                activity_config=self._activity_config,
+                # This provider decides when to list; the durable client never caches.
+                cache_tools_list=False,
+            )
+        self._mcp_client = client
+        return client
 
     @property
     def server(self) -> str:
@@ -270,6 +330,17 @@ class TemporalMCPToolProvider(ContextProvider):
 
 _NAME_OUTSIDE_SAFE_SET = re.compile(r"[^A-Za-z0-9_.-]")
 _NAME_SEPARATORS = "_.-"
+
+
+def _uses_nexus(server: str) -> bool:
+    """Return whether the worker registers ``server`` as a ``NexusService``."""
+    try:
+        from temporalio.mcp._nexus import _registration_key
+    except ImportError:
+        # A temporalio-mcp release without NexusService.
+        return False
+    registration = workflow.extern_functions().get(_registration_key(server))
+    return registration is not None and registration() is not None
 
 
 def _normalize_name(name: str) -> str:
