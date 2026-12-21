@@ -23,7 +23,6 @@ import {
   proxyActivities,
   setHandler,
   sleep,
-  type EventGroupMarker,
 } from '@temporalio/workflow';
 import { WorkflowStream } from '@temporalio/workflow-streams/workflow';
 import {
@@ -625,9 +624,9 @@ export async function nexusMcpAbortWorkflow(
  * list. The server keeps its own copy, so list_tools schedules with the marker only.
  */
 export async function nexusMcpEventGroupsWorkflow(server: NexusMCPServerOptions): Promise<string[]> {
-  const eventGroups: EventGroupMarker[] = [createEventGroup('weather tools')];
+  const eventGroups = [createEventGroup('weather tools')];
   const nexusServer = new NexusMCPServer({ ...server, nexusOperationOptions: { eventGroups } });
-  eventGroups.push('not a marker' as unknown as EventGroupMarker);
+  eventGroups.push('not a marker' as unknown as (typeof eventGroups)[number]);
   return Object.keys(await nexusServer.tools()).sort();
 }
 
