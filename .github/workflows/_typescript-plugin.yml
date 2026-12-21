@@ -94,13 +94,16 @@ jobs:
       - name: Lint and test
         run: cd "$PLUGIN_DIR" && make lint && make test
       - name: Build and verify npm package
-        if: matrix.dist
+        if: matrix.os == 'ubuntu-latest'
         run: |
           cd "$PLUGIN_DIR"
           make build
           python3 ../../scripts/ci/check_npm_package.py --plugin-dir .
       - name: Smoke-test npm tarball
-        if: matrix.dist && (inputs.deps == 'latest' || inputs.version != '')
+        if: >-
+          matrix.os == 'ubuntu-latest' &&
+          (github.event_name == 'pull_request' || github.event_name == 'merge_group' ||
+          inputs.deps == 'latest' || inputs.version != '')
         run: cd "$PLUGIN_DIR" && node ../_shared/smoke.mjs
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: matrix.dist && inputs.artifact-name != ''

@@ -1,11 +1,12 @@
 import type { ProviderV4 } from '@ai-sdk/provider';
 import { SimplePlugin } from '@temporalio/plugin';
 import type { BundleOptions, Worker, WorkerOptions } from '@temporalio/worker';
-import type { Duration } from '@temporalio/common/lib/time';
-import { createActivities, _evictMcpConnectionsForServer } from './activities';
-import type { CreateActivitiesOptions } from './activities';
-import { refuseLaterReplacement, refuseReplacedActivities } from './activity-sources';
-import type { McpClientFactories } from './mcp';
+import type { Duration } from '@temporalio/common';
+import { requireFromPlugin } from './node-require.cjs';
+import { createActivities, _evictMcpConnectionsForServer } from './activities.js';
+import type { CreateActivitiesOptions } from './activities.js';
+import { refuseLaterReplacement, refuseReplacedActivities } from './activity-sources.js';
+import type { McpClientFactories } from './mcp.js';
 
 /**
  * Options for the AI SDK plugin
@@ -39,8 +40,7 @@ export interface AiSdkPluginOptions {
 /** Reads this package's version, which worker heartbeats report. Empty if it can't be read. */
 function packageVersion(): string {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return (require('../package.json') as { version?: string }).version ?? '';
+    return (requireFromPlugin('../package.json') as { version?: string }).version ?? '';
   } catch {
     return '';
   }
@@ -119,7 +119,7 @@ export class AiSdkPlugin extends SimplePlugin {
     // ...) exist before `ai` is evaluated (it defines `class ... extends
     // TransformStream` at module scope), making the relative import order of
     // `@temporalio/vercel-ai-sdk/workflow` and `ai` in workflow code irrelevant.
-    const polyfillPath = require.resolve('./preload-polyfills');
+    const polyfillPath = requireFromPlugin.resolve('./preload-polyfills.js');
     const baseOptions = super.configureBundler(options);
     const existingHook = baseOptions.webpackConfigHook;
     return {

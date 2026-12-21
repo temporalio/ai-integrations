@@ -4,5 +4,5 @@
  * @module
  */
 
-export { LangSmithPlugin } from './plugin';
-export type { LangSmithPluginOptions } from './plugin';
+export { LangSmithPlugin } from './plugin.js';
+export type { LangSmithPluginOptions } from './plugin.js';

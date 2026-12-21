@@ -1,73 +1,89 @@
 import { EnvValueReference, registerEnvValueReference, type Environment } from '@openai/agents-core/sandbox';
 import { ApplicationFailure } from '@temporalio/common';
 
-let workerEnvVarContext: (() => readonly string[] | undefined) | undefined;
+type ReferenceRegistry = Pick<
+  typeof import('@openai/agents-core/sandbox'),
+  'EnvValueReference' | 'registerEnvValueReference'
+>;
+type WorkerEnvValueConstructor = new (name: string) => EnvValueReference;
 
-export function registerWorkerEnvVarContext(context: () => readonly string[] | undefined): void {
-  workerEnvVarContext ??= context;
+interface WorkerEnvValueState {
+  types: WeakMap<typeof EnvValueReference, WorkerEnvValueConstructor>;
+  allowlists: WeakMap<Environment, readonly string[]>;
+  context?: () => readonly string[] | undefined;
 }
 
-/**
- * Returns the value of an allowlisted Worker environment variable, the empty
- * string if it is unset or empty, or `undefined` if the allowlist does not cover it.
- *
- * @internal
- */
-export function readWorkerEnvVar(name: string, resolvable: readonly string[]): string | undefined {
+// Each SDK loader has its own reference registry. The integration builds share their registrations and allowlists.
+const workerEnvValueKey = Symbol.for('@temporalio/openai-agents.workerEnvValues');
+const scope = globalThis as typeof globalThis & { [workerEnvValueKey]?: WorkerEnvValueState };
+const state: WorkerEnvValueState = (scope[workerEnvValueKey] ??= { types: new WeakMap(), allowlists: new WeakMap() });
+
+export function registerWorkerEnvVarContext(context: () => readonly string[] | undefined): void {
+  state.context ??= context;
+}
+
+/** Returns the value of an allowlisted variable, or an empty string if it is unset. */
+function readWorkerEnvVar(name: string, resolvable: readonly string[]): string | undefined {
   if (!resolvable.includes('*') && !resolvable.includes(name)) return undefined;
   const value = process.env[name];
   return typeof value === 'string' ? value : '';
 }
 
-class WorkerEnvValue extends EnvValueReference {
-  static readonly type = 'temporal.worker-env-value';
+export function registerWorkerEnvValueType({
+  EnvValueReference: BaseReference,
+  registerEnvValueReference: registerReference,
+}: ReferenceRegistry): WorkerEnvValueConstructor {
+  const registered = state.types.get(BaseReference);
+  if (registered) return registered;
 
-  constructor(
-    readonly name: string,
-    private resolvableWorkerEnvVars: readonly string[] = workerEnvVarContext?.() ?? []
-  ) {
-    super();
+  class WorkerEnvValue extends BaseReference {
+    static readonly type = 'temporal.worker-env-value';
+
+    constructor(readonly name: string) {
+      super();
+      state.allowlists.set(this, state.context?.() ?? []);
+    }
+
+    serialize(): Record<string, unknown> {
+      return { name: this.name };
+    }
+
+    async resolve(): Promise<string> {
+      const value = readWorkerEnvVar(this.name, state.allowlists.get(this) ?? []);
+      if (value === undefined) {
+        throw ApplicationFailure.create({
+          message:
+            `Cannot resolve Worker environment variable '${this.name}': it is not in the OpenAIAgentsPlugin ` +
+            "'resolvableWorkerEnvVars' allowlist.",
+          type: 'WorkerEnvValueError',
+          nonRetryable: true,
+        });
+      }
+      return value;
+    }
   }
 
-  bind(names: readonly string[]): void {
-    this.resolvableWorkerEnvVars = names;
-  }
-
-  serialize(): Record<string, unknown> {
-    return { name: this.name };
-  }
-
-  async resolve(): Promise<string> {
-    const value = readWorkerEnvVar(this.name, this.resolvableWorkerEnvVars);
-    if (value === undefined) {
+  registerReference(WorkerEnvValue, (payload) => {
+    if (typeof payload.name !== 'string') {
       throw ApplicationFailure.create({
-        message:
-          `Cannot resolve Worker environment variable '${this.name}': it is not in the OpenAIAgentsPlugin ` +
-          "'resolvableWorkerEnvVars' allowlist.",
+        message: `A persisted Worker environment value must name a variable: got ${typeof payload.name}, not a string.`,
         type: 'WorkerEnvValueError',
         nonRetryable: true,
       });
     }
-    return value;
-  }
+    return new WorkerEnvValue(payload.name);
+  });
+  state.types.set(BaseReference, WorkerEnvValue);
+  return WorkerEnvValue;
 }
+
+const WorkerEnvValue = registerWorkerEnvValueType({ EnvValueReference, registerEnvValueReference });
 
 export function bindWorkerEnvVarReferences(environment: Record<string, Environment>, names: readonly string[]): void {
   for (const value of Object.values(environment)) {
-    if (value instanceof WorkerEnvValue) value.bind(names);
+    if (state.allowlists.has(value)) state.allowlists.set(value, names);
   }
 }
-
-registerEnvValueReference(WorkerEnvValue, (payload) => {
-  if (typeof payload.name !== 'string') {
-    throw ApplicationFailure.create({
-      message: `A persisted Worker environment value must name a variable: got ${typeof payload.name}, not a string.`,
-      type: 'WorkerEnvValueError',
-      nonRetryable: true,
-    });
-  }
-  return new WorkerEnvValue(payload.name);
-});
 
 /**
  * Returns a Manifest environment value that names a Worker environment variable

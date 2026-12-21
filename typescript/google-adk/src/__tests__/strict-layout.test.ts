@@ -35,6 +35,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -182,6 +183,10 @@ function buildStrictLayout(root: string, packedPlugin: string): StrictLayout {
   // hoisted fallback (`node_modules/.pnpm/node_modules`).
   linkDirectory(plugin, path.join(root, 'node_modules', manifest.name));
   linkDirectory(adk, path.join(root, 'node_modules', ADK_PACKAGE));
+  linkDirectory(
+    realpathSync(path.join(pluginDir, 'node_modules', '@temporalio/testing')),
+    path.join(root, 'node_modules', '@temporalio/testing'),
+  );
   writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'consumer', private: true }));
   return { root, plugin, adk, adkManifest };
 }
@@ -214,30 +219,97 @@ writeFileSync(output, JSON.stringify(report));
 `;
 
 /**
- * The same probe as an ES module of the consumer: Node's ESM loader hands the
- * plugin's CommonJS entry to its CommonJS loader, whose resolutions the hook
- * sees, so the plugin loads, and ADK's own ES module build, imported directly
- * afterwards, is resolved by the ESM loader alone, which the hook does not
- * reach.
+ * Load both native ESM entries and exercise the plugin's default model provider
+ * against the registry the consumer uses.
  */
 const ESM_PROBE_SOURCE = `
-import { createRequire } from 'node:module';
 import { writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 const [entry, output] = process.argv.slice(2);
 const report = {};
 try {
   const loaded = await import(entry);
   report.exports = Object.keys(loaded).sort();
-  const require = createRequire(import.meta.url);
-  report.adkLoaded = typeof require('@google/adk').LlmAgent === 'function';
-  report.adkUuid = createRequire(require.resolve('@google/adk')).resolve('uuid');
-  report.pluginUuid = createRequire(require.resolve('@temporalio/google-adk')).resolve('uuid');
-  try {
-    await import('@google/adk');
-    report.adkAsEsm = 'loaded';
-  } catch (err) {
-    report.adkAsEsm = err.code;
+  const { BaseLlm, Gemini, LlmAgent, LLMRegistry } = await import('@google/adk');
+  report.adkLoaded = typeof LlmAgent === 'function';
+  if (loaded.TemporalModel) {
+    report.nativeModel = new loaded.TemporalModel('strict-layout-model') instanceof BaseLlm;
   }
+  if (loaded.FakeLlm) {
+    report.nativeModel = new loaded.FakeLlm() instanceof BaseLlm;
+  }
+  if (loaded.GoogleAdkPlugin) {
+    class RegisteredModel extends BaseLlm {
+      static supportedModels = ['strict-layout-model'];
+      async *generateContentAsync() {
+        yield { content: { role: 'model', parts: [{ text: 'native registry' }] } };
+      }
+    }
+    LLMRegistry.register(RegisteredModel);
+    const { MockActivityEnvironment } = await import('@temporalio/testing');
+    const { activities } = new loaded.GoogleAdkPlugin().configureWorker({ taskQueue: 'test' });
+    const invokeModel = async (model) => {
+      const responses = await new MockActivityEnvironment().run(activities['adk-invokeModel'], {
+        model,
+        request: { contents: [] },
+      });
+      return responses[0]?.content?.parts?.[0]?.text;
+    };
+    report.modelReply = await invokeModel('strict-layout-model');
+    const { BaseLlm: CommonJsBaseLlm, Gemini: CommonJsGemini, LLMRegistry: commonJsRegistry } =
+      createRequire(import.meta.url)('@google/adk');
+    // Construct both stock model classes without reaching a provider. Use a
+    // different name for the override because ADK caches resolved model names.
+    process.env.GOOGLE_GENAI_API_KEY = 'strict-layout-test';
+    Gemini.prototype.generateContentAsync = async function* () {
+      yield { content: { role: 'model', parts: [{ text: 'native built-in' }] } };
+    };
+    CommonJsGemini.prototype.generateContentAsync = async function* () {
+      yield { content: { role: 'model', parts: [{ text: 'commonjs built-in' }] } };
+    };
+    report.builtInReply = await invokeModel('gemini-2.5-pro');
+
+    class CommonJsModel extends CommonJsBaseLlm {
+      static supportedModels = ['strict-layout-commonjs-model', ...CommonJsGemini.supportedModels];
+      async *generateContentAsync() {
+        yield { content: { role: 'model', parts: [{ text: 'commonjs registry' }] } };
+      }
+    }
+    commonJsRegistry.register(CommonJsModel);
+    report.commonJsModelReply = await invokeModel('strict-layout-commonjs-model');
+    report.builtInOverrideReply = await invokeModel('gemini-2.5-flash');
+  }
+} catch (err) {
+  report.error = { code: err.code, message: err.message };
+}
+writeFileSync(output, JSON.stringify(report));
+`;
+
+// Exercise the asynchronous resolver even when the test runner has registerHooks.
+const ASYNC_HOOKS_PROBE_SOURCE = `
+import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { writeFileSync } from 'node:fs';
+const [entry, output, format] = process.argv.slice(2);
+const require = createRequire(import.meta.url);
+require('node:module').registerHooks = undefined;
+syncBuiltinESMExports();
+
+const load = format === 'esm' ? (name) => import(name) : require;
+const report = {};
+try {
+  const { GoogleAdkPlugin } = await load(entry);
+  const { Gemini } = await load('@google/adk');
+  const { MockActivityEnvironment } = await import('@temporalio/testing');
+  process.env.GOOGLE_GENAI_API_KEY = 'strict-layout-test';
+  Gemini.prototype.generateContentAsync = async function* () {
+    yield { content: { role: 'model', parts: [{ text: 'built-in via async hooks' }] } };
+  };
+  const { activities } = new GoogleAdkPlugin().configureWorker({ taskQueue: 'test' });
+  const responses = await new MockActivityEnvironment().run(activities['adk-invokeModel'], {
+    model: 'gemini-2.5-flash',
+    request: { contents: [] },
+  });
+  report.builtInReply = responses[0]?.content?.parts?.[0]?.text;
 } catch (err) {
   report.error = { code: err.code, message: err.message };
 }
@@ -250,7 +322,11 @@ interface ProbeReport {
   adkUuid?: string;
   pluginUuid?: string;
   aliases?: Record<string, string>;
-  adkAsEsm?: string;
+  nativeModel?: boolean;
+  modelReply?: string;
+  commonJsModelReply?: string;
+  builtInReply?: string;
+  builtInOverrideReply?: string;
   error?: { code?: string; message: string };
 }
 
@@ -267,9 +343,9 @@ function consumerEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-function probe(layout: StrictLayout, entry: string, script = 'probe.cjs'): ProbeReport {
-  const output = path.join(layout.root, `${entry.replace(/[^a-z]+/gi, '-')}-${script.replace('.', '-')}.json`);
-  const result = spawnSync(process.execPath, [path.join(layout.root, script), entry, output], {
+function probe(layout: StrictLayout, entry: string, script = 'probe.cjs', format = ''): ProbeReport {
+  const output = path.join(layout.root, `${entry.replace(/[^a-z]+/gi, '-')}-${script.replace('.', '-')}${format}.json`);
+  const result = spawnSync(process.execPath, [path.join(layout.root, script), entry, output, format], {
     cwd: layout.root,
     env: consumerEnv(),
     encoding: 'utf8',
@@ -290,12 +366,13 @@ test.before(() => {
   layout = buildStrictLayout(path.join(workspace, 'consumer'), extracted);
   writeFileSync(path.join(layout.root, 'probe.cjs'), PROBE_SOURCE);
   writeFileSync(path.join(layout.root, 'probe.mjs'), ESM_PROBE_SOURCE);
+  writeFileSync(path.join(layout.root, 'probe-async-hooks.mjs'), ASYNC_HOOKS_PROBE_SOURCE);
 });
 
 test.after.always(() => {
   // The links lead into the plugin checkout: each goes as a link first, so
   // that the removal of the workspace has none left to follow.
-  for (const link of links) rmSync(link, { force: true });
+  for (const link of links) unlinkSync(link);
   if (workspace) rmSync(workspace, { recursive: true, force: true });
 });
 
@@ -350,15 +427,31 @@ for (const [label, entry, exported] of [
   });
 }
 
-// An ES module of the consumer loads the plugin the same way; ADK's own ES module build stays out of reach (E2E)
-test('strictLayoutEsmConsumerLoadsTheMainEntry', (t) => {
-  const report = probe(layout, PLUGIN_PACKAGE, 'probe.mjs');
-  t.is(report.error, undefined, report.error && `${report.error.code}: ${report.error.message}`);
-  t.true(report.exports?.includes('GoogleAdkPlugin'));
-  t.true(report.adkLoaded);
-  const pluginUuid = createRequire(path.join(layout.plugin, 'package.json')).resolve('uuid');
-  t.is(report.pluginUuid, pluginUuid);
-  t.is(report.adkUuid, pluginUuid);
-  const adkImportsUuid = layout.adkManifest.dependencies?.uuid === undefined && adkRequiresUuid(layout.adk);
-  t.is(report.adkAsEsm, adkImportsUuid ? 'ERR_MODULE_NOT_FOUND' : 'loaded');
-});
+for (const [label, entry, exported] of [
+  ['Main', PLUGIN_PACKAGE, 'GoogleAdkPlugin'],
+  ['Workflow', `${PLUGIN_PACKAGE}/workflow`, 'TemporalModel'],
+  ['Testing', `${PLUGIN_PACKAGE}/testing`, 'fakeModelProvider'],
+] as const) {
+  test(`strictLayoutEsmConsumerLoads${label}Entry`, (t) => {
+    const report = probe(layout, entry, 'probe.mjs');
+    t.is(report.error, undefined, report.error && `${report.error.code}: ${report.error.message}`);
+    t.true(report.exports?.includes(exported));
+    t.true(report.adkLoaded);
+    if (label === 'Main') {
+      t.is(report.modelReply, 'native registry');
+      t.is(report.commonJsModelReply, 'commonjs registry');
+      t.is(report.builtInReply, 'native built-in');
+      t.is(report.builtInOverrideReply, 'commonjs registry');
+    } else {
+      t.true(report.nativeModel);
+    }
+  });
+}
+
+for (const format of ['esm', 'cjs']) {
+  test(`strictLayoutLoads${format.toUpperCase()}WorkerWithoutSyncHooks`, (t) => {
+    const report = probe(layout, PLUGIN_PACKAGE, 'probe-async-hooks.mjs', format);
+    t.is(report.error, undefined, report.error?.message);
+    t.is(report.builtInReply, 'built-in via async hooks');
+  });
+}

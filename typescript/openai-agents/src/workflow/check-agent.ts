@@ -12,10 +12,10 @@ import {
 import type { SandboxRunConfig } from '@openai/agents-core/sandbox';
 import { ApplicationFailure } from '@temporalio/common';
 import { inWorkflowContext } from '@temporalio/workflow';
-import { refuseTracingApiKey } from '../common/headers';
-import { ActivityBackedModelProvider } from './activity-backed-model';
-import { type AgentToolRecord, checkAgentToolOptions, getAgentToolRecord, isUnrecordedAgentTool } from './agent-tools';
-import { TemporalSandboxClient, validateTemporalSandboxClient } from './sandbox-client';
+import { refuseTracingApiKey } from '../common/headers.js';
+import { ActivityBackedModelProvider } from './activity-backed-model.js';
+import { type AgentToolRecord, checkAgentToolOptions, getAgentToolRecord, isUnrecordedAgentTool } from './agent-tools.js';
+import { TemporalSandboxClient, validateTemporalSandboxClient } from './sandbox-client.js';
 
 /**
  * Checks an agent graph before a run, without changing it: the agents reached through handoffs and

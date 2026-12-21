@@ -9,7 +9,7 @@ import { RunTree, type RunTreeConfig, type WriteReplica } from 'langsmith/run_tr
 import type { Logger } from '@temporalio/common';
 import type { Sinks } from '@temporalio/workflow';
 import type { InjectedSinks } from '@temporalio/worker';
-import { bindReplicaCredentials, type ReplicaRouting } from './routing';
+import { bindReplicaCredentials, type ReplicaRouting } from './routing.js';
 
 /** Plain-JSON description of a LangSmith run crossing the isolate→worker boundary. */
 export interface SerializedRun {

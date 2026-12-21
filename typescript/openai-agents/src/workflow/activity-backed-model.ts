@@ -25,7 +25,7 @@ import {
   STREAMING_TOPIC_NOT_CONFIGURED,
   type ModelActivityOptions,
   type ModelSummaryProvider,
-} from '../common/model-activity-options';
+} from '../common/model-activity-options.js';
 import {
   fromSerializedStreamEvent,
   type InvokeModelActivityInput,
@@ -34,7 +34,7 @@ import {
   type SerializedModelRequest,
   type SerializedModelResponse,
   type SerializedStreamEvent,
-} from '../common/serialized-model';
+} from '../common/serialized-model.js';
 
 export function toSerializedModelRequest(request: ModelRequest): SerializedModelRequest {
   return {
@@ -118,10 +118,7 @@ export class ActivityBackedModel implements Model {
       span.spanData.model = this.modelName;
 
       const agent = this.run?.agent();
-      const input: InvokeModelActivityInput = {
-        modelName: this.modelName,
-        request: this.toWire(request, agent),
-      };
+      const input = this.toActivityInput(request, agent);
 
       const modelSummary = this.modelParams.summary;
       if (modelSummary && typeof modelSummary !== 'string') {
@@ -156,8 +153,7 @@ export class ActivityBackedModel implements Model {
 
     const agent = this.run?.agent();
     const input: InvokeModelStreamActivityInput = {
-      modelName: this.modelName,
-      request: this.toWire(request, agent),
+      ...this.toActivityInput(request, agent),
       streamingTopic,
       ...(this.modelParams.streamingBatchInterval !== undefined && {
         streamingBatchInterval:
@@ -185,6 +181,15 @@ export class ActivityBackedModel implements Model {
     for (const event of events) {
       yield fromSerializedStreamEvent(event);
     }
+  }
+
+  private toActivityInput(request: ModelRequest, agent: Agent<any, any> | undefined): InvokeModelActivityInput {
+    const wire = this.toWire(request, agent);
+    return {
+      modelName: this.modelName,
+      request: wire,
+      propagateCancellation: true,
+    };
   }
 
   /**

@@ -5,7 +5,7 @@ import { msToNumber } from '@temporalio/common/lib/time';
 import { NexusMCPClient, type NexusOperationOptions } from '@temporalio/nexus-mcp/workflow';
 import { NexusOperationCancellationType, type EventGroupMarker } from '@temporalio/workflow';
 import { eventGroupMarkersToProto } from '@temporalio/workflow/lib/event-groups';
-import { runAbortable } from './provider';
+import { runAbortable } from './provider.js';
 
 export type { NexusOperationOptions } from '@temporalio/nexus-mcp/workflow';
 

@@ -9,31 +9,28 @@
  *     '@temporalio/google-adk/testing';
  */
 
-// Side-effect import, first: answers ADK's undeclared `uuid` import before
-// this entry reaches `@google/adk`.
-// eslint-disable-next-line import/no-unassigned-import
-import './adk-uuid-resolution';
-
-import type { FunctionDeclaration } from '@google/genai';
-import {
+import type {
   BaseLlm,
-  BaseToolset,
+  BaseLlmConnection,
   BaseTool,
-  type BaseLlmConnection,
-  type LlmRequest,
-  type LlmResponse,
-  type ReadonlyContext,
-  type RunAsyncToolRequest,
+  LlmRequest,
+  LlmResponse,
+  ReadonlyContext,
+  RunAsyncToolRequest,
 } from '@google/adk';
+import type { FunctionDeclaration } from '@google/genai';
+import { BaseLlm as RuntimeBaseLlm, BaseTool as RuntimeBaseTool, BaseToolset } from '#google-adk-runtime';
 
-import type { MCPResourceContents, MCPToolsetFactory } from './mcp';
+import type { MCPResourceContents, MCPToolsetFactory } from './mcp.js';
+
+const FakeLlmBase: typeof BaseLlm = RuntimeBaseLlm;
 
 /**
  * A deterministic {@link BaseLlm} test double. Yields the provided
  * `responses`, or a single canned text response if none are given. Registered
  * for model names matching `fake*` / `fake-model`.
  */
-export class FakeLlm extends BaseLlm {
+export class FakeLlm extends FakeLlmBase {
   static override readonly supportedModels: Array<string | RegExp> = [/^fake.*/, 'fake-model'];
 
   private readonly responses?: LlmResponse[];
@@ -131,7 +128,7 @@ class MockMCPToolset extends BaseToolset {
   override async close(): Promise<void> {}
 }
 
-class MockMCPTool extends BaseTool {
+class MockMCPTool extends RuntimeBaseTool {
   private readonly declaration: FunctionDeclaration;
   private readonly handler: (args: Record<string, unknown>) => unknown | Promise<unknown>;
 

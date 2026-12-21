@@ -2,7 +2,7 @@
 
 import { AgentAddress } from 'langsmith';
 import type { RunTreeConfig, WriteReplica } from 'langsmith/run_trees';
-import { scrubSensitive } from './propagation';
+import { scrubSensitive } from './propagation.js';
 
 type Destination = Pick<RunTreeConfig, 'project_name' | 'address'>;
 

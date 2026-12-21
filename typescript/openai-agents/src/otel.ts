@@ -1,6 +1,6 @@
 import { BasicTracerProvider, type IdGenerator, type TracerConfig } from '@opentelemetry/sdk-trace-base';
-import { isReplaySafeTracerProvider, markReplaySafeTracerProvider } from './common/tracing-bridge';
-import { seedsStorage } from './worker/seeded-ids';
+import { isReplaySafeTracerProvider, markReplaySafeTracerProvider } from './common/tracing-bridge.js';
+import { seedsStorage } from './worker/seeded-ids.js';
 
 export { isReplaySafeTracerProvider, markReplaySafeTracerProvider };
 

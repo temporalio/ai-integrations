@@ -11,27 +11,26 @@
  * surface, which does not.
  */
 
+import type { BaseLlm, BaseLlmType, BaseToolset, Context as AdkToolContext, LlmRequest, LlmResponse } from '@google/adk';
+import type { FunctionDeclaration } from '@google/genai';
 import {
+  ApigeeLlm,
+  ChromeBuiltInLlm,
+  Gemini,
   LLMRegistry,
   MCPSessionManager,
   MCPToolset,
   isBaseToolset,
+  loadAlternateAdk,
   version as adkVersion,
-  type BaseLlm,
-  type BaseToolset,
-  type Context as AdkToolContext,
-  type LlmRequest,
-  type LlmResponse,
-} from '@google/adk';
-import type { FunctionDeclaration } from '@google/genai';
+} from '#google-adk-runtime';
 import type { Duration } from '@temporalio/common';
 import { ApplicationFailure, CancelledFailure } from '@temporalio/common';
-// The Worker's own predicate, so this module and the Worker never disagree on
-// what counts as an abort (it is a structural check, not `instanceof Error`).
-import { isAbortError } from '@temporalio/common/lib/type-helpers';
 import { Context as ActivityContext } from '@temporalio/activity';
 import { FlushTimeoutError, WorkflowStreamClient } from '@temporalio/workflow-streams/client';
 
+import type { AdkModelRuntime } from './adk-runtime-types.js';
+import { requireFromPlugin } from './node-require.cjs';
 import {
   MCP_ERROR_FAILURE_TYPE,
   MCP_RESOURCES_UNSUPPORTED_FAILURE_TYPE,
@@ -39,10 +38,15 @@ import {
   MCP_TOOLSET_FACTORY_TYPE_FAILURE_TYPE,
   MODEL_ERROR_FAILURE_TYPE,
   STREAM_ERROR_FAILURE_TYPE,
-} from './error-types';
-import { withSources } from './activity-sources';
-import type { InvokeModelArgs, InvokeModelStreamingArgs, ModelActivities, WireLlmRequest } from './model';
-import type { MCPCallToolArgs, MCPReadResourceArgs, MCPResourceContents, MCPToolsetFactory } from './mcp';
+} from './error-types.js';
+import { withSources } from './activity-sources.js';
+import type { InvokeModelArgs, InvokeModelStreamingArgs, ModelActivities, WireLlmRequest } from './model.js';
+import type { MCPCallToolArgs, MCPReadResourceArgs, MCPResourceContents, MCPToolsetFactory } from './mcp.js';
+
+// Use the Worker's own structural check so both recognize the same cancellation.
+const { isAbortError } = requireFromPlugin('@temporalio/common/lib/type-helpers') as typeof import(
+  '@temporalio/common/lib/type-helpers'
+);
 
 const DEFAULT_STREAM_BATCH_INTERVAL = '100 milliseconds';
 
@@ -91,20 +95,50 @@ export interface ModelActivitiesOptions {
   modelProvider?: (model: string) => BaseLlm;
 }
 
+const workerModelRuntime = { LLMRegistry, Gemini, ApigeeLlm, ChromeBuiltInLlm };
+
+function findRegistryModel(
+  runtime: AdkModelRuntime,
+  model: string
+): { Model: BaseLlmType; builtIn: boolean } | undefined {
+  let Model: BaseLlmType;
+  try {
+    Model = runtime.LLMRegistry.resolve(model);
+  } catch (err) {
+    // ADK 2.0–2.3 report a missing model with a plain Error from resolve().
+    if (!(err instanceof Error) || err.message !== `Model ${model} not found.`) throw err;
+    return undefined;
+  }
+  return { Model, builtIn: Model === runtime.Gemini || Model === runtime.ApigeeLlm || Model === runtime.ChromeBuiltInLlm };
+}
+
+async function resolveRegistryModel(model: string): Promise<BaseLlm> {
+  const workerMatch = findRegistryModel(workerModelRuntime, model);
+  if (workerMatch && !workerMatch.builtIn) return new workerMatch.Model({ model });
+
+  const alternate = await loadAlternateAdk();
+  if (!workerMatch) return alternate.LLMRegistry.newLlm(model);
+
+  const alternateMatch = findRegistryModel(alternate, model);
+  const Model = alternateMatch && !alternateMatch.builtIn ? alternateMatch.Model : workerMatch.Model;
+  return new Model({ model });
+}
+
 /** @internal */
 export function createModelActivities(options: ModelActivitiesOptions = {}): ModelActivities {
   // Read once, so the Activities use the provider recorded with them below.
   // It is still called as a method of `options`, as before, so a provider
   // that reads `this` keeps working.
   const { modelProvider } = options;
-  const resolveModel = (model: string): BaseLlm => modelProvider?.call(options, model) ?? LLMRegistry.newLlm(model);
+  const resolveModel = (model: string): BaseLlm | Promise<BaseLlm> =>
+    modelProvider?.call(options, model) ?? resolveRegistryModel(model);
 
   const activities: ModelActivities = {
     async 'adk-invokeModel'(args: InvokeModelArgs): Promise<LlmResponse[]> {
       const abortSignal = ActivityContext.current().cancellationSignal;
       const stopHeartbeat = startAdaptiveHeartbeat();
       try {
-        const model = resolveModel(args.model);
+        const model = await resolveModel(args.model);
         const request = fromWireRequest(args.request);
         const responses: LlmResponse[] = [];
         for await (const response of model.generateContentAsync(request, false, abortSignal)) {
@@ -130,7 +164,7 @@ export function createModelActivities(options: ModelActivitiesOptions = {}): Mod
           batchInterval: args.batchInterval ?? DEFAULT_STREAM_BATCH_INTERVAL,
         });
         const events = stream.topic<LlmResponse>(args.streamingTopic);
-        const model = resolveModel(args.model);
+        const model = await resolveModel(args.model);
         const request = fromWireRequest(args.request);
         for await (const response of model.generateContentAsync(request, true, abortSignal)) {
           events.publish(response);
@@ -319,7 +353,7 @@ function mcpActivitiesForName(
             listResourceNames(session, abortSignal)
           );
         }
-        const sessions = adkSessionManager(produced);
+        const sessions = await adkSessionManager(produced);
         if (sessions) {
           return await withOneSession(sessions, (session) => listResourceNames(session, abortSignal));
         }
@@ -343,7 +377,7 @@ function mcpActivitiesForName(
             readResourceByName(session, args.name, abortSignal)
           );
         }
-        const sessions = adkSessionManager(produced);
+        const sessions = await adkSessionManager(produced);
         if (sessions) {
           return await withOneSession(sessions, (session) => readResourceByName(session, args.name, abortSignal));
         }
@@ -375,12 +409,13 @@ function mcpActivitiesForName(
  * future ADK that renames it falls back to {@link untilCancelled}. So does a
  * subclass that overrides a resource method, which keeps its override.
  */
-function adkSessionManager(toolset: BaseToolset): MCPSessionManager | undefined {
-  if (!(toolset instanceof MCPToolset)) return undefined;
+async function adkSessionManager(toolset: BaseToolset): Promise<MCPSessionManager | undefined> {
+  const Toolset = toolset instanceof MCPToolset ? MCPToolset : (await loadAlternateAdk()).MCPToolset;
+  if (!(toolset instanceof Toolset)) return undefined;
   if (
-    toolset.listResources !== MCPToolset.prototype.listResources ||
-    toolset.getResourceInfo !== MCPToolset.prototype.getResourceInfo ||
-    toolset.readResource !== MCPToolset.prototype.readResource
+    toolset.listResources !== Toolset.prototype.listResources ||
+    toolset.getResourceInfo !== Toolset.prototype.getResourceInfo ||
+    toolset.readResource !== Toolset.prototype.readResource
   ) {
     return undefined;
   }

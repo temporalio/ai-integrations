@@ -9,9 +9,9 @@
 // the workflow bundle's webpack entry. Build the bundle through the plugin (pass it to
 // `Worker.create` with `workflowsPath`, or to `bundleWorkflowCode` via `plugins`) — the globals
 // then exist before any workflow code, including `ai`, is evaluated, regardless of import order.
-export { TemporalProvider, TemporalLanguageModel, TemporalEmbeddingModel, temporalProvider } from './provider';
-export type { TemporalProviderOptions } from './provider';
-export { TemporalMCPClient } from './mcp';
-export type { TemporalMCPClientOptions, McpClientFactory, McpClientFactories } from './mcp';
+export { TemporalProvider, TemporalLanguageModel, TemporalEmbeddingModel, temporalProvider } from './provider.js';
+export type { TemporalProviderOptions } from './provider.js';
+export { TemporalMCPClient } from './mcp.js';
+export type { TemporalMCPClientOptions, McpClientFactory, McpClientFactories } from './mcp.js';
 // NexusMCPServer is exported from '@temporalio/vercel-ai-sdk/nexus-mcp', so Workflows that do not
 // use it do not bundle the Nexus connector and the MCP libraries.

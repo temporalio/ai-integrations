@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import { resolve } from 'node:path';
 import test from 'ava';
 import { getCurrentTrace, getGlobalTraceProvider, withCustomSpan, withTrace } from '@openai/agents-core';
 import type { Context as ActivityContext } from '@temporalio/activity';
@@ -20,6 +22,22 @@ const callerTrace = {
   traceId: 'trace_0123456789abcdef0123456789abcdef',
   spanId: 'span_0123456789abcdef',
 };
+
+test('stateful MCP Workers can read tracing key resolvers across module formats', (t) => {
+  t.notThrows(() => execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { createRequire } from 'node:module';
+    import * as esm from './esm/worker/trace-interceptor.js';
+    const cjs = createRequire(import.meta.url)('./lib/worker/trace-interceptor.js');
+    for (const [worker, dedicated] of [[esm, cjs], [cjs, esm]]) {
+      const activityContext = {};
+      const tracingApiKey = () => undefined;
+      new worker.OpenAIAgentsTraceActivityInboundInterceptor(activityContext, { tracingApiKey });
+      assert.equal(dedicated.tracingApiKeyResolverFor(activityContext), tracingApiKey);
+      assert.equal(dedicated.tracingApiKeyResolverFor({}), undefined);
+    }
+  `], { cwd: resolve(__dirname, '../..'), stdio: 'pipe' }));
+});
 
 test("Nexus handler spans get the key from tracingApiKey, and only a trace's own key is refused", async (t) => {
   getGlobalTraceProvider().setDisabled(false);

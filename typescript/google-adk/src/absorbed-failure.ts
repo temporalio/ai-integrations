@@ -30,7 +30,7 @@
 
 import type { AsyncLocalStorage as ALS } from 'node:async_hooks';
 
-import { BaseNode, FunctionTool, PluginManager } from '@google/adk';
+import { BaseNode, FunctionTool, PluginManager } from '#google-adk-runtime';
 import { ApplicationFailure, TemporalFailure } from '@temporalio/common';
 import {
   AsyncLocalStorage,
@@ -42,14 +42,11 @@ import {
   type ActivityInput,
   type WorkflowInterceptorsFactory,
 } from '@temporalio/workflow';
-// Not exported from the package root; the SDK untracks its own scope listeners with it.
-import { untrackPromise } from '@temporalio/workflow/lib/stack-helpers';
-// Not exported from the package root; holds the completion each Activity's promise settles by.
-// temporalio/sdk-typescript#2647 asks for a public way to see the error an Activity's promise
-// rejects with.
-import { getActivator } from '@temporalio/workflow/lib/global-attributes';
+// Match how the SDK untracks scope listeners and locates Activity completions.
+// temporalio/sdk-typescript#2647 tracks a public API for observing those completions.
+import { getActivator, untrackPromise } from '#workflow-sdk-internals';
 
-import { ADK_RUNTIME_FAILURE_TYPES } from './error-types';
+import { ADK_RUNTIME_FAILURE_TYPES } from './error-types.js';
 
 // Held on the per-execution sandbox `globalThis` rather than in module scope: a
 // bundle can hold two copies of this module (the interceptor list registers its
