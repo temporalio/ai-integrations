@@ -54,8 +54,36 @@ async function* streamWithActivityCancellation(
     yield* model.stream(messages, { ...options, cancelSignal: signal });
   } catch (err) {
     if (signal.aborted) throw signal.reason;
-    throw err;
+    throw classifyProviderError(err);
   }
+}
+
+/** The statuses the Google ADK plugins also retry, with any 5xx. */
+const RETRYABLE_STATUS = new Set([408, 409, 429]);
+
+// The HTTP status of a provider error: `$metadata.httpStatusCode` of an AWS SDK service exception,
+// or `status` of the OpenAI, Anthropic and Google GenAI SDKs' errors.
+function httpStatus(err: unknown): number | undefined {
+  if (err === null || typeof err !== 'object') return undefined;
+  const { $metadata, status } = err as { $metadata?: { httpStatusCode?: unknown }; status?: unknown };
+  const code = $metadata?.httpStatusCode ?? status;
+  return typeof code === 'number' && Number.isInteger(code) ? code : undefined;
+}
+
+/**
+ * Strands' models throw their own errors only for throttling and context overflow, and rethrow
+ * other provider errors as they are, such as the AWS SDK's from `BedrockModel`. Temporal retries
+ * those without limit, so a request that cannot succeed (Bedrock's 403 `AccessDeniedException`
+ * for a model without access, a 400 validation error, a 401 from a bad API key) would keep the run
+ * open for good. An error with a 4xx status other than 408, 409 and 429 becomes a non-retryable
+ * failure of the error's name; any other error, including one without a status, is left to the
+ * retry policy.
+ */
+function classifyProviderError(err: unknown): unknown {
+  if (err instanceof ApplicationFailure || !(err instanceof Error)) return err;
+  const status = httpStatus(err);
+  if (status === undefined || status < 400 || status >= 500 || RETRYABLE_STATUS.has(status)) return err;
+  return ApplicationFailure.fromError(err, { type: err.name, nonRetryable: true });
 }
 
 /**
