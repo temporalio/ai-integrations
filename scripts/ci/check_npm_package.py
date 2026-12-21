@@ -39,7 +39,14 @@ def check_package(plugin_dir: Path, license_bytes: bytes) -> list[str]:
         return []
 
     for target in targets([package.get("main"), package.get("types"), package.get("exports", {})]):
-        if f"package/{target.removeprefix('./')}" not in files:
+        path = f"package/{target.removeprefix('./')}"
+        # A subpath pattern such as "./lib/*.js" must match at least one packaged file.
+        if "*" in path:
+            prefix, suffix = path.split("*", 1)
+            found = any(name.startswith(prefix) and name.endswith(suffix) for name in files)
+        else:
+            found = path in files
+        if not found:
             errors.append(f"missing compiled entrypoint: {target}")
     for source in (plugin_dir / "src").rglob("*.ts"):
         if "__tests__" in source.parts:

@@ -4,6 +4,30 @@
   "description": "Temporal Strands Agents integration package",
   "main": "lib/index.js",
   "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/index.js",
+      "require": "./lib/index.js",
+      "default": "./lib/index.js"
+    },
+    "./nexus-mcp": {
+      "types": "./lib/nexus-mcp.d.ts",
+      "import": "./lib/nexus-mcp.js",
+      "require": "./lib/nexus-mcp.js",
+      "default": "./lib/nexus-mcp.js"
+    },
+    "./lib/*.js": "./lib/*.js",
+    "./lib/*": "./lib/*.js",
+    "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "nexus-mcp": [
+        "./lib/nexus-mcp.d.ts"
+      ]
+    }
+  },
   "keywords": [
     "temporal",
     "workflow",
@@ -33,6 +57,7 @@
   "dependencies": {
     "@temporalio/activity": "^1.24.0",
     "@temporalio/common": "^1.24.0",
+    "@temporalio/nexus-mcp": "^0.1.0",
     "@temporalio/plugin": "^1.24.0",
     "@temporalio/worker": "^1.24.0",
     "@temporalio/workflow": "^1.24.0",
@@ -51,11 +76,13 @@
     "@modelcontextprotocol/sdk": "^1.32.0",
     "@strands-agents/sdk": "^1.13.0",
     "@temporalio/client": "^1.24.0",
+    "@temporalio/nexus": "^1.24.0",
     "@temporalio/proto": "^1.24.0",
     "@temporalio/test-helpers": "link:tests/helpers",
     "@temporalio/testing": "^1.24.0",
     "ava": "^5.3.1",
     "long": "^5.3.2",
+    "nexus-rpc": "^0.0.3",
     "protobufjs": "^8.7.1",
     "zod": "^4.1.12",
     "@tsconfig/node20": "^20.1.4",

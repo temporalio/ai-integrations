@@ -128,7 +128,7 @@ export class StubMcpClient extends McpClient {
 }
 
 /** Register the local server and workflow bundle for one integration test file. */
-export function setupTestEnv(test: TestFn<BaseContext>): void {
+export function setupTestEnv(test: TestFn<BaseContext>, workflowsPath = require.resolve('../workflows/strands')): void {
   test.before(async (t) => {
     const env = await createTestEnvironment();
     // Pass a `StrandsPlugin` to `bundleWorkflowCode` so the plugin can stub out
@@ -137,7 +137,7 @@ export function setupTestEnv(test: TestFn<BaseContext>): void {
     const bundlerPlugin = new StrandsPlugin({ models: { test: () => new StubModel([]) } });
     const workflowBundle = await bundleWorkflowCode({
       ...createBaseBundlerOptions(),
-      workflowsPath: require.resolve('../workflows/strands'),
+      workflowsPath,
       logger: new DefaultLogger('WARN'),
       plugins: [bundlerPlugin],
     });
