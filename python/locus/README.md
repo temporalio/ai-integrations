@@ -82,7 +82,7 @@ Build the `Agent` and its `TemporalModel` in Workflow code. Build the real model
 | Model call | `Agent(model=TemporalModel(name, ...))` | `locus_model_complete` Activity |
 | Streamed model call | `agent.run(prompt, stream_tokens=True)` | `locus_model_stream` Activity; the Workflow gets the chunks when the call ends, and subscribers get them live with `streaming_topic` |
 | Tool that does I/O | `activity_as_tool(fn, ...)` | the Activity `fn` |
-| MCP server's tools | `Agent(mcp_servers=[TemporalMCPClient(name, ...)])` | `temporalio.mcp.{name}.list-tools` and `temporalio.mcp.{name}.call-tool` Activities |
+| MCP server's tools | `Agent(mcp_servers=[TemporalMCPClient(name, ...)])` | `temporalio.mcp.{name}.list-tools` and `temporalio.mcp.{name}.call-tool` Activities, or Nexus operations for a `NexusService` |
 | `@tool` function, sync or async | passed to `Agent(tools=[...])` | Workflow code; must be deterministic |
 
 ## Tool results
@@ -122,7 +122,7 @@ plugin = LocusPlugin(
     },
 )
 
-# workflow
+# workflow, inside the workflow method
 orders = TemporalMCPClient("orders", start_to_close_timeout=timedelta(seconds=30))
 agent = Agent(model=TemporalModel("default", ...), mcp_servers=[orders])
 ```
@@ -134,6 +134,29 @@ agent = Agent(model=TemporalModel("default", ...), mcp_servers=[orders])
 - A tool the server reports as failed is a tool error for the model, and its Activity succeeds. An Activity that fails, such as one whose server is down, is retried with `retry_policy`; by default without limit.
 - Text, `structuredContent`, images and other content blocks reach Locus as they do from its `MCPClient`.
 - Per-run headers (`headers_provider`), progress notifications and tool filters that are functions are not carried.
+
+### Nexus-backed MCP servers
+
+For tools on a Nexus-backed MCP server, register a `NexusService` instead of a factory. It needs `temporalio-mcp[nexus]`, which requires `temporalio>=1.38.0`. The workflow keeps the same `TemporalMCPClient("orders")` call, without Activity options:
+
+```python
+from temporalio.mcp import NexusService
+
+plugin = LocusPlugin(
+    models={"default": lambda: get_model("oci:openai.gpt-5.5")},
+    mcp_clients={"orders": NexusService(service="Orders", endpoint="orders-endpoint")},
+)
+```
+
+- Listing the tools and each tool call are Nexus operations that the Workflow starts. No MCP Activities run. A tool call's operation summary is `summary` from `TemporalMCPClient`, else the `summary` in the registration's `nexus_operation_config`, else the tool's name.
+- Set operation options, such as timeouts and the cancellation type, with `nexus_operation_config` on the `NexusService`. Build the client inside the workflow method for a Nexus-registered name. There, an Activity option on `TemporalMCPClient` raises a non-retryable `ApplicationError` of type `MCPUnsupportedOption`, so the run fails before any operation starts. A client built outside workflow code, such as at module level, with an Activity option fails in `load_tools` instead, and Locus skips it like any failing server.
+- Locus skips a server whose tool listing fails and logs a warning, for every MCP server. That includes an invalid tool list and a listed tool named `list_tools`.
+- A failed operation is a tool error for the model, as a tool the server reports as failed is.
+- Cancelling the Workflow cancels a running tool operation. With the default `WAIT_COMPLETED` cancellation type, the Workflow closes after the operation is cancelled.
+- An endpoint that does not exist fails every Workflow Task, so the Workflow makes no progress until the endpoint exists or the run times out.
+- The service's `list_tools` operation must return every tool in one response; `nextCursor` is ignored.
+
+See [Nexus-backed tools](https://github.com/temporalio/ai-integrations/tree/main/python/mcp#nexus-backed-tools) in the `temporalio-mcp` README for the service shape, the supported options and how to move an existing name to Nexus.
 
 ## Multi-agent shapes
 
@@ -280,7 +303,7 @@ The plugin installs its sources through `locus.core.sources`, the one place Locu
 
 ## Payload size
 
-A model Activity's input holds the whole conversation and its result holds the model's reply, so a long conversation or a large tool result can pass Temporal's payload size limit.
+A model Activity's input holds the whole conversation and its result holds the model's reply, so a long conversation or a large tool result can pass Temporal's payload size limit. An MCP server's tool list, and each MCP tool call's arguments and result, are recorded in Event History on both the Activity and the Nexus route, so they count toward the same limit.
 
 ## Develop
 
