@@ -43,7 +43,8 @@ jobs:
       - id: matrix
         env:
           PLUGIN: ${{ inputs.plugin }}
-        run: uv run --project scripts --locked python scripts/ci/matrix.py --plugin-dir "go/$PLUGIN" --github-output "$GITHUB_OUTPUT"
+          DEPS: ${{ inputs.deps }}
+        run: uv run --project scripts --locked python scripts/ci/matrix.py --plugin-dir "go/$PLUGIN" --deps "$DEPS" --github-output "$GITHUB_OUTPUT"
 
   test:
     name: ${{ inputs.plugin }} (${{ matrix.os }}, go${{ matrix.runtime }})

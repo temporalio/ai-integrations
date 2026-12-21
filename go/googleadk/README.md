@@ -12,9 +12,9 @@ You keep building agents the native ADK way — `llmagent.New(...)` with a
 `model.LLM`, `tool.Tool`s / `tool.Toolset`s and `SubAgents`, wrapped in
 `runner.New(...)` and driven by `r.Run(...)`. You change two things:
 
-1. Use `googleadk.NewModel("<model-name>")` as your agent's `Model`. It is a
-   `model.LLM` whose calls are dispatched to the `InvokeModel` Activity; the real
-   model is reconstructed **worker-side** (never in the workflow).
+1. Use `googleadk.NewModelWithCapabilities("<model-name>")` as your agent's
+   `Model`. Calls go through the `InvokeModel` Activity, which reconstructs
+   the real model on the Worker.
 2. Pass the bridged context from `googleadk.NewContext(workflowCtx)` to `r.Run`,
    which installs Temporal-deterministic time / UUID / task-fan-out providers.
 
@@ -44,9 +44,15 @@ This package depends on the deterministic ADK `platform` seams
 (`WithTimeProvider`, `WithUUIDProvider`, `WithTaskRunner`), `tool/toolutils.PackTool`,
 and the `model.NewLLM` registry lookup from upstream `google.golang.org/adk/v2`
 (the registry itself stays application-owned; this package never registers into it).
-The minimum supported ADK version is v2.6.0. This package requires Go 1.26.10+
-so the latest-dependency checks can also run ADK v2.7.0. The replay-safe telemetry
-gate composes `workflow.IsReadOnly`.
+This package requires Go 1.26.10+ and supports ADK v2.6.0 through v2.11.x.
+ADK v2.10 and v2.11 require Go 1.26.12+.
+`NewModelWithCapabilities` returns a `TemporalModelWithCapabilities`
+ready to use with any supported ADK version. For a scripted model in tests,
+use `NewFakeModelWithCapabilities(name, responses...)`. `NewModel` and
+`NewFakeModel` still return models you can pass directly to ADK v2.6 through
+v2.8. [ADK interface change](https://github.com/google/adk-go/pull/2492)
+
+The replay-safe telemetry gate composes `workflow.IsReadOnly`.
 
 ADK's agent loop runs in your Workflow, so an ADK release can change what a
 History replays into. Treat an ADK upgrade as a Workflow code change: let open
@@ -90,15 +96,13 @@ import (
 
 const taskQueue = "adk"
 
-// AgentWorkflow runs a native ADK agent. The model call inside r.Run is
-// dispatched to a Temporal Activity by googleadk.NewModel.
+// AgentWorkflow runs a native ADK agent with durable model calls.
 func AgentWorkflow(ctx workflow.Context, question string) (string, error) {
-	// The model is a TemporalModel: in-workflow it only carries the model name;
-	// the real gemini model is reconstructed worker-side by the ModelFactory.
+	// The ModelFactory reconstructs the real Gemini model inside the Activity.
 	root, err := llmagent.New(llmagent.Config{
 		Name:        "assistant",
 		Description: "a helpful assistant",
-		Model:       googleadk.NewModel("gemini-3.8-flash"),
+		Model:       googleadk.NewModelWithCapabilities("gemini-3.8-flash"),
 		Instruction: "Answer concisely.",
 	})
 	if err != nil {
@@ -176,24 +180,65 @@ built-in zero-config Gemini fallback (a `nil` config reads `GEMINI_API_KEY` /
 `GOOGLE_API_KEY` worker-side). Supply a factory to inject credentials, disable
 the model SDK's own retries (see below), or override the fallbacks.
 
-The Worker resolves the model by the name passed to `NewModel`. A
+The Worker resolves the model by the name passed to `NewModelWithCapabilities`. A
 `BeforeModelCallback` that changes `LLMRequest.Model` does not pick another
 Worker model: the resolved model receives the new name, as ADK's models do
 outside Temporal. To use another model, build the agent with
-`NewModel(<name>)`.
+`NewModelWithCapabilities(<name>)`.
 
 A factory can be registered under any name, such as an alias. ADK copies the
-`NewModel` name into `LLMRequest.Model`; when the request still carries that
-name, `InvokeModel` asks the Worker model for its own name instead. So a
+configured name into `LLMRequest.Model`. If the request still carries that
+name, `InvokeModel` asks the Worker model for its own name. So a
 factory registered as `"fast"` that builds a `gemini-3.8-flash` model sends
 `gemini-3.8-flash` to the Gemini API. A model name a `BeforeModelCallback` set
 is sent as it is.
 
+When an agent configures both an output schema and tools,
+`NewModelWithCapabilities` preserves the older ADK defaults. Gemini model names use ADK's `set_model_response` tool,
+and other names use native schemas. On ADK v2.9 and later, pass
+`WithNativeOutputSchemaAndTools` to `NewModelWithCapabilities` to declare the Worker model's
+support for sending both in one request. Keep the setting stable for
+in-flight Workflows.
+
+On ADK v2.9 and later, use `WithRunHTTPOptionsFilter` and
+`WithRunLabelsFilter` to match what the Worker model accepts. ADK calls them
+before merging `agent.RunConfig.HTTPOptions` and `agent.RunConfig.Labels` into
+each model request. For example, a run-level label meant for Gemini can be
+dropped for an Anthropic model by returning `nil` from its labels filter.
+Agent-level generation settings still go through ADK's normal merge. Filters
+run in the Workflow, so keep them deterministic and stable for in-flight
+runs.
+
+With `NewModelWithCapabilities`, configure the endpoint and credentials together
+in the Worker `ModelFactory`.
+For Gemini, pass a `genai.ClientConfig` with `HTTPOptions.BaseURL` and
+`HTTPOptions.Headers` to `gemini.NewModel`. Set `ClientConfig.APIKey` for a
+Gemini API key. To select among configured endpoints, register them under
+distinct names in `Config.Models` and pass the chosen name to
+`NewModelWithCapabilities` in the Workflow. Approve non-secret request headers
+with `WithAllowedRequestHeaders("X-Trace-ID")`. Header names match regardless
+of case, and the approved values are stored in Workflow History. The new model
+rejects unapproved headers, `Authorization`, `X-Goog-Api-Key`, `X-API-Key`,
+`Proxy-Authorization`, `Cookie`, and request-level `HTTPOptions.BaseURL`.
+Set static, non-secret request fields with `HTTPOptions.ExtraBody`. The default
+payload converter preserves its JSON numbers, and Worker models receive
+`json.Number` for values whose JSON encoding would change as `float64`.
+Apply dynamic request-body customization inside the Worker model. A request with
+`HTTPOptions.ExtrasRequestProvider` fails before scheduling because the
+callback cannot cross the Activity boundary.
+
+Applications using `NewModel` with ADK v2.6 through v2.8 can upgrade this package
+with their existing configuration. When switching to `NewModelWithCapabilities`,
+configure endpoints and credentials in Worker model factories and approve the
+non-secret per-request headers your Workflows send. Keep in-flight Workflows on
+their existing constructor or let them finish before switching constructors.
+
 ## What you get
 
-- **Every LLM turn is a durable Activity.** `NewModel(name)` returns a `model.LLM`
-  that dispatches to the `InvokeModel` Activity. The workflow only ships the model
-  **name**; the Activity reconstructs the model from your `ModelFactory`.
+- **Every LLM turn is a durable Activity.** `NewModelWithCapabilities(name)`
+  returns a `model.LLM` that dispatches to the `InvokeModel` Activity. The Workflow
+  sends the model name, and the Activity reconstructs the model from your
+  `ModelFactory`.
 - **Deterministic tools, in-workflow by default.** Ordinary `functiontool.New(...)`
   tools run on Temporal's deterministic dispatcher inside the workflow — no
   Activity overhead, and their session-state mutations (`ctx.State().Set`,
@@ -405,7 +450,11 @@ is sent as it is.
   `InvokeModel` decides which. Other errors without a status are retried.
 - **Disable model-SDK retries in your `ModelFactory`.** `InvokeModel` already runs
   under Temporal's `RetryPolicy`; leaving the model client's own retries on retries
-  a transient failure twice over. Let Temporal own retries.
+  a transient failure twice over. For models built with `NewModelWithCapabilities`,
+  `InvokeModel` sets `HTTPOptions.RetryOptions.Attempts` to `1` when a request
+  supplies retry options. This includes overrides from `agent.RunConfig.HTTPOptions`
+  on ADK v2.9 and later. Use `WithModelActivityOptions` to configure the Activity's
+  retry policy.
 - **Test without a live LLM.** `testing.go` ships `FakeModel`, `FakeMCPServer`, and
   `TextResponse` / `FunctionCallResponse` so you can unit-test workflows with no
   network. The test environments do not run plugins; register the Activities
@@ -573,9 +622,9 @@ smaller.
 
 ## Streaming
 
-`NewModel(name, googleadk.WithStreaming(topic, 0))` drives the model in streaming
-mode: the `InvokeModel` Activity calls the model with `stream=true`, heartbeats,
-and **publishes each chunk** to a per-run
+`NewModelWithCapabilities(name, googleadk.WithStreaming(topic, 0))` enables
+streaming. The `InvokeModel` Activity calls the model with `stream=true`,
+heartbeats, and **publishes each chunk** to a per-run
 [`workflowstreams`](https://pkg.go.dev/go.temporal.io/sdk/contrib/workflowstreams)
 topic for external (UI) consumers, then returns the aggregated final response into
 the workflow so replay stays deterministic.
@@ -593,7 +642,7 @@ func StreamingAgentWorkflow(ctx workflow.Context, q string) (string, error) {
 	}
 	topic := "run-" + workflow.GetInfo(ctx).WorkflowExecution.ID
 	root, _ := llmagent.New(llmagent.Config{
-		Model: googleadk.NewModel("gemini-3.8-flash", googleadk.WithStreaming(topic, 0)),
+		Model: googleadk.NewModelWithCapabilities("gemini-3.8-flash", googleadk.WithStreaming(topic, 0)),
 		// ...
 	})
 	// ... build runner, set agent.RunConfig{StreamingMode: agent.StreamingModeSSE}, drive r.Run as above
@@ -799,7 +848,7 @@ an upgrade would newly pass through ungated.
   Also not supported yet:
   - Parallel agents (`parallelagent`), `ParallelWorker` nodes and graph
     (`workflowagent`) fan-outs with two or more branches that use Temporal: a
-    model call on `NewModel`, an `ActivityAsTool` tool, an MCP toolset, or a
+    durable model call, an `ActivityAsTool` tool, an MCP toolset, or a
     remote A2A agent built with this package's providers. ADK runs the
     branches on plain goroutines, which Workflow code cannot do. The Worker
     process exits with a Go panic or fatal error, each Worker that retries the
@@ -827,9 +876,11 @@ an upgrade would newly pass through ungated.
   - Per-user MCP credentials (`mcptoolset.Config.Auth` with a provider that
     reads the acting user): `agent.IdentityFromContext` finds no user in the
     MCP Activities.
-  - `GenerateContentConfig.HTTPOptions.ExtrasRequestProvider`: it is a
-    function, so it does not reach the Worker model, and nothing reports it.
-    `Headers` and `ExtraBody` do reach it.
+- Leave `runner.Config.ContextCache` unset for durable model calls, including
+  streaming calls. ADK v2.9 and later use the runner's invocation to clean up
+  caches when the session discards a response. The model call runs in an
+  Activity and cannot participate in that cleanup. The plugin rejects this
+  setting before calling the provider.
 - **Rejected:** ADK's remote A2A agents built without
   `NewA2AClientProvider`, or that fetch their card without
   `NewA2AAgentCardProvider` (a static `AgentCard` is fine). This includes every
@@ -851,8 +902,7 @@ an upgrade would newly pass through ungated.
   Neither check sees a remote agent that is a node of a `workflowagent` graph,
   or one further inside an agent that `agenttool` wraps, such as one under a
   sequential, loop or parallel agent there: they walk sub-agents, not graph
-  nodes, and they don't look below a wrapped agent. An agent on `NewModel`
-  inside a wrapped agent still checks the agents below it at its own model
+  nodes, and they don't look below a wrapped agent. A durable model inside a wrapped agent still checks the agents below it at its own model
   calls. For the requests that still go out, `NewContext` logs one warning,
   outside replay, the first time an HTTP request carries its context. It only
   warns: the request still goes out.

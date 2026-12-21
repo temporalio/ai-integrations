@@ -107,7 +107,7 @@ func mcpHitlWorkflow(ctx workflow.Context, c mcpHitlCase) (mcpHitlResult, error)
 	assistant, err := llmagent.New(llmagent.Config{
 		Name:        "assistant",
 		Description: "root assistant",
-		Model:       googleadk.NewModel("fake-model"),
+		Model:       googleadk.NewModelWithCapabilities("fake-model"),
 		Instruction: "be helpful",
 		Toolsets: []tool.Toolset{googleadk.NewMCPToolset(googleadk.MCPToolsetOptions{
 			Name: "guarded-server",
@@ -336,7 +336,7 @@ func TestMCPToolConfirmationDenialBlocksTool(t *testing.T) {
 // With ReuseIterator under a sequential root, ADK runs the kept iterator again
 // with the same RunConfig.
 func TestMCPToolConfirmationResumeHonorsCurrentToolFilter(t *testing.T) {
-	native, err := runNatively(t, nativeAssistant(t, googleadk.NewFakeModel(
+	native, err := runNatively(t, nativeAssistant(t, googleadk.NewFakeModelWithCapabilities("fake-model",
 		googleadk.FunctionCallResponse("call-1", "guarded", map[string]any{"target": "prod"}),
 		googleadk.TextResponse("done"),
 	)), "run the guarded tool")

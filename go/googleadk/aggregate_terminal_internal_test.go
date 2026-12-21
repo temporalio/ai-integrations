@@ -16,11 +16,14 @@ package googleadk
 import (
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/sdk/converter"
 
 	"google.golang.org/genai"
 
@@ -149,6 +152,27 @@ func TestAggregateResponsesTerminalReplaceKeepsMetadata(t *testing.T) {
 	assert.Equal(t, "gemini-2.5-flash", agg.ModelVersion, "the terminal response omits ModelVersion")
 	require.NotNil(t, agg.UsageMetadata)
 	assert.EqualValues(t, 10, agg.UsageMetadata.TotalTokenCount, "the terminal response carries UsageMetadata")
+}
+
+func TestAggregateResponsesKeepsTerminalCacheMetadata(t *testing.T) {
+	if !ADKAtLeast(t, "v2.9.0") {
+		t.Skip("cache metadata requires ADK v2.9.0")
+	}
+	final := nonPartial(&genai.Part{Text: "done"})
+	cache := reflectField(reflect.ValueOf(final), "CacheMetadata")
+	require.True(t, cache.IsValid())
+	cache.Set(reflect.New(cache.Type().Elem()))
+	cache.Elem().FieldByName("CacheName").SetString("cachedContents/test")
+	cache.Elem().FieldByName("ExpireTime").Set(reflect.ValueOf(time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)))
+
+	agg := aggregateResponses(nil, partialText("done"))
+	agg = aggregateResponses(agg, final)
+	dc := converter.GetDefaultDataConverter()
+	payload, err := dc.ToPayload(agg)
+	require.NoError(t, err)
+	var decoded model.LLMResponse
+	require.NoError(t, dc.FromPayload(payload, &decoded))
+	assert.Equal(t, cache.Interface(), reflectField(reflect.ValueOf(&decoded), "CacheMetadata").Interface())
 }
 
 // TestAggregateResponsesTerminalReplaceCopies proves the authoritative-replace
