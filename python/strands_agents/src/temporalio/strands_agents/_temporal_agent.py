@@ -232,6 +232,10 @@ class TemporalAgent(Agent):
         # it: a tool put under it meanwhile is replaced at the next turn, and
         # removed with the name.
         self._mcp_names: set[str] = set()
+        # The last error of a Nexus listing. After a tool call, Strands wraps a
+        # hook's error in EventLoopException, which fails the Workflow Task on
+        # every attempt; _run_loop raises this error as itself instead.
+        self._nexus_listing_error: Exception | None = None
         if self._mcp_providers:
             self.hooks.add_callback(BeforeModelCallEvent, self._refresh_mcp_tools)
 
@@ -245,7 +249,14 @@ class TemporalAgent(Agent):
         listings: dict[TemporalMCPClient, list[AgentTool]] = {}
         for provider in self._mcp_providers:
             if not (provider._cache_tools and provider._fetched):
-                await provider._refresh()
+                try:
+                    await provider._refresh()
+                except Exception as error:
+                    # Kept on the agent, not the shared handle, so agents that
+                    # list one handle at the same time keep their own error.
+                    if provider._uses_nexus():
+                        self._nexus_listing_error = error
+                    raise
             # Read now: another agent sharing the provider may list it again
             # while this one waits for the next listing.
             listings[provider] = provider._tools
@@ -275,12 +286,19 @@ class TemporalAgent(Agent):
         #   ApplicationError.
         # - an ActivityError, such as from a model Activity that failed, timed
         #   out or was cancelled, which fails or cancels the Workflow.
+        # - an error of a Nexus tool listing, which the agent records. Strands
+        #   hooks and spans see the error itself; only its wrapper is removed.
         events = super()._run_loop(*args, **kwargs)
         try:
             async for event in events:
                 yield event
         except EventLoopException as err:
             cause = err.__cause__
+            listing_error = self._nexus_listing_error
+            if listing_error is not None and cause is listing_error:
+                # Suppress the context, the EventLoopException that wraps it,
+                # so the failure chain has no cycle.
+                raise listing_error from listing_error.__cause__
             if isinstance(cause, MCPToolNameConflictError):
                 raise cause from None
             if isinstance(cause, ActivityError) and _activity_errors_end_turn():

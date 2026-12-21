@@ -21,7 +21,7 @@ from strands.tools.mcp.mcp_types import MCPToolResult
 from strands.types._events import ToolResultEvent
 from strands.types.tools import ToolGenerator, ToolResultContent, ToolUse
 
-from temporalio.exceptions import ActivityError, ApplicationError
+from temporalio.exceptions import ActivityError, ApplicationError, NexusOperationError
 
 from ._temporal_activity_tool import _activity_error_event, _cancel_requests
 
@@ -83,6 +83,15 @@ class TemporalMCPTool(MCPAgentTool):
             result = await self._client.call_tool(self.mcp_tool.name, arguments)
         except ActivityError as error:
             yield _elicitation_event(tool_use_id, error) or _activity_error_event(
+                tool_use_id, error, cancel_requests=cancel_requests
+            )
+            return
+        except NexusOperationError as error:
+            # A Nexus tool call raises only for a cancelled operation; the
+            # Nexus client returns other failures as error results. Cancelling
+            # this task ends the tool as cancelled. An operation cancelled on
+            # its own becomes a tool error, as with an activity.
+            yield _activity_error_event(
                 tool_use_id, error, cancel_requests=cancel_requests
             )
             return

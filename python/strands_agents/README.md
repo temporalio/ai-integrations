@@ -787,6 +787,41 @@ Earlier versions used Strands' `MCPClient` factories and the `{name}-list-tools`
 - A call-tool failure that a retry can fix (a lost connection, an internal server error, a timeout) used to give the model `Tool execution failed` at once; it is now retried under `retry_policy`, without limit by default. `mcp_connection_idle_timeout=None` used to mean five minutes; it now keeps connections until the worker shuts down. A server on an older MCP protocol now gets a new connection, a new process for stdio, for every activity.
 - Workflows started on earlier versions that use MCP tools must finish on workers running them before those workers are upgraded.
 
+### Nexus-backed tools
+
+For Nexus-backed tools, register a `temporalio.mcp.NexusService` instead of a
+factory. It needs `temporalio-mcp[nexus]`, which requires `temporalio>=1.38.0`.
+The workflow keeps the same `TemporalMCPClient(server="weather")` handle:
+
+```python
+from temporalio.mcp import NexusService
+
+StrandsPlugin(
+    mcp_clients={
+        "weather": NexusService(service="Weather", endpoint="weather-endpoint"),
+    }
+)
+```
+
+The workflow lists and calls the tools through Nexus operations, and the plugin
+registers no activities for that name. `prefix`, `tool_filters` and
+`cache_tools` work as with a factory. A handle for a Nexus name refuses
+`factory_argument` and every activity option: its first listing fails the
+workflow with a non-retryable `ApplicationError` of type
+`MCPUnsupportedOption`. Set Nexus operation options, such as timeouts and the
+cancellation type, on the `NexusService`. A failed tool operation reaches the
+agent as a failed tool result. A failed listing, or a listing with a tool named
+`list_tools`, fails the workflow in every event-loop cycle. Cancelling the
+workflow cancels a running tool operation. With the default `WAIT_COMPLETED`
+cancellation type, the workflow closes after the operation is cancelled. If the
+endpoint does not exist, the workflow task fails and retries until the endpoint
+is created. On both routes, the tool list and each tool call's arguments and
+result are recorded in Event History and count toward the payload size limit.
+See
+[Nexus-backed tools](https://github.com/temporalio/ai-integrations/tree/main/python/mcp#nexus-backed-tools)
+in the `temporalio-mcp` README for the supported options, limits and how to move
+an existing name to Nexus.
+
 ## Observability
 
 Strands' agent cycle, tool, and trace durations use Temporal's Workflow
