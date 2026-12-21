@@ -35,7 +35,7 @@ function abortReason(signal: AbortSignal): unknown {
 //
 // Not an `async` function. A call that cancels nothing must resume the Workflow at the
 // same point as a direct Activity call, or its commands can change order on replay.
-function runAbortable<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+export function runAbortable<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
   if (signal === undefined) return fn();
   return cancelOnAbort(signal, fn);
 }
@@ -59,6 +59,11 @@ async function cancelOnAbort<T>(signal: AbortSignal, fn: () => Promise<T>): Prom
 // never saw. The Activity kept it from `reasoning-end`, and the replayed block left it out.
 // Such a history replays only if the block still carries none.
 const REASONING_METADATA_PATCH = 'vercel-ai-sdk-reasoning-provider-metadata';
+
+// An Event History can hold text citations that the Workflow never saw. An upgraded Worker
+// ran the model Activity, which kept them, and an older Worker replayed `text-end` without
+// them. Such a history replays only if `text-end` still carries none.
+const TEXT_CITATIONS_PATCH = 'vercel-ai-sdk-text-citations';
 
 /**
  * Options for configuring the TemporalProvider with per-model activity settings.
@@ -209,7 +214,12 @@ export class TemporalLanguageModel implements LanguageModelV4 {
           if (item.type === 'text') {
             controller.enqueue({ type: 'text-start', id, providerMetadata: item.providerMetadata });
             controller.enqueue({ type: 'text-delta', id, delta: item.text });
-            controller.enqueue({ type: 'text-end', id });
+            const withCitations = item.citations !== undefined && workflow.patched(TEXT_CITATIONS_PATCH);
+            controller.enqueue({
+              type: 'text-end',
+              id,
+              ...(withCitations && { citations: item.citations }),
+            });
           } else if (item.type === 'reasoning') {
             const withMetadata = item.providerMetadata !== undefined && workflow.patched(REASONING_METADATA_PATCH);
             controller.enqueue({

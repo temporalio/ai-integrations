@@ -15,7 +15,16 @@ import type { LanguageModelMiddleware } from 'ai';
 import type { LanguageModelV4StreamPart } from '@ai-sdk/provider';
 import { OpenTelemetry } from '@ai-sdk/otel';
 import { z } from 'zod/v3';
-import { defineSignal, proxyActivities, setHandler, sleep } from '@temporalio/workflow';
+import {
+  CancellationScope,
+  condition,
+  createEventGroup,
+  defineSignal,
+  proxyActivities,
+  setHandler,
+  sleep,
+  type EventGroupMarker,
+} from '@temporalio/workflow';
 import { WorkflowStream } from '@temporalio/workflow-streams/workflow';
 import {
   TemporalEmbeddingModel,
@@ -24,6 +33,8 @@ import {
   TemporalProvider,
   temporalProvider,
 } from '../../workflow';
+import { NexusMCPServer, type NexusMCPServerOptions } from '../../nexus-mcp';
+import { findPayloadChange, type PayloadChange } from '../helpers/payload-round-trip';
 import type * as activities from '../activities/ai-sdk';
 
 const { downloadNotes, getWeather } = proxyActivities<typeof activities>({
@@ -333,6 +344,15 @@ export async function reasoningMetadataTimerWorkflow(): Promise<boolean> {
   return hasMetadata;
 }
 
+// Starts a timer when a text part carries citations, so the commands of the run depend
+// on them.
+export async function citationsTimerWorkflow(): Promise<boolean> {
+  const parts = await streamingMetadataWorkflow();
+  const hasCitations = parts.some((part) => part.type === 'text-end' && part.citations !== undefined);
+  if (hasCitations) await sleep('1 millisecond');
+  return hasCitations;
+}
+
 export async function streamingToolsWorkflow(): Promise<number> {
   new WorkflowStream();
   const result = streamText({
@@ -466,4 +486,176 @@ export async function abortableStreamWorkflow(): Promise<string[]> {
   const types: string[] = [];
   for await (const part of result.stream) types.push(part.type);
   return types;
+}
+
+export interface Forecast {
+  city: string;
+  forecast: string;
+}
+
+export const releaseForecast = defineSignal('releaseForecast');
+
+/** Backs the asynchronous Nexus MCP tool. With `wait`, it runs until it gets `releaseForecast`. */
+export async function forecastBackingWorkflow(input: { city: string; wait?: boolean }): Promise<Forecast> {
+  let released = !input.wait;
+  setHandler(releaseForecast, () => {
+    released = true;
+  });
+  await condition(() => released);
+  return { city: input.city, forecast: 'snow' };
+}
+
+/** Lists the Nexus MCP tools and lets the model call them. */
+export async function nexusMcpAgentWorkflow(
+  server: NexusMCPServerOptions,
+  prompt: string
+): Promise<{ toolNames: string[]; toolOutputs: unknown[]; toolOutputChanges: PayloadChange[]; text: string }> {
+  const tools = await new NexusMCPServer(server).tools();
+  const result = await generateText({
+    model: temporalProvider.languageModel('gpt-4o-mini'),
+    prompt,
+    tools,
+    stopWhen: isStepCount(5),
+  });
+  const toolOutputs = result.steps.flatMap((step) => step.toolResults.map((toolResult) => toolResult.output));
+  return {
+    toolNames: Object.keys(tools).sort(),
+    toolOutputs,
+    // Checked here, before the Workflow result passes through the payload converter. The model
+    // Activity gets each output in the next step's prompt.
+    toolOutputChanges: toolOutputs.flatMap((output) => findPayloadChange(output) ?? []),
+    text: result.text,
+  };
+}
+
+/**
+ * Runs generateText with its default single step while a tool call runs. The test cancels the
+ * Workflow during the call.
+ */
+export async function nexusMcpGenerateTextCancelWorkflow(
+  server: NexusMCPServerOptions
+): Promise<{ toolErrors: string[]; consideredCancelled: boolean }> {
+  const result = await generateText({
+    model: temporalProvider.languageModel('gpt-4o-mini'),
+    prompt: 'Forecast for Oslo?',
+    tools: await new NexusMCPServer(server).tools(),
+  });
+  return {
+    toolErrors: result.content.flatMap((part) => (part.type === 'tool-error' ? [String(part.error)] : [])),
+    consideredCancelled: CancellationScope.current().consideredCancelled,
+  };
+}
+
+/** Runs streamText with its default single step while a tool call runs, like the generateText workflow. */
+export async function nexusMcpStreamTextCancelWorkflow(
+  server: NexusMCPServerOptions
+): Promise<{ toolErrors: string[]; consideredCancelled: boolean }> {
+  new WorkflowStream();
+  const result = streamText({
+    model: new TemporalLanguageModel('streaming-test-model', { streamingTopic: 'ai-sdk-nexus-mcp-stream' }),
+    prompt: 'Forecast for Oslo?',
+    tools: await new NexusMCPServer(server).tools(),
+  });
+  const toolErrors: string[] = [];
+  for await (const part of result.stream) {
+    if (part.type === 'tool-error') toolErrors.push(String(part.error));
+  }
+  return { toolErrors, consideredCancelled: CancellationScope.current().consideredCancelled };
+}
+
+/** Returns the description and JSON schema of each Nexus MCP tool. */
+export async function nexusMcpToolSchemasWorkflow(
+  server: NexusMCPServerOptions
+): Promise<Record<string, { description: string | undefined; jsonSchema: unknown; type: string | undefined }>> {
+  const tools = await new NexusMCPServer(server).tools();
+  return Object.fromEntries(
+    Object.entries(tools).map(([name, tool]) => [
+      name,
+      { description: tool.description as string | undefined, jsonSchema: (tool.inputSchema as any).jsonSchema, type: tool.type },
+    ])
+  );
+}
+
+/** Calls one Nexus MCP tool directly and returns its output. */
+export async function nexusMcpCallWorkflow(
+  server: NexusMCPServerOptions,
+  toolName: string,
+  input: Record<string, unknown>
+): Promise<unknown> {
+  const tools = await new NexusMCPServer(server).tools();
+  return await tools[toolName]!.execute!(input, { toolCallId: 'call-1', messages: [] } as any);
+}
+
+/** Builds the server from a class instance whose service and endpoint are getters. */
+export async function nexusMcpGetterOptionsWorkflow(server: NexusMCPServerOptions): Promise<string[]> {
+  class GetterOptions {
+    get service(): string {
+      return server.service;
+    }
+    get endpoint(): string {
+      return server.endpoint;
+    }
+  }
+  return Object.keys(await new NexusMCPServer(new GetterOptions()).tools()).sort();
+}
+
+/** Calls one Nexus MCP tool with an `abortSignal` that the `abortRequest` signal aborts. */
+export async function nexusMcpAbortWorkflow(
+  server: NexusMCPServerOptions,
+  toolName: string,
+  input: Record<string, unknown>
+): Promise<string> {
+  const controller = new AbortController();
+  setHandler(abortRequest, () => controller.abort());
+  const tools = await new NexusMCPServer(server).tools();
+  try {
+    await tools[toolName]!.execute!(input, {
+      toolCallId: 'call-1',
+      messages: [],
+      abortSignal: controller.signal,
+    } as any);
+    return 'completed';
+  } catch (err) {
+    return (err as Error).name;
+  }
+}
+
+/**
+ * Constructs a server with an event group, then adds an entry that is not a marker to the caller's
+ * list. The server keeps its own copy, so list_tools schedules with the marker only.
+ */
+export async function nexusMcpEventGroupsWorkflow(server: NexusMCPServerOptions): Promise<string[]> {
+  const eventGroups: EventGroupMarker[] = [createEventGroup('weather tools')];
+  const nexusServer = new NexusMCPServer({ ...server, nexusOperationOptions: { eventGroups } });
+  eventGroups.push('not a marker' as unknown as EventGroupMarker);
+  return Object.keys(await nexusServer.tools()).sort();
+}
+
+/** Lets the model call the ImageTools screenshot tool. Returns the tool's model output and metadata. */
+export async function nexusMcpImageWorkflow(
+  server: NexusMCPServerOptions
+): Promise<{ modelOutputs: unknown[]; title: unknown; metadata: unknown }> {
+  const tools = await new NexusMCPServer({ ...server, service: 'ImageTools' }).tools();
+  const result = await generateText({
+    model: temporalProvider.languageModel('gpt-4o-mini'),
+    prompt: 'Take a screenshot.',
+    tools,
+    stopWhen: isStepCount(2),
+  });
+  return {
+    // The tool messages hold the output that the next model call gets.
+    modelOutputs: result.steps.flatMap((step) =>
+      step.response.messages.flatMap((message) =>
+        message.role === 'tool' ? message.content.map((part) => ('output' in part ? part.output : undefined)) : []
+      )
+    ),
+    title: (tools.screenshot as { title?: unknown }).title,
+    metadata: (tools.screenshot as { metadata?: unknown }).metadata,
+  };
+}
+
+/** Constructs a server with an event group lookalike that is not from createEventGroup(). */
+export async function nexusMcpLookalikeMarkerWorkflow(server: NexusMCPServerOptions): Promise<void> {
+  const lookalike = { withScope: async <T>(fn: () => Promise<T>) => await fn() };
+  new NexusMCPServer({ ...server, nexusOperationOptions: { eventGroups: [lookalike] } });
 }

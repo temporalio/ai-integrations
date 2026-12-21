@@ -22,8 +22,8 @@ inside a ``@workflow.defn`` with no other changes:
 The plugin auto-propagates from a ``Client`` to any ``Worker`` built from it, so
 add it on exactly one side. One instance on the Client and one on the Worker
 are accepted only when they are the same object or were built from the same
-``model_provider``, ``backends`` factories and ``streaming_batch_interval``; any
-other second instance raises ``ValueError``. In the accepted case, the Worker
+``model_provider``, ``backends`` factories, callbacks and streaming settings;
+any other second instance raises ``ValueError``. In the accepted case, the Worker
 instance does not add an activity whose name (or, for a dynamic activity, the
 dynamic slot) is already registered, and still registered after its own step,
 by the same callable, a wrapper of it (``__wrapped__``), or, for a second
@@ -44,16 +44,20 @@ from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import timedelta
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from temporalio import activity as activity_mod
 from temporalio.converter import DataConverter
 from temporalio.deepagents import _serde, _sync_calls, _tools
 from temporalio.deepagents._activity import DeepAgentActivities
+from temporalio.deepagents._message_ids import message_workflow_runner
 from temporalio.deepagents.workflow import DeepAgentsWorkflowError
 from temporalio.plugin import SimplePlugin
-from temporalio.worker import WorkflowRunner
+from temporalio.worker import ReplayerConfig, WorkflowRunner
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
+
+if TYPE_CHECKING:
+    from temporalio.deepagents._callbacks import CallbackFactory
 
 # Runtime floor for the Deep Agents control loop. Kept in a constant so
 # static checkers do not narrow `sys.version_info` comparisons into
@@ -84,11 +88,10 @@ class DeepAgentsPlugin(SimplePlugin):
             workflow supplies no argument.
             Configure the same names on every worker polling backend activities;
             credentials and connections belong in these factories.
-        streaming_topic: When set, a model call that LangChain streams runs in
-            the streaming activity, which publishes chunk batches to this
-            workflow-streams topic. ``agent.ainvoke(...)`` does not stream.
-        streaming_batch_interval: How long the streaming activity coalesces
-            chunks before publishing a batch.
+        callbacks: Worker-side factories called with a WorkflowStreamClient
+            for each model and tool Activity. Use TopicPublisher for live events.
+        streaming_batch_interval: How long the Activity stream client batches
+            events before sending them.
         passthrough_modules: Extra sandbox-passthrough modules, merged with the
             plugin's LangChain/deepagents defaults.
         data_converter: Explicit converter override. ``None`` adapts the client
@@ -105,7 +108,7 @@ class DeepAgentsPlugin(SimplePlugin):
         model_activity_options: Any = None,
         tool_activity_options: Any = None,
         backends: Mapping[str, Callable[..., Any]] | None = None,
-        streaming_topic: str | None = None,
+        callbacks: Sequence[CallbackFactory] = (),
         streaming_batch_interval: timedelta = timedelta(milliseconds=100),
         passthrough_modules: Sequence[str] | None = None,
         data_converter: DataConverter | None = None,
@@ -137,10 +140,7 @@ class DeepAgentsPlugin(SimplePlugin):
         # dispatch path by ``_tools._resolve_tool_options(...)`` — which
         # ``tool_as_activity`` calls to compute each tool activity's timeout/retry
         # when the caller does not override ``activity_options``.
-        _serde.set_settings(
-            model_activity_options=model_activity_options,
-            streaming_topic=streaming_topic,
-        )
+        _serde.set_settings(model_activity_options=model_activity_options)
         # wired-via-composition: consumed on the tool dispatch path in _tools.py
         # (_resolve_tool_options), renamed to ``options`` at the callsite.
         _tools.set_tool_defaults(self._tool_activity_options)
@@ -150,18 +150,19 @@ class DeepAgentsPlugin(SimplePlugin):
         self._model_provider = model_provider
         self._backends = dict(backends or {})
         self._streaming_batch_interval = streaming_batch_interval
+        self._callbacks = tuple(callbacks)
 
         # The activities that carry the nondeterministic work. model_provider and
         # the batch interval are captured here so API keys never enter an input.
         self._activities = DeepAgentActivities(
             model_provider=model_provider,
             backends=backends,
+            callbacks=self._callbacks,
             streaming_batch_interval=streaming_batch_interval,
         )
         # Kept apart from the public ``activities`` setting, which callers may change.
         self._builtin_activities = (
             self._activities.invoke_model,
-            self._activities.invoke_model_streaming,
             self._activities.invoke_tool,
             self._activities.backend_op,
             self._activities.get_model_profile,
@@ -205,11 +206,11 @@ class DeepAgentsPlugin(SimplePlugin):
                 # A Worker and a Replayer both come through here before they run
                 # a Workflow, and only the sandbox needs these imported first.
                 _serde.import_optional_provider_modules()
-                return replace(
+                runner = replace(
                     runner,
                     restrictions=runner.restrictions.with_passthrough_modules(*modules),
                 )
-            return runner
+            return message_workflow_runner(runner)
 
         return workflow_runner
 
@@ -224,8 +225,7 @@ class DeepAgentsPlugin(SimplePlugin):
         rewrites ``model=`` strings when running inside a workflow, so it is inert
         on plain clients / activity workers. Determinism itself
         rides on the same mechanism ``temporalio.langgraph`` uses — the loop is
-        in-workflow and every nondeterministic call is an activity — so no
-        speculative time/uuid shims are installed here.
+        in-workflow and nondeterministic calls run in activities.
 
         One shim *is* required: LangChain's ``create_agent`` factory wraps every
         model node with LangSmith's ``@traceable``, whose async path hops onto a
@@ -284,11 +284,20 @@ class DeepAgentsPlugin(SimplePlugin):
             # ``activities`` setting may append to the list it gets.
             config["activities"] = list(before)
         config = super().configure_worker(config)
+        if runner := config.get("unsandboxed_workflow_runner"):
+            config["unsandboxed_workflow_runner"] = message_workflow_runner(runner)
         if client_instance is not None:
             # A list: an ``activities`` callable may return a one-shot iterable.
             config["activities"] = self._without_repeats(
                 before, list(config.get("activities") or []), client_instance
             )
+        return config
+
+    def configure_replayer(self, config: ReplayerConfig) -> ReplayerConfig:
+        """Configure both runner slots for replay."""
+        config = super().configure_replayer(config)
+        if runner := config.get("unsandboxed_workflow_runner"):
+            config["unsandboxed_workflow_runner"] = message_workflow_runner(runner)
         return config
 
     def _client_instance(self, config: Any) -> DeepAgentsPlugin | None:
@@ -323,15 +332,15 @@ class DeepAgentsPlugin(SimplePlugin):
             "name, so it can serve several models, and backends= takes every "
             "factory. To run another instance, build its Worker from a Client "
             "without DeepAgentsPlugin, on its own task queue; in one process, "
-            "model_activity_options, tool_activity_options and streaming_topic "
-            "still come from the instance built last."
+            "model_activity_options and tool_activity_options still come from "
+            "the instance built last."
         )
 
     def _differences(self, other: DeepAgentsPlugin) -> list[str]:
-        """The inputs of ``other``'s activities that differ from this instance's.
+        """Configuration that must match across the Client and Worker plugins.
 
         ``model_provider`` and each backend factory must be the same object;
-        ``streaming_batch_interval`` must be equal.
+        ``callbacks`` and ``streaming_batch_interval`` must be equal.
         """
         same_backends = self._backends.keys() == other._backends.keys() and all(
             _same_callable(factory, other._backends[name])
@@ -342,6 +351,7 @@ class DeepAgentsPlugin(SimplePlugin):
                 self._model_provider, other._model_provider
             ),
             "backends": same_backends,
+            "callbacks": self._callbacks == other._callbacks,
             "streaming_batch_interval": (
                 self._streaming_batch_interval == other._streaming_batch_interval
             ),

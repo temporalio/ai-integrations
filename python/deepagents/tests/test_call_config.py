@@ -8,11 +8,12 @@ import uuid
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 
 from temporalio import workflow
+from temporalio.deepagents import TopicPublisher
+from temporalio.deepagents._message_ids import MESSAGE_IDS_PATCH
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 from tests.helpers.deepagents import count_scheduled_activities
@@ -149,7 +150,9 @@ async def test_call_config_matches_native(env: WorkflowEnvironment, which: str) 
     task_queue = f"ga-config-{uuid.uuid4()}"
     plugin = DeepAgentsPlugin(
         model_provider=lambda _: ConfigInspectModel(responses=["ignored"]),
-        streaming_topic="configured-model" if which == "stream-topic" else None,
+        callbacks=[TopicPublisher("configured-model")]
+        if which == "stream-topic"
+        else (),
     )
     async with Worker(
         env.client,
@@ -260,8 +263,14 @@ class LegacyConfiguredCacheWorkflow:
     @workflow.run
     async def run(self, carried_cache: dict) -> str:
         _serde.set_result_cache(carried_cache)
+        message = HumanMessage(content="cached prompt")
+        assert message.id is None
+        assert HumanMessage.model_json_schema()["properties"]["id"]["default"] is None
+        assert message.model_copy(update={"id": "lc_first"}) != message.model_copy(
+            update={"id": "lc_second"}
+        )
         reply = await TemporalModel(model="fake:cached").ainvoke(
-            [HumanMessage(content="cached prompt")],
+            [message],
             config={"tags": ["configured"], "configurable": {"tenant": "acme"}},
         )
         return str(reply.content)
@@ -279,24 +288,24 @@ async def test_model_config_keeps_a_legacy_carried_cache_hit(
     }
     queue = f"legacy-model-config-{uuid.uuid4()}"
     plugin = DeepAgentsPlugin(model_provider=lambda _: FakeModel(["uncached response"]))
-    # Record the pre-retirement path without a patch marker, then replay it
-    # with the real patch decision. A miss would add an Activity to history.
-    with patch(
-        "temporalio.deepagents.workflow._legacy_result_cache", return_value=True
+    # Record the legacy cache and message behavior without patch markers.
+    # A miss during replay would add an Activity to history.
+    async with Worker(
+        env.client,
+        task_queue=queue,
+        workflows=[LegacyConfiguredCacheWorkflow],
+        plugins=[plugin],
+        patch_activation_callback=lambda patch: (
+            patch.patch_id not in {"deepagents.retire-result-cache", MESSAGE_IDS_PATCH}
+        ),
     ):
-        async with Worker(
-            env.client,
+        handle = await env.client.start_workflow(
+            LegacyConfiguredCacheWorkflow.run,
+            carried,
+            id=str(uuid.uuid4()),
             task_queue=queue,
-            workflows=[LegacyConfiguredCacheWorkflow],
-            plugins=[plugin],
-        ):
-            handle = await env.client.start_workflow(
-                LegacyConfiguredCacheWorkflow.run,
-                carried,
-                id=str(uuid.uuid4()),
-                task_queue=queue,
-            )
-            assert await handle.result() == "carried response"
+        )
+        assert await handle.result() == "carried response"
     assert not (await count_scheduled_activities(handle))["deepagents.invoke_model"]
     await Replayer(
         workflows=[LegacyConfiguredCacheWorkflow], plugins=[plugin]

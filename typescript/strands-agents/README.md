@@ -196,6 +196,35 @@ for await (const item of stream.subscribe(['events'])) {
 }
 ```
 
+### Publish selected model events
+
+For a custom publisher, override the worker model's `stream()` and register the model in `StrandsPlugin({ models })`. The override receives events inside the model Activity as the provider yields them. Filter the events you publish and yield every event so Strands can assemble the response in the Workflow.
+
+```ts
+// worker.ts
+import type { Message, StreamOptions } from '@strands-agents/sdk';
+import { BedrockModel } from '@strands-agents/sdk/models/bedrock';
+import { StrandsPlugin } from '@temporalio/strands-agents';
+import { publishText } from './publisher';
+
+class PublishingModel extends BedrockModel {
+  override async *stream(messages: Message[], options?: StreamOptions) {
+    for await (const event of super.stream(messages, options)) {
+      if (event.type === 'modelContentBlockDeltaEvent' && event.delta.type === 'textDelta') {
+        await publishText(event.delta.text, options?.cancelSignal);
+      }
+      yield event;
+    }
+  }
+}
+
+const plugin = new StrandsPlugin({
+  models: { bedrock: () => new PublishingModel({}) },
+});
+```
+
+The Activity supplies `options.cancelSignal`. A publisher error that escapes `stream()` fails the Activity, and a retry can publish the same updates again. If you also configure `streamingTopic`, it receives every event yielded by the model. Workflow-side `ModelStreamUpdateEvent` and `ContentBlockEvent` hooks run after the Activity returns.
+
 ## Tools
 
 Wrap an activity registered on the worker with `workflow.activityAsTool(name, options)`.

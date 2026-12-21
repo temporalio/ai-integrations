@@ -616,6 +616,40 @@ Plugin versions before this option ignore it and don't run its resolver. An olde
 
 Adding a resolver to a Workflow that has open runs, including moving one off the factory's server, can fail their replay for the same reasons, so guard the change with `patched()` or let those runs finish first.
 
+### Nexus-backed MCP servers
+
+`NexusMCPServer` exposes the operations of a Nexus service as MCP tools. Construct it in Workflow code. Nothing is registered on the Worker.
+
+```ts
+import { Agent } from '@openai/agents-core';
+import { NexusMCPServer, TemporalOpenAIRunner } from '@temporalio/openai-agents/workflow';
+
+export async function weatherWorkflow(question: string): Promise<string> {
+  const agent = new Agent({
+    name: 'Forecaster',
+    instructions: 'Use the weather tools.',
+    model: 'gpt-4o-mini',
+    mcpServers: [new NexusMCPServer({ service: 'weather', endpoint: 'weather-endpoint' })],
+  });
+  const result = await new TemporalOpenAIRunner().run(agent, question);
+  return result.finalOutput ?? '';
+}
+```
+
+The service needs a `list_tools` operation and one operation per tool. The [`@temporalio/nexus-mcp`](https://github.com/temporalio/nexus-connector-mcp/tree/main/typescript) helpers add both to a Nexus service handler. Create the Nexus endpoint before Workflows use it. Without it, the Workflow Task fails and retries until the run times out.
+
+- Each tool call runs a Workflow Nexus operation. Cancelling the Workflow, or the agent aborting a tool call, cancels the operation as its `cancellationType` defines.
+- `cacheToolsList`, `toolFilter`, `useStructuredContent`, `errorFunction`, tool guardrails and `customDataExtractor` work as on a native MCP server. `name` defaults to `nexus: <endpoint>/<service>`. Give each server in a Workflow its own name.
+- When you turn `cacheToolsList` back on, the agent SDK serves the list it cached before you turned it off. Call `invalidateToolsCache()` first to get the current list. Native MCP servers behave the same way.
+- A failed or timed-out operation returns a tool result with `isError` set. The model gets it as tool output, and `errorFunction` does not run.
+- `nexusOperationOptions` applies to every operation. Without a timeout, each operation gets a one-minute `scheduleToCloseTimeout`. `startToCloseTimeout` does not limit synchronous operations.
+- Bad options, a `toolMetaResolver` and an invalid tool list fail the Workflow with a non-retryable `ApplicationFailure`.
+- `list_tools` must return all tools in one response. `nextCursor` is ignored. Results are not checked against `outputSchema`.
+- `callTool` can start any operation the service declares. Leave private operations out of the service.
+- Tool inputs and results are recorded in Workflow History and count toward its payload size limit.
+
+Switching an existing server between `statelessMcpServer()` and `NexusMCPServer` changes the commands the Workflow schedules, so guard the change with `patched()` or let open runs finish first.
+
 ## Sandbox agents
 
 > **Experimental** — sandbox support is subject to change prior to General Availability.
@@ -829,9 +863,9 @@ Most applications use two import paths: `@temporalio/openai-agents` in Worker an
 | `@temporalio/openai-agents/otel`                 | Worker or Client | Replay-safe OpenTelemetry setup                             |
 | `@temporalio/openai-agents/workflow-interceptor` | Worker bundling  | Manual `workflowInterceptorModules` wiring without a plugin |
 
-`@temporalio/openai-agents` exports `OpenAIAgentsPlugin`, MCP provider classes, `SandboxClientProvider`, `OnHostSandboxClientProvider`, model option types, hosted tool credential types, `DEDICATED_WORKER_FAILURE_TYPE`, `TOOL_FILTER_UNSUPPORTED_TYPE` and `TOOL_META_RESOLVER_UNSUPPORTED_TYPE`. `OpenAIAgentsTraceClientInterceptor` is also public for Clients that need manual interceptor wiring instead of plugin registration.
+`@temporalio/openai-agents` exports `OpenAIAgentsPlugin`, MCP provider classes, `SandboxClientProvider`, `OnHostSandboxClientProvider`, model option types, hosted tool credential types, `DEDICATED_WORKER_FAILURE_TYPE`, `MCP_UNSUPPORTED_OPTION_TYPE`, `TOOL_FILTER_UNSUPPORTED_TYPE` and `TOOL_META_RESOLVER_UNSUPPORTED_TYPE`. `OpenAIAgentsTraceClientInterceptor` is also public for Clients that need manual interceptor wiring instead of plugin registration.
 
-`@temporalio/openai-agents/workflow` exports Workflow-safe APIs: `TemporalOpenAIRunner`, `WorkflowSafeMemorySession`, `activityAsTool`, `nexusOperationAsTool`, `agentAsTool` (deprecated), `statelessMcpServer`, `statefulMcpServer`, `temporalSandboxClient`, `workerEnvValue`, related option/definition types, `DEDICATED_WORKER_FAILURE_TYPE`, `TOOL_FILTER_UNSUPPORTED_TYPE` and `TOOL_META_RESOLVER_UNSUPPORTED_TYPE`.
+`@temporalio/openai-agents/workflow` exports Workflow-safe APIs: `TemporalOpenAIRunner`, `WorkflowSafeMemorySession`, `activityAsTool`, `nexusOperationAsTool`, `agentAsTool` (deprecated), `statelessMcpServer`, `statefulMcpServer`, `NexusMCPServer`, `temporalSandboxClient`, `workerEnvValue`, related option/definition types, `DEDICATED_WORKER_FAILURE_TYPE`, `MCP_UNSUPPORTED_OPTION_TYPE`, `TOOL_FILTER_UNSUPPORTED_TYPE` and `TOOL_META_RESOLVER_UNSUPPORTED_TYPE`.
 
 `@temporalio/openai-agents/otel` exports `createTracerProvider`, `TemporalIdGenerator`, `markReplaySafeTracerProvider`, `isReplaySafeTracerProvider`, and `TemporalOpenAIAgentsTracerProviderOptions`. Install optional peer dependency `@opentelemetry/sdk-trace-base` only when you use this OTel integration.
 
@@ -854,6 +888,7 @@ Any OpenAI Agents SDK `ModelProvider` can be passed as `modelProvider`. The prov
 | Hosted tools            | Supported                | Executed server-side by the model provider                                                     |
 | Stateless MCP servers   | Supported                | Via `StatelessMCPServerProvider` and `statelessMcpServer()`                                    |
 | Stateful MCP servers    | Supported                | Via `StatefulMCPServerProvider` and `statefulMcpServer()`                                      |
+| Nexus MCP servers       | Supported                | Via `NexusMCPServer`                                                                           |
 | Sandbox agents          | Supported (experimental) | Via `SandboxClientProvider` or `OnHostSandboxClientProvider`, and `temporalSandboxClient()`    |
 | Sessions                | Supported                | Via `WorkflowSafeMemorySession`; upstream `MemorySession` is rejected                          |
 | Run state and approvals | Supported                | Serialize with `result.state.toString()` and rehydrate with `RunState.fromString`              |
