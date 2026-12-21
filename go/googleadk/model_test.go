@@ -277,15 +277,14 @@ func TestDurableModelFiltersRunOptions(t *testing.T) {
 	retryEnabled := &genai.HTTPRetryOptions{Attempts: new(int32(3))}
 	runLabels := map[string]string{"billing": "gemini"}
 	for _, tc := range []struct {
-		name       string
-		retry      *genai.HTTPRetryOptions
-		opts       []googleadk.ModelOption
-		filter     bool
-		wantReject bool
+		name   string
+		retry  *genai.HTTPRetryOptions
+		opts   []googleadk.ModelOption
+		filter bool
 	}{
 		{name: "pass through without retries", retry: &genai.HTTPRetryOptions{Attempts: new(int32(1))}},
-		{name: "reject multiple attempts", retry: retryEnabled, wantReject: true},
-		{name: "reject default attempts", retry: &genai.HTTPRetryOptions{}, wantReject: true},
+		{name: "limit multiple attempts", retry: retryEnabled},
+		{name: "limit default attempts", retry: &genai.HTTPRetryOptions{}},
 		{
 			name:  "filter before merge",
 			retry: retryEnabled,
@@ -311,7 +310,6 @@ func TestDurableModelFiltersRunOptions(t *testing.T) {
 			config.FieldByName("Labels").Set(reflect.ValueOf(&runLabels))
 
 			backend := &ruleModel{name: "filtered-worker", rule: func(req *model.LLMRequest) *model.LLMResponse {
-				assert.False(t, tc.wantReject, "requests that enable retries must not reach the Worker model")
 				if assert.NotNil(t, req.Config) && assert.NotNil(t, req.Config.HTTPOptions) {
 					httpOpts := req.Config.HTTPOptions
 					assert.Equal(t, "agent-value", httpOpts.Headers.Get("X-Agent"))
@@ -322,7 +320,7 @@ func TestDurableModelFiltersRunOptions(t *testing.T) {
 						assert.Nil(t, httpOpts.ExtraBody)
 						assert.NotContains(t, req.Config.Labels, "billing")
 					} else {
-						assert.Equal(t, runHTTP.RetryOptions, httpOpts.RetryOptions)
+						assert.Equal(t, &genai.HTTPRetryOptions{Attempts: new(int32(1))}, httpOpts.RetryOptions)
 						assert.Equal(t, map[string]any{"gatewayID": json.Number("9007199254740993"), "weight": 0.5}, httpOpts.ExtraBody)
 						assert.Equal(t, "gemini", req.Config.Labels["billing"])
 					}
@@ -346,29 +344,37 @@ func TestDurableModelFiltersRunOptions(t *testing.T) {
 				})
 			})
 			assert.Equal(t, 1, counter.get(googleadk.InvokeModelActivityName))
-			if tc.wantReject {
-				requireNonRetryableModelError(t, env.GetWorkflowError(), "HTTPOptions.RetryOptions enables model SDK retries")
-				return
-			}
 			require.NoError(t, env.GetWorkflowError())
 		})
 	}
 }
 
-func TestInvokeModelRejectsHTTPRetriesBeforeResolvingModel(t *testing.T) {
-	acts, err := googleadk.NewActivities(googleadk.Config{})
+func TestInvokeModelLimitsHTTPRetriesInScheduledRequest(t *testing.T) {
+	backend := &ruleModel{name: "worker-model", rule: func(req *model.LLMRequest) *model.LLMResponse {
+		assert.Equal(t, &genai.HTTPRetryOptions{
+			Attempts:        new(int32(1)),
+			HTTPStatusCodes: []int32{http.StatusServiceUnavailable},
+		}, req.Config.HTTPOptions.RetryOptions)
+		return googleadk.TextResponse("done")
+	}}
+	acts, err := googleadk.NewActivities(googleadk.Config{
+		Models: map[string]googleadk.ModelFactory{"worker-model": backend.factory()},
+	})
 	require.NoError(t, err)
 	var s testsuite.WorkflowTestSuite
 	env := s.NewTestActivityEnvironment()
 	env.RegisterActivityWithOptions(acts.InvokeModel, activity.RegisterOptions{Name: googleadk.InvokeModelActivityName})
 	req := &model.LLMRequest{
-		Model: "unregistered-model",
+		Model: "worker-model",
 		Config: &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{
-			RetryOptions: &genai.HTTPRetryOptions{},
+			RetryOptions: &genai.HTTPRetryOptions{HTTPStatusCodes: []int32{http.StatusServiceUnavailable}},
 		}},
 	}
-	_, err = env.ExecuteActivity(googleadk.InvokeModelActivityName, map[string]any{"Request": req})
-	requireNonRetryableModelError(t, err, "HTTPOptions.RetryOptions enables model SDK retries")
+	result, err := env.ExecuteActivity(googleadk.InvokeModelActivityName, map[string]any{"Model": "worker-model", "Request": req})
+	require.NoError(t, err)
+	var response model.LLMResponse
+	require.NoError(t, result.Get(&response))
+	require.Equal(t, "done", response.Content.Parts[0].Text)
 }
 
 func TestDurableModelRejectsWorkflowHTTPOverrides(t *testing.T) {
