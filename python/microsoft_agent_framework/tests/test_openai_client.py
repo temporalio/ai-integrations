@@ -344,8 +344,9 @@ async def test_streamed_record_stays_small_with_the_real_client(
     sse_server: tuple[str, type[_SSEHandler]],
 ) -> None:
     url, handler = sse_server
-    handler.deltas = [f"t{i} " for i in range(200)]
-    text = "".join(handler.deltas)
+    deltas = [f"t{i} " for i in range(200)]
+    short_deltas = deltas[:110]
+    text = "".join(deltas)
     activities = ChatClientActivities(
         {
             "model": lambda: OpenAIChatClient(
@@ -354,21 +355,29 @@ async def test_streamed_record_stays_small_with_the_real_client(
             )
         }
     )
-    record = await ActivityEnvironment().run(
-        activities.invoke_model_streaming,
-        InvokeModelStreamingInput(
-            model="model",
-            messages=[Message(role="user", contents=["hi"]).to_dict()],
-            options={"store": False},
-        ),
-    )
-    # The real client emits each delta with merge_mode="append" and empty
-    # logprobs; the 200 deltas record as one entry, next to the created,
-    # in-progress, item-added, final-text, part-done, item-done and usage
-    # updates. Unmerged, the same stream was 205 entries and 54 KB for about
-    # 1 KB of text.
-    assert len(record) == 8
-    assert len(json.dumps(record)) < 2 * len(text) + 2048
+
+    async def record_stream(chunks: list[str]) -> list[dict[str, Any]]:
+        handler.deltas = chunks
+        return await ActivityEnvironment().run(
+            activities.invoke_model_streaming,
+            InvokeModelStreamingInput(
+                model="model",
+                messages=[Message(role="user", contents=["hi"]).to_dict()],
+                options={"store": False},
+            ),
+        )
+
+    short_record = await record_stream(short_deltas)
+    record = await record_stream(deltas)
+    # The merged deltas and the final text each carry one copy of the text.
+    # Provider metadata can add a fixed cost, but envelopes must not accumulate
+    # as more deltas arrive. Both usage counts are three digits.
+    assert len(short_record) == len(record) == 8
+    short_size = len(json.dumps(short_record).encode())
+    size = len(json.dumps(record).encode())
+    added_text = len(text.encode()) - len("".join(short_deltas).encode())
+    assert short_size < 8192
+    assert size - short_size <= 2 * added_text + 128
     texts = [
         c["text"] for entry in record for c in entry["contents"] if c["type"] == "text"
     ]
