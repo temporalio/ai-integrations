@@ -44,7 +44,8 @@ This package depends on the deterministic ADK `platform` seams
 (`WithTimeProvider`, `WithUUIDProvider`, `WithTaskRunner`), `tool/toolutils.PackTool`,
 and the `model.NewLLM` registry lookup from upstream `google.golang.org/adk/v2`
 (the registry itself stays application-owned; this package never registers into it).
-This package requires Go 1.26.12+ and supports ADK v2.6.0 through v2.11.x.
+This package requires Go 1.26.10+ and supports ADK v2.6.0 through v2.11.x.
+ADK v2.10 and v2.11 require Go 1.26.12+.
 `NewModelWithCapabilities` returns a `TemporalModelWithCapabilities`
 ready to use with any supported ADK version. For a scripted model in tests,
 use `NewFakeModelWithCapabilities(name, responses...)`. `NewModel` and
@@ -208,15 +209,16 @@ Agent-level generation settings still go through ADK's normal merge. Filters
 run in the Workflow, so keep them deterministic and stable for in-flight
 runs.
 
-Configure the endpoint and credentials together in the Worker `ModelFactory`.
+With `NewModelWithCapabilities`, configure the endpoint and credentials together
+in the Worker `ModelFactory`.
 For Gemini, pass a `genai.ClientConfig` with `HTTPOptions.BaseURL` and
 `HTTPOptions.Headers` to `gemini.NewModel`. Set `ClientConfig.APIKey` for a
 Gemini API key. To select among configured endpoints, register them under
 distinct names in `Config.Models` and pass the chosen name to
 `NewModelWithCapabilities` in the Workflow. Approve non-secret request headers
 with `WithAllowedRequestHeaders("X-Trace-ID")`. Header names match regardless
-of case, and the approved values are stored in Workflow History. Durable model
-calls reject unapproved headers, `Authorization`, `X-Goog-Api-Key`, `X-API-Key`,
+of case, and the approved values are stored in Workflow History. The new model
+rejects unapproved headers, `Authorization`, `X-Goog-Api-Key`, `X-API-Key`,
 `Proxy-Authorization`, `Cookie`, and request-level `HTTPOptions.BaseURL`.
 Set static, non-secret request fields with `HTTPOptions.ExtraBody`. The default
 payload converter preserves its JSON numbers, and Worker models receive
@@ -225,13 +227,11 @@ Apply dynamic request-body customization inside the Worker model. A request with
 `HTTPOptions.ExtrasRequestProvider` fails before scheduling because the
 callback cannot cross the Activity boundary.
 
-Before upgrading from 1.0.0, move endpoints and credentials into Worker model
-factories and approve every non-secret per-request header your Workflows send.
-In-flight Workflows can hit the new checks on subsequent model calls. Let
-affected runs finish before deploying the upgrade, or keep them on their
-existing Workers with Worker Versioning. An Activity already scheduled with an
-endpoint override, `Authorization`, or `X-Goog-Api-Key` fails if an updated
-Worker executes it.
+Applications using `NewModel` with ADK v2.6 through v2.8 can upgrade this package
+with their existing configuration. When switching to `NewModelWithCapabilities`,
+configure endpoints and credentials in Worker model factories and approve the
+non-secret per-request headers your Workflows send. Keep in-flight Workflows on
+their existing constructor or let them finish before switching constructors.
 
 ## What you get
 
@@ -450,11 +450,11 @@ Worker executes it.
   `InvokeModel` decides which. Other errors without a status are retried.
 - **Disable model-SDK retries in your `ModelFactory`.** `InvokeModel` already runs
   under Temporal's `RetryPolicy`; leaving the model client's own retries on retries
-  a transient failure twice over. When a request supplies
-  `HTTPOptions.RetryOptions`, `InvokeModel` sets `Attempts` to `1` on the Worker
-  before calling the model. This also applies to already scheduled Activities
-  and to overrides from `agent.RunConfig.HTTPOptions` on ADK v2.9 and later.
-  Use `WithModelActivityOptions` to configure the Activity's retry policy.
+  a transient failure twice over. For models built with `NewModelWithCapabilities`,
+  `InvokeModel` sets `HTTPOptions.RetryOptions.Attempts` to `1` when a request
+  supplies retry options. This includes overrides from `agent.RunConfig.HTTPOptions`
+  on ADK v2.9 and later. Use `WithModelActivityOptions` to configure the Activity's
+  retry policy.
 - **Test without a live LLM.** `testing.go` ships `FakeModel`, `FakeMCPServer`, and
   `TextResponse` / `FunctionCallResponse` so you can unit-test workflows with no
   network. The test environments do not run plugins; register the Activities

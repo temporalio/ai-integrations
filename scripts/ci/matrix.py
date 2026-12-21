@@ -2,8 +2,9 @@
 """Emit the GitHub Actions test matrix for one plugin.
 
 Reads `[ci] runtime-versions` from the plugin's plugin.toml (first = minimum,
-last = maximum supported runtime) and emits the same matrix for every run,
-pull requests included:
+last = maximum supported runtime). With `--deps latest`, a plugin can specify
+`[ci] latest-runtime-versions` for the toolchains its newer dependencies need.
+Both lists use the same matrix layout:
 
   ubuntu-latest x {min, max}, macos-latest and windows-latest at max
 
@@ -43,12 +44,15 @@ def build_matrix(runtime_versions: list[str], spring_boot_versions: list[str] | 
 def main(argv: list[str] | None = None) -> dict[str, list[dict[str, object]]]:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--plugin-dir", type=Path, required=True)
+    parser.add_argument("--deps", choices=("locked", "latest"), default="locked")
     parser.add_argument("--github-output", default=None)
     args = parser.parse_args(argv)
 
-    meta = load_toml(args.plugin_dir / "plugin.toml")
-    versions = meta.get("ci", {}).get("runtime-versions", [])
-    matrix = build_matrix(versions, meta.get("ci", {}).get("spring-boot-versions"))
+    ci = load_toml(args.plugin_dir / "plugin.toml").get("ci", {})
+    versions = ci.get("runtime-versions", [])
+    if args.deps == "latest":
+        versions = ci.get("latest-runtime-versions", versions)
+    matrix = build_matrix(versions, ci.get("spring-boot-versions"))
     text = compact_json(matrix)
     print(f"matrix={text}")
     write_github_output(args.github_output or os.environ.get("GITHUB_OUTPUT"), {"matrix": text})

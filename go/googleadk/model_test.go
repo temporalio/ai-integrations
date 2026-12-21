@@ -114,7 +114,8 @@ func TestInvokeModelRejectsContextCache(t *testing.T) {
 	env := s.NewTestActivityEnvironment()
 	env.RegisterActivityWithOptions(acts.InvokeModel, activity.RegisterOptions{Name: googleadk.InvokeModelActivityName})
 	_, err = env.ExecuteActivity(googleadk.InvokeModelActivityName, map[string]any{
-		"Request": map[string]any{"Model": "unregistered-model", "CacheConfig": map[string]any{}},
+		"WithCapabilities": true,
+		"Request":          map[string]any{"Model": "unregistered-model", "CacheConfig": map[string]any{}},
 	})
 	requireNonRetryableModelError(t, err, "leave runner.Config.ContextCache unset")
 }
@@ -349,51 +350,94 @@ func TestDurableModelFiltersRunOptions(t *testing.T) {
 	}
 }
 
-func TestInvokeModelLimitsHTTPRetriesInScheduledRequest(t *testing.T) {
-	backend := &ruleModel{name: "worker-model", rule: func(req *model.LLMRequest) *model.LLMResponse {
-		assert.Equal(t, &genai.HTTPRetryOptions{
-			Attempts:        new(int32(1)),
-			HTTPStatusCodes: []int32{http.StatusServiceUnavailable},
-		}, req.Config.HTTPOptions.RetryOptions)
-		return googleadk.TextResponse("done")
-	}}
-	acts, err := googleadk.NewActivities(googleadk.Config{
-		Models: map[string]googleadk.ModelFactory{"worker-model": backend.factory()},
-	})
-	require.NoError(t, err)
-	var s testsuite.WorkflowTestSuite
-	env := s.NewTestActivityEnvironment()
-	env.RegisterActivityWithOptions(acts.InvokeModel, activity.RegisterOptions{Name: googleadk.InvokeModelActivityName})
-	req := &model.LLMRequest{
-		Model: "worker-model",
-		Config: &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{
-			RetryOptions: &genai.HTTPRetryOptions{HTTPStatusCodes: []int32{http.StatusServiceUnavailable}},
-		}},
+func TestInvokeModelHTTPRetryOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		withCapabilities bool
+		wantAttempts     *int32
+	}{
+		{name: "1.0.0 Activity input"},
+		{name: "Activity input with capabilities", withCapabilities: true, wantAttempts: new(int32(1))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &ruleModel{name: "worker-model", rule: func(req *model.LLMRequest) *model.LLMResponse {
+				assert.Equal(t, &genai.HTTPRetryOptions{
+					Attempts:        tc.wantAttempts,
+					HTTPStatusCodes: []int32{http.StatusServiceUnavailable},
+				}, req.Config.HTTPOptions.RetryOptions)
+				return googleadk.TextResponse("done")
+			}}
+			acts, err := googleadk.NewActivities(googleadk.Config{
+				Models: map[string]googleadk.ModelFactory{"worker-model": backend.factory()},
+			})
+			require.NoError(t, err)
+			var s testsuite.WorkflowTestSuite
+			env := s.NewTestActivityEnvironment()
+			env.RegisterActivityWithOptions(acts.InvokeModel, activity.RegisterOptions{Name: googleadk.InvokeModelActivityName})
+			req := &model.LLMRequest{
+				Model: "worker-model",
+				Config: &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{
+					RetryOptions: &genai.HTTPRetryOptions{HTTPStatusCodes: []int32{http.StatusServiceUnavailable}},
+				}},
+			}
+			input := map[string]any{"Model": "worker-model", "Request": req}
+			if tc.withCapabilities {
+				input["WithCapabilities"] = true
+			}
+			result, err := env.ExecuteActivity(googleadk.InvokeModelActivityName, input)
+			require.NoError(t, err)
+			var response model.LLMResponse
+			require.NoError(t, result.Get(&response))
+			require.Equal(t, "done", response.Content.Parts[0].Text)
+		})
 	}
-	result, err := env.ExecuteActivity(googleadk.InvokeModelActivityName, map[string]any{"Model": "worker-model", "Request": req})
-	require.NoError(t, err)
-	var response model.LLMResponse
-	require.NoError(t, result.Get(&response))
-	require.Equal(t, "done", response.Content.Parts[0].Text)
 }
 
-func TestDurableModelRejectsWorkflowHTTPOverrides(t *testing.T) {
+func TestNewModelPreservesRequestHTTPOptions(t *testing.T) {
+	backend := &ruleModel{name: "worker-model", rule: func(req *model.LLMRequest) *model.LLMResponse {
+		opts := req.Config.HTTPOptions
+		assert.Equal(t, "trace-value", opts.Headers.Get("X-Trace-ID"))
+		assert.Equal(t, map[string]any{"gatewayID": float64(9007199254740992)}, opts.ExtraBody)
+		return googleadk.TextResponse("done")
+	}}
+	var s testsuite.WorkflowTestSuite
+	env, counter := newEnv(t, &s, googleadk.Config{
+		Models: map[string]googleadk.ModelFactory{"worker-model": backend.factory()},
+	})
+	env.SetOnActivityStartedListener(func(info *activity.Info, _ context.Context, args converter.EncodedValues) {
+		counter.record(info.ActivityType.Name)
+		if info.ActivityType.Name == googleadk.InvokeModelActivityName {
+			var input map[string]json.RawMessage
+			assert.NoError(t, args.Get(&input))
+			assert.NotContains(t, input, "WithCapabilities")
+		}
+	})
+	env.ExecuteWorkflow(func(ctx workflow.Context) (runResult, error) {
+		return runAgent(ctx, agentBuild{
+			model: googleadk.AdaptModelForTest(googleadk.NewModel("worker-model")),
+			modelConfig: &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{
+				Headers:   http.Header{"X-Trace-Id": {"trace-value"}},
+				ExtraBody: map[string]any{"gatewayID": int64(9007199254740993)},
+			}},
+			userMessage: "hello",
+		})
+	})
+	require.NoError(t, env.GetWorkflowError())
+	assert.Equal(t, 1, counter.get(googleadk.InvokeModelActivityName))
+}
+
+func TestModelWithCapabilitiesRejectsWorkflowHTTPOverrides(t *testing.T) {
 	bodyCallback := &genai.HTTPOptions{ExtrasRequestProvider: func(body map[string]any) map[string]any { return body }}
 	for _, tc := range []struct {
-		name           string
-		opts           *genai.HTTPOptions
-		approved       []string
-		legacyChangeID string
-		runLevel       bool
-		wantError      string
+		name      string
+		opts      *genai.HTTPOptions
+		approved  []string
+		runLevel  bool
+		wantError string
 	}{
 		{name: "authorization", opts: &genai.HTTPOptions{Headers: http.Header{"authorization": {"stub-token"}}}},
 		{name: "api key", opts: &genai.HTTPOptions{Headers: http.Header{"X-Goog-API-Key": {"stub-key"}}}},
 		{name: "endpoint", opts: &genai.HTTPOptions{BaseURL: "https://run.invalid"}},
-		{
-			name: "legacy workflow", opts: &genai.HTTPOptions{Headers: http.Header{"Authorization": {"stub-token"}}},
-			legacyChangeID: "googleadk-worker-model-http-config",
-		},
 		{name: "run endpoint", opts: &genai.HTTPOptions{BaseURL: "https://run.invalid"}, runLevel: true},
 		{
 			name: "unapproved run header", opts: &genai.HTTPOptions{Headers: http.Header{"X-Gateway-Token": {"stub-token"}}},
@@ -405,10 +449,6 @@ func TestDurableModelRejectsWorkflowHTTPOverrides(t *testing.T) {
 		},
 		{name: "agent body callback", opts: bodyCallback, wantError: "ExtrasRequestProvider cannot cross the Activity boundary"},
 		{name: "run body callback", opts: bodyCallback, runLevel: true, wantError: "ExtrasRequestProvider cannot cross the Activity boundary"},
-		{
-			name: "legacy body callback", opts: bodyCallback, legacyChangeID: "googleadk-validate-model-request-http-options",
-			wantError: "ExtrasRequestProvider cannot cross the Activity boundary",
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			build := agentBuild{
@@ -425,21 +465,6 @@ func TestDurableModelRejectsWorkflowHTTPOverrides(t *testing.T) {
 			}
 			var s testsuite.WorkflowTestSuite
 			env, counter := newEnv(t, &s, googleadk.Config{})
-			wantActivities := 0
-			if tc.legacyChangeID != "" {
-				wantActivities = 1
-				env.OnGetVersion(tc.legacyChangeID, workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
-				env.SetOnActivityStartedListener(func(info *activity.Info, _ context.Context, args converter.EncodedValues) {
-					counter.record(info.ActivityType.Name)
-					var in struct {
-						Request              *model.LLMRequest
-						HTTPOptionsRejection string
-					}
-					assert.NoError(t, args.Get(&in))
-					assert.NotEmpty(t, in.HTTPOptionsRejection)
-					assert.Nil(t, in.Request)
-				})
-			}
 			env.ExecuteWorkflow(func(ctx workflow.Context) (runResult, error) {
 				return runAgent(ctx, build)
 			})
@@ -448,12 +473,12 @@ func TestDurableModelRejectsWorkflowHTTPOverrides(t *testing.T) {
 				wantError = "in the Worker ModelFactory"
 			}
 			requireNonRetryableModelError(t, env.GetWorkflowError(), wantError)
-			assert.Equal(t, wantActivities, counter.get(googleadk.InvokeModelActivityName))
+			assert.Zero(t, counter.get(googleadk.InvokeModelActivityName))
 		})
 	}
 }
 
-func TestInvokeModelRejectsHTTPOverridesFromOlderInputs(t *testing.T) {
+func TestInvokeModelWithCapabilitiesRejectsHTTPOverrides(t *testing.T) {
 	acts, err := googleadk.NewActivities(googleadk.Config{})
 	require.NoError(t, err)
 	var s testsuite.WorkflowTestSuite
@@ -466,7 +491,7 @@ func TestInvokeModelRejectsHTTPOverridesFromOlderInputs(t *testing.T) {
 			Headers: http.Header{"Authorization": {"stub-token"}},
 		}},
 	}
-	_, err = env.ExecuteActivity(googleadk.InvokeModelActivityName, map[string]any{"Request": req})
+	_, err = env.ExecuteActivity(googleadk.InvokeModelActivityName, map[string]any{"WithCapabilities": true, "Request": req})
 	requireNonRetryableModelError(t, err, "in the Worker ModelFactory")
 }
 

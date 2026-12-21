@@ -26,8 +26,12 @@ type TemporalModelWithCapabilities interface {
 
 // NewModelWithCapabilities returns a durable model ready to pass to
 // llmagent.Config.Model. Model calls run in the InvokeModel Activity.
+// Configure endpoints and credentials in the Worker ModelFactory. Use
+// WithAllowedRequestHeaders to approve non-secret request headers.
 func NewModelWithCapabilities(name string, opts ...ModelOption) TemporalModelWithCapabilities {
-	return adaptModel(NewModel(name, opts...))
+	m := NewModel(name, opts...)
+	m.withCapabilities = true
+	return adaptModel(m)
 }
 
 // adaptModel supplies the methods required by the installed ADK version.
