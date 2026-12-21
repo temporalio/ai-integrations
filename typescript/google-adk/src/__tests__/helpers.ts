@@ -26,6 +26,7 @@ import {
   type BundleOptions,
   type BundlerPlugin,
   type WorkerPlugin,
+  type WorkerOptions,
   type WorkflowBundle,
 } from '@temporalio/worker';
 
@@ -361,6 +362,10 @@ export interface WithWorkerOptions {
   workflowInterceptorModules?: string[];
   /** A failure converter module for the Workflows and the Worker. */
   failureConverterPath?: string;
+  /** The Workflows to bundle. Defaults to {@link workflowsPath}. */
+  workflowsPath?: string;
+  /** Nexus service handlers the Worker serves. */
+  nexusServices?: WorkerOptions['nexusServices'];
 }
 
 const bundleCache = new Map<string, Promise<WorkflowBundle>>();
@@ -374,7 +379,7 @@ const bundleCache = new Map<string, Promise<WorkflowBundle>>();
  * the bundle through the hook — e.g. as `DefinePlugin` definitions — must add that state to the key.
  * `configureBundler` runs twice per miss (here, then in the bundler), so it must also be pure.
  */
-function getWorkflowBundle(
+export function getWorkflowBundle(
   options: Pick<BundleOptions, 'workflowsPath' | 'workflowInterceptorModules' | 'plugins' | 'failureConverterPath'>
 ): Promise<WorkflowBundle> {
   const plugins = options.plugins ?? [];
@@ -414,7 +419,7 @@ export async function withWorker<T>(
   // `Worker.create` ignores `interceptors.workflowModules` once `workflowBundle` is set, so the
   // modules go to the bundler; the WARN a composed plugin triggers there is benign.
   const workflowBundle = await getWorkflowBundle({
-    workflowsPath,
+    workflowsPath: options.workflowsPath ?? workflowsPath,
     workflowInterceptorModules: options.workflowInterceptorModules,
     plugins: options.plugins,
     failureConverterPath: options.failureConverterPath,
@@ -426,6 +431,7 @@ export async function withWorker<T>(
     reuseV8Context: REUSE_V8_CONTEXT,
     plugins: options.plugins,
     activities: options.activities,
+    nexusServices: options.nexusServices,
     maxCachedWorkflows: options.maxCachedWorkflows ?? 0,
     dataConverter: options.failureConverterPath ? { failureConverterPath: options.failureConverterPath } : undefined,
   });

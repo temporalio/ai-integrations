@@ -82,6 +82,29 @@ function adkWorkflowEntry(): string {
 }
 
 /**
+ * Resolves the `@google/adk/tools/mcp` entry the Workflow bundle uses: the same per-file ESM
+ * build as {@link adkWorkflowEntry}. `NexusMCPToolset` extends ADK's `MCPTool` from this
+ * subpath, so its `BaseTool` has to be the one the `common` surface loads. Without the pin,
+ * webpack picks the subpath's CommonJS build (its `exports` entry has a `require` condition),
+ * which loads its own copy of ADK.
+ */
+function adkWorkflowMcpEntry(): string {
+  return path.join(path.dirname(adkWorkflowEntry()), 'tools', 'mcp', 'index.js');
+}
+
+/**
+ * Matches the resource path of a module inside `@temporalio/nexus-mcp`. Its Workflow client
+ * imports `@modelcontextprotocol/sdk/types.js` (MCP error codes and the result schema, plain
+ * zod code). The bundle stubs the rest of `@modelcontextprotocol/sdk`
+ * ({@link ADK_NODE_ONLY_SERVICE_PACKAGES}), so requests from this package resolve to the real
+ * module instead.
+ */
+const NEXUS_MCP_ISSUER_PATTERN = /[\\/]@temporalio[\\/]nexus-mcp[\\/]/;
+
+/** The MCP SDK, whose requests from {@link NEXUS_MCP_ISSUER_PATTERN} resolve normally. */
+const MCP_SDK_PREFIX = '@modelcontextprotocol/sdk/';
+
+/**
  * Matches the resource path of a module inside `@google/adk`'s own files, so a
  * shim can be scoped to ADK without changing what any other package in the
  * bundle sees. Matches both path separators.
@@ -539,6 +562,11 @@ function googleAdkSandboxCompatPlugin(): unknown {
             data.request = cryptoShimPath;
             return;
           }
+          if (request.startsWith(MCP_SDK_PREFIX) && NEXUS_MCP_ISSUER_PATTERN.test(issuer)) {
+            // An absolute path bypasses the bundle-wide `alias → false` for the MCP SDK.
+            data.request = createRequire(issuer).resolve(request);
+            return;
+          }
           if (ADK_ISSUER_PATTERN.test(issuer)) {
             if (request === UUID_PACKAGE) {
               data.request = uuidEntry;
@@ -564,7 +592,7 @@ function googleAdkSandboxCompatPlugin(): unknown {
 }
 
 /**
- * Adds the sandbox-compat webpack plugin and two single-instance aliases to a
+ * Adds the sandbox-compat webpack plugin and three single-instance aliases to a
  * bundler `Configuration`, composing after any user-supplied hook so their
  * customizations are preserved.
  *
@@ -578,6 +606,7 @@ function googleAdkSandboxCompatPlugin(): unknown {
  *    every ADK span. `@opentelemetry/api-logs` is untouched.
  *  - `@google/adk` → ADK's per-file `common` surface ({@link adkWorkflowEntry}),
  *    so the sandbox surface does not depend on the consumer's webpack target.
+ *  - `@google/adk/tools/mcp` → the same build's MCP module ({@link adkWorkflowMcpEntry}).
  *
  * Precedence is identical in both `resolve.alias` forms: alias entries
  * resolve first-match-first, the pins are placed first, so they win the bare
@@ -596,6 +625,7 @@ function addSandboxCompat(
     const pins: ReadonlyArray<readonly [string, string]> = [
       [OTEL_API_PACKAGE, adkOtelApiEntry()],
       [ADK_PACKAGE, adkWorkflowEntry()],
+      [`${ADK_PACKAGE}/tools/mcp`, adkWorkflowMcpEntry()],
     ];
     if (Array.isArray(alias)) {
       alias.unshift(...pins.map(([name, target]) => ({ name, onlyModule: true, alias: target })));
