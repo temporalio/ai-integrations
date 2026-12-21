@@ -231,10 +231,17 @@ def _install_message_hooks() -> None:
                 return None
             return value
 
+        def reducer_message(
+            message: BaseMessage, context: _MessageContext
+        ) -> BaseMessage:
+            if has_implicit_id(message) and message.id is None:
+                return context.copy_for_reducer(message)
+            return message
+
         def reducer_chunk_to_message(message: BaseMessage) -> BaseMessage:
             context = _message_context.get()
-            if context is not None and has_implicit_id(message) and message.id is None:
-                message = context.copy_for_reducer(message)
+            if context is not None:
+                message = reducer_message(message, context)
             return original_chunk_to_message(message)
 
         def message_iter(message: BaseMessage) -> Iterator[tuple[str, Any]]:
@@ -278,9 +285,24 @@ def _install_message_hooks() -> None:
         setattr(message_class, "__iter__", message_iter)
         setattr(message_class, "__eq__", message_eq)
         setattr(GenerateJsonSchema, "default_schema", default_schema)
-        # LangGraph calls this helper before assigning missing IDs in place.
-        # Rebind it here so already-imported reducers use it as well.
+        # LangGraph assigns missing IDs in place after coercing both inputs.
+        # The plain-message path in newer releases skips chunk conversion.
         setattr(graph_message, "message_chunk_to_message", reducer_chunk_to_message)
+        coerce_to_messages = cast(
+            "Callable[[list[object]], list[BaseMessage]] | None",
+            getattr(graph_message, "_coerce_to_messages", None),
+        )
+        if coerce_to_messages is not None:
+
+            def reducer_coerce_to_messages(messages: list[object]) -> list[BaseMessage]:
+                coerced = coerce_to_messages(messages)
+                context = _message_context.get()
+                if context is None or coerced is not messages:
+                    return coerced
+                # This path returned the original list without converting chunks.
+                return [reducer_message(message, context) for message in coerced]
+
+            setattr(graph_message, "_coerce_to_messages", reducer_coerce_to_messages)
         _install_tool_schema_hook()
         _installed = True
 
