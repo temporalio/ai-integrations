@@ -44,7 +44,7 @@ This package depends on the deterministic ADK `platform` seams
 (`WithTimeProvider`, `WithUUIDProvider`, `WithTaskRunner`), `tool/toolutils.PackTool`,
 and the `model.NewLLM` registry lookup from upstream `google.golang.org/adk/v2`
 (the registry itself stays application-owned; this package never registers into it).
-This package requires Go 1.26.12+ and supports ADK v2.6.0 through v2.10.x.
+This package requires Go 1.26.12+ and supports ADK v2.6.0 through v2.11.x.
 `NewModelWithCapabilities` returns a `TemporalModelWithCapabilities`
 ready to use with any supported ADK version. For a scripted model in tests,
 use `NewFakeModelWithCapabilities(name, responses...)`. `NewModel` and

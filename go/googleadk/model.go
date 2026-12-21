@@ -423,7 +423,7 @@ type invokeModelInput struct {
 	// nil in inputs scheduled before this field existed; Request.Model is used
 	// then.
 	Model *string
-	// Request is the ADK LLM request, passed to the worker-side model as is.
+	// Request is the ADK LLM request for the worker-side model.
 	// Request.Config carries the tool declarations the model needs.
 	Request *model.LLMRequest
 	// RejectedHTTPOptions is read from Activities scheduled before
@@ -544,11 +544,10 @@ func requestForModel(req *model.LLMRequest, llm model.LLM, name string) *model.L
 
 // InvokeModel runs a single LLM round-trip worker-side. It reconstructs the
 // model from the registered ModelFactory keyed by the TemporalModel's name,
-// calls it with the request as is, and returns the (aggregated) response. The
-// user's model.LLM is therefore never invoked inside the workflow. Underlying
-// model-SDK retries should be disabled in the factory so Temporal's retry
-// policy is the single source of truth; transient failures are surfaced as
-// retryable ApplicationErrors.
+// calls the model with the Activity request, and returns the aggregated
+// response. It sets one SDK attempt when the request supplies retry options.
+// Disable SDK retries in the factory so Temporal owns retries when requests
+// omit those options. Transient failures surface as retryable ApplicationErrors.
 func (a *Activities) InvokeModel(ctx context.Context, in invokeModelInput) (*model.LLMResponse, error) {
 	log := activity.GetLogger(ctx)
 	if in.RejectedHTTPOptions || hasWorkerHTTPOverrides(in.Request) {
