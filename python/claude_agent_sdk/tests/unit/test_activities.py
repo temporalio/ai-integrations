@@ -9,7 +9,12 @@ from typing import Any
 from unittest.mock import create_autospec
 
 import pytest
-from claude_agent_sdk import CLIConnectionError, CLINotFoundError
+from claude_agent_sdk import (
+    CLIConnectionError,
+    CLINotFoundError,
+    ProcessError,
+    Transport,
+)
 
 from temporalio.claude_agent_sdk import (
     ConnectActivityInput,
@@ -22,6 +27,7 @@ from temporalio.client import Client
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 from tests.helpers.harness import CLAUDE, LocalCli
+from tests.helpers.workflows import until
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32" or not CLAUDE.is_file(),
@@ -190,3 +196,55 @@ async def test_a_connect_that_cannot_start_claude_code_raises_why(
 
     with pytest.raises(error, match=reason):
         await run(connection.connect, "a", launch)
+
+
+async def write(transport: Transport) -> None:
+    await transport.write('{"n": 1}\n')
+
+
+async def read(transport: Transport) -> None:
+    async for _ in transport.read_messages():
+        pass
+
+
+async def exited(cli: LocalCli, script: str) -> Transport:
+    """The default connector's transport, once its CLI ran ``script`` and exited."""
+    transport: Any = await SubprocessConnector().connect(request(cli, script))
+    await transport._process.wait()
+    return transport
+
+
+@pytest.mark.parametrize("use", [write, read])
+async def test_claude_codes_own_exit_is_not_retried(cli: LocalCli, use: Any) -> None:
+    transport = await exited(cli, "exit 1")
+
+    with pytest.raises(ApplicationError, match="exited with code 1") as raised:
+        await use(transport)
+
+    assert raised.value.non_retryable
+
+
+@pytest.mark.parametrize("use", [write, read])
+@pytest.mark.parametrize("script", ["kill -KILL $$", "exit 143"])
+async def test_a_killed_claude_code_can_be_retried(
+    cli: LocalCli, use: Any, script: str
+) -> None:
+    transport = await exited(cli, script)
+
+    with pytest.raises((CLIConnectionError, ProcessError)):
+        await use(transport)
+
+
+async def test_a_write_to_a_closed_stdin_can_be_retried_at_once(cli: LocalCli) -> None:
+    """Claude Code that still runs has no exit code, and the write doesn't wait for one."""
+    closed = cli.root / "closed"
+    transport = await SubprocessConnector().connect(
+        request(cli, f'exec 0<&-; touch "{closed}"; exec sleep 30')
+    )
+    await until(closed.exists)
+
+    with pytest.raises(CLIConnectionError):
+        await asyncio.wait_for(write(transport), 5)
+
+    assert cli.running()
+    await transport.close()
