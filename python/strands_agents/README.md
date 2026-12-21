@@ -10,6 +10,8 @@ This Temporal [Plugin](https://docs.temporal.io/develop/plugins-guide) allows yo
 uv add temporalio-strands-agents
 ```
 
+Keep the same `strands-agents` version on Workflow Workers that replay existing runs. Strands runs the agent loop in the Workflow, so upgrading Strands itself can change replay. For example, 1.65.0 can skip a `ContextInjector` render callback on retry when 1.63.0 would have run it again. A callback that scheduled an Activity leaves a command that the newer Strands version can skip. Keep affected runs on their original Worker Deployment when upgrading Strands. [Strands replay issue](https://github.com/strands-agents/harness-sdk/issues/7021)
+
 ## Quickstart
 
 `workflow.py` defines the workflow and runs the worker:
@@ -118,9 +120,17 @@ The `invocation_state` you pass to `invoke_async` or `stream_async` reaches the 
 
 `heartbeat_timeout` defaults to 10 seconds. The model activities heartbeat on a timer, so a cancel reaches a running model call and a lost worker is noticed before the start-to-close timeout. Pass `heartbeat_timeout=None` to turn heartbeats off. The timer runs on the worker's event loop, so a model factory or model call that blocks that loop for longer than the timeout fails with a heartbeat timeout on a healthy worker. In Strands 1.56.0, `SageMakerAIModel` and `LlamaAPIModel` call their synchronous clients on the loop: pass `heartbeat_timeout=None` (or a longer timeout) for them. A factory slower than the timeout logs a warning on the worker.
 
-Before its first invocation in a workflow, each `TemporalAgent` reads the worker model's `model_id` and `context_window_limit` with the `strands_get_model_config` activity, using the agent's activity options. `agent.model.get_config()` returns them, so proactive compression, `context_manager="auto"` and Strands' tracing use the real model's window and id, as they do natively. No other part of the model's config is sent to the workflow. The read is a new activity, so a run whose agent ran before you deploy this version fails to replay on it: let those runs finish first, or use Worker Versioning.
+Before its first invocation in a workflow, each `TemporalAgent` reads the worker model's `model_id`, `context_window_limit` and statefulness with the `strands_get_model_config` activity, using the agent's activity options. `agent.model.get_config()` returns the id and window limit, so proactive compression, `context_manager="auto"` and Strands' tracing use the real model's settings. Runs that predate the config activity need their original workers for replay.
 
 If you scaled `compression_threshold` by the model's window divided by 200,000 to work around the missing limit, remove that scaling: the threshold now applies to the model's own window.
+
+`ContextInjector` uses temporary messages with Strands 1.65.0 or later when the worker model supports them. The Workflow requests this capability through the config activity and records the result. Config results recorded before this change keep Strands' plain-text fallback, including requests from older Workflow code handled by upgraded Activity Workers. Injected context sent as temporary messages stays available through tool calls in the same user turn. When Strands sends a cache hint for changing content at the end of a message, buffered and streaming model activities pass it to the provider.
+
+Calls carrying temporary messages use the `strands_invoke_model_with_injected_context` activity. During a rolling upgrade, older Activity Workers return `NotFoundError` for this activity. Workers that register it but whose model lacks temporary-message support return `StrandsTemporaryMessagesUnsupported` before calling the provider. The Activity retry policy can retry either failure on a compatible Worker.
+
+If a model loses temporary-message support, restore a compatible Activity Worker for the same model name and Task Queue so pending retries can succeed. Existing runs keep their recorded capability. To retire it, cancel the affected run and start a fresh Workflow using the replacement model. Set a `schedule_to_close_timeout` or a finite `retry_policy.maximum_attempts` to bound retries for new model calls.
+
+Temporal delivers Workflow cancellation to the model Activity. Provider access to Strands' `cancel_signal` and `agent_metadata` is unsupported, including provider features that require this metadata such as agent-specific prompt-cache keys.
 
 A worker model that keeps the conversation server-side, such as `OpenAIResponsesModel(stateful=True)`, works as it does natively: each model call gets the agent's model state, such as the last response id, and the agent clears its messages after each turn. As in Strands, such an agent cannot use a `conversation_manager` or `context_manager`; because `TemporalAgent` learns that the model is stateful when it reads the config, it raises `ValueError` at the agent's first invocation instead of at construction. Remove the manager from those agents.
 
