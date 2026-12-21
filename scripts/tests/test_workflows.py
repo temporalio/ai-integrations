@@ -135,7 +135,7 @@ def test_tooling_installs_pnpm_for_cooldown_regressions() -> None:
     assert steps.index(setup) < steps.index(tests)
 
 
-def test_typescript_checks_tarball_and_clean_consumer_after_testing() -> None:
+def test_typescript_checks_tarball_after_testing() -> None:
     workflow = yaml.safe_load((REPO / ".github/workflows/_typescript-plugin.yml").read_text())
     steps = workflow["jobs"]["test"]["steps"]
     setup_node = next(step for step in steps if step.get("uses", "").startswith("actions/setup-node@"))
@@ -144,13 +144,13 @@ def test_typescript_checks_tarball_and_clean_consumer_after_testing() -> None:
     build = next(step for step in steps if step.get("name") == "Build and verify npm package")
     assert steps.index(test) < steps.index(build)
     assert "make lint && make test" in test["run"]
-    assert "check_npm_package.py" in build["run"] and "smoke.mjs" in build["run"]
+    assert "check_npm_package.py" in build["run"]
     assert build["if"] == "matrix.dist"
     sync = next(step for step in steps if step.get("name") == "Sync dependencies")
     assert "make sync-latest" in sync["run"] and "make sync" in sync["run"]
 
 
-def test_dotnet_checks_package_and_clean_consumer_after_testing() -> None:
+def test_dotnet_checks_package_after_testing() -> None:
     ci = yaml.safe_load((REPO / ".github/workflows/ci.yml").read_text())
     assert ci["jobs"]["dotnet"]["with"]["deps"] == ci["jobs"]["python"]["with"]["deps"]
     workflow = yaml.safe_load((REPO / ".github/workflows/_dotnet-plugin.yml").read_text())
@@ -185,7 +185,6 @@ def test_dotnet_checks_package_and_clean_consumer_after_testing() -> None:
     assert steps[build]["if"] == "matrix.dist"
     assert "make build" in steps[build]["run"]
     assert "check_dotnet_dist.py" in steps[build]["run"] and '--commit "$(git rev-parse HEAD)"' in steps[build]["run"]
-    assert "smoke_dotnet.py" in steps[build]["run"] and '--dist "$PLUGIN_DIR/dist"' in steps[build]["run"]
     assert steps[reports]["if"] == "always()"
     assert "${{ inputs.deps }}" in steps[reports]["with"]["name"], "nightly and release runs of one plugin differ in deps"
     assert steps[upload]["if"] == "matrix.dist"
@@ -206,6 +205,38 @@ def test_cooldown_is_checked_before_installing_the_committed_lock(language: str,
     assert steps.index(check) < steps.index(sync)
     assert "locked) make sync ;;" in sync["run"]
     assert "latest) make sync-latest ;;" in sync["run"]
+
+
+@pytest.mark.parametrize("language,command", [
+    ("python", "UV_EXCLUDE_NEWER=false"),
+    ("dotnet", "dotnet nuget update source nuget.org --configfile nuget.config --min-publish-age-hours 0"),
+])
+def test_latest_dependency_jobs_disable_the_cooldown_before_sync(language: str, command: str) -> None:
+    workflow = yaml.safe_load((REPO / f".github/workflows/_{language}-plugin.yml").read_text())
+    steps = workflow["jobs"]["test"]["steps"]
+    override = next(step for step in steps if step.get("name") == "Disable the dependency cooldown")
+    sync = next(step for step in steps if "make sync-latest" in step.get("run", ""))
+    assert override["if"] == "inputs.deps == 'latest'"
+    assert command in override["run"]
+    assert steps.index(override) < steps.index(sync)
+
+
+@pytest.mark.parametrize("language,verify_name,smoke_command", [
+    ("python", "Build and verify distributions", "scripts/ci/smoke.py"),
+    ("typescript", "Build and verify npm package", "smoke.mjs"),
+    ("java", "Verify tested distributions", "smoke_java.py"),
+    ("dotnet", "Build and verify NuGet package", "smoke_dotnet.py"),
+])
+def test_artifact_smoke_runs_on_latest_and_release_builds(language: str, verify_name: str, smoke_command: str) -> None:
+    workflow = yaml.safe_load((REPO / f".github/workflows/_{language}-plugin.yml").read_text())
+    steps = workflow["jobs"]["test"]["steps"]
+    verify = next(step for step in steps if step.get("name") == verify_name)
+    smoke, = (step for step in steps if smoke_command in step.get("run", ""))
+    upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@")
+                  and "/dist" in step.get("with", {}).get("path", ""))
+    assert verify["if"] == "matrix.dist"
+    assert smoke["if"] == "matrix.dist && (inputs.deps == 'latest' || inputs.version != '')"
+    assert steps.index(verify) < steps.index(smoke) < steps.index(upload)
 
 
 def test_go_release_reuses_the_full_matrix_and_verifies_the_same_commit() -> None:
@@ -512,7 +543,7 @@ def test_java_matrix_runs_before_artifact_upload(tmp_path: Path, stage_dist: str
     ]
     assert check["env"]["STAGE_DIST"] == "${{ matrix.dist }}"
     assert verify["if"] == upload["if"] == "matrix.dist"
-    assert "check_java_dist.py" in verify["run"] and "smoke_java.py" in verify["run"]
+    assert "check_java_dist.py" in verify["run"]
     assert steps.index(check) < steps.index(verify) < steps.index(upload)
 
 

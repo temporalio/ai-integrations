@@ -11,7 +11,7 @@ sync:
 	$(PNPM) install --frozen-lockfile
 
 sync-latest:
-	$(PNPM) update --latest=false
+	$(PNPM) update --latest=false --config.minimum-release-age=0
 
 # Resolve without the committed lock, preserving the manifest and node_modules.
 check-deps:

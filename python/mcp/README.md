@@ -83,9 +83,71 @@ plugin = MCPPlugin(
 `MCPPlugin` also accepts in-process MCP servers and custom MCP v2 transports
 through the same `mcp.Client` API.
 
+## Nexus-backed tools
+
+A client can call tools on a Nexus service instead of a worker-side factory.
+Register a `NexusService` under the client's name. It needs the `nexus` extra,
+which requires `temporalio>=1.38.0`:
+
+```bash
+uv add "temporalio-mcp[nexus]"
+```
+
+```python
+from temporalio.mcp import MCPPlugin, NexusService
+
+plugin = MCPPlugin(
+    {"weather": NexusService(service="weather", endpoint="weather-endpoint")}
+)
+```
+
+The service must expose a `list_tools` operation and one operation per tool;
+the helpers in
+[`temporalio/nexus-connector-mcp`](https://github.com/temporalio/nexus-connector-mcp/tree/main/python)
+generate both. Only `list_tools()` and `call_tool()` are supported, without
+`activity_config`, `factory_argument` or request metadata. `list_tools` must
+return every tool in one response, because the client ignores `nextCursor` and
+response metadata. `call_tool()` does not check the name against the tool list
+or the result against the tool's output schema, so leave operations the model
+must not call out of the service. A failed or unknown operation returns
+`is_error=True`; an invalid tool list, a listed tool named `list_tools`, an
+empty tool name or a call to `list_tools` fails the workflow with a
+non-retryable `ApplicationError`.
+Workflow cancellation reaches the running operation.
+
+Pass a `NexusOperationConfig` to `NexusService`, `TemporalMCPClient` or a
+single call to set Nexus operation options; each level overrides the previous
+one key by key:
+
+```python
+from datetime import timedelta
+from temporalio.nexusmcp.workflow import NexusOperationConfig
+
+NexusService(
+    service="weather",
+    endpoint="weather-endpoint",
+    nexus_operation_config=NexusOperationConfig(
+        schedule_to_close_timeout=timedelta(minutes=5)
+    ),
+)
+```
+
+An unknown key or a bad value fails the workflow with a
+non-retryable `ApplicationError` of type `MCPUnsupportedOption`, or raises
+`ValueError` on `NexusService`, which also rejects `event_groups`. An operation
+with no timeout gets a one-minute `schedule_to_close_timeout`; `list_tools`
+also gets it when that timeout is zero, but a tool call does not. A synchronous
+tool ignores `start_to_close_timeout`, so set `schedule_to_close_timeout` to
+bound it.
+
+Changing an existing name between a factory and a `NexusService` breaks replay
+of in-flight runs. Register the `NexusService` under a new name and switch the
+workflow to it with `workflow.patched()`, or use Worker Deployment Versioning.
+
 ## Operations and durability
 
-The proxy exposes these MCP operations, each backed by a named Activity:
+For factory registrations, the proxy exposes these MCP operations, each backed
+by a named Activity:
 
 | Workflow method | Activity suffix | Result |
 | --- | --- | --- |
@@ -136,6 +198,9 @@ or `timedelta(0)` in `activity_config` to turn heartbeats off. Configure the MCP
 `Client`'s `read_timeout_seconds` when the request itself must be bounded.
 
 ## Errors and retries
+
+This section covers factory registrations. For `NexusService` registrations,
+see [Nexus-backed tools](#nexus-backed-tools).
 
 A tool that fails returns a normal `CallToolResult` with `is_error=True`; the
 workflow decides what to do with it. A JSON-RPC error response (an unknown

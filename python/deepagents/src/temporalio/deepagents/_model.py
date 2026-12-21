@@ -34,6 +34,11 @@ from typing import Any
 
 from temporalio import workflow
 from temporalio.deepagents import _activity, _serde
+from temporalio.deepagents._message_ids import (
+    missing_model_reply_id,
+    normalize_legacy_message_id,
+    prepare_model_reply_ids,
+)
 from temporalio.exceptions import ActivityError, ApplicationError
 
 with workflow.unsafe.imports_passed_through():
@@ -47,6 +52,7 @@ with workflow.unsafe.imports_passed_through():
     from langchain_core.outputs import ChatGeneration, ChatResult
     from langchain_core.runnables import RunnableConfig
     from langchain_core.runnables.config import ensure_config
+    from langchain_core.utils.utils import LC_ID_PREFIX
 
 
 # BaseChatModel consumes RunnableConfig before its generation hooks run. Keep
@@ -224,7 +230,9 @@ class TemporalModel(BaseChatModel):
             bind_kwargs["stop"] = kwargs["stop"]
         return _activity.ModelActivityInput(
             model_name=self.model,
-            messages=_serde.dump_messages(messages),
+            messages=_serde.dump_messages(
+                [normalize_legacy_message_id(m) for m in messages]
+            ),
             tool_schemas=tool_schemas,
             bind_kwargs=bind_kwargs,
             config=_serde.strip_runnable_config(
@@ -244,6 +252,37 @@ class TemporalModel(BaseChatModel):
             "agent with `await agent.ainvoke(...)` / `.astream(...)`, which uses "
             "the async model path."
         )
+
+    async def _agenerate_with_cache(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        # Keep the Activity's recorded reply ID on Core 1.9.
+        # agenerate still reports start/end callbacks.
+        preserve_recorded_ids = (
+            workflow.in_workflow()
+            and BaseMessage.model_fields["id"].default_factory is not None
+        )
+        if preserve_recorded_ids:
+            prepare_model_reply_ids()
+        result = await super()._agenerate_with_cache(
+            messages,
+            stop=stop,
+            run_manager=None if preserve_recorded_ids else run_manager,
+            **kwargs,
+        )
+        if preserve_recorded_ids:
+            for index, generation in enumerate(result.generations):
+                if generation.message.id is None:
+                    generation.message.id = missing_model_reply_id(
+                        f"{LC_ID_PREFIX}-{run_manager.run_id}-{index}"
+                        if run_manager is not None
+                        else None
+                    )
+        return result
 
     async def _agenerate(
         self,

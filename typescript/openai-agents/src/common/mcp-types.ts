@@ -15,6 +15,9 @@ export const TOOL_FILTER_UNSUPPORTED_TYPE = 'MCPToolFilterUnsupported';
 /** Error type for a `toolMetaResolver` on the server the factory returns, which the Worker refuses. */
 export const TOOL_META_RESOLVER_UNSUPPORTED_TYPE = 'MCPToolMetaResolverUnsupported';
 
+/** Error type for an option or argument that a Nexus-backed MCP server refuses. */
+export const MCP_UNSUPPORTED_OPTION_TYPE = 'MCPUnsupportedOption';
+
 /**
  * Stateful variant of `MCPServer`. Adds `cleanup()` — the documented
  * lifecycle method users invoke from `finally` blocks after `connect()`.

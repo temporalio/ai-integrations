@@ -23,6 +23,51 @@ uv add "temporalio-deepagents"
 (or `pip install "temporalio-deepagents"`). Requires Python ≥ 3.11 (the same
 floor `deepagents` sets).
 
+The plugin supports `langchain-core>=1.5.2,<2`. With LangChain Core's automatic
+message ID factory, introduced in 1.9, messages constructed in a new Workflow
+run without an `id` argument receive replay-safe
+`lc_<uuid>` IDs. The `deepagents.langchain-message-ids` patch preserves earlier
+message defaults, equality and JSON schema during replay. Messages with an
+explicit ID and messages restored from a checkpoint retain their IDs. Assign an
+explicit ID if you need one during a Workflow module import, interceptor
+initialization, Query or Update validator. Decoding a Workflow payload does not
+allocate an ID. If a model reply has no ID, the patched Workflow assigns a
+replay-safe `lc_<uuid>` before LangGraph adds it to the transcript. [LangChain Core 1.9.0 release notes](https://github.com/langchain-ai/langchain/releases/tag/langchain-core%3D%3D1.9.0)
+
+Under the `deepagents.shared-message-ids` patch, a shared prompt's automatic ID
+reads as `None` in Workflow code regardless of import order. Under the
+`deepagents.shared-reducer-ids` patch, LangGraph's `add_messages` merges a copy
+with a replay-safe ID, so the shared prompt keeps its original ID. Give shared
+messages explicit IDs when passing them to serializers that read stored fields
+directly, such as Pydantic's `model_dump()`.
+
+Replay histories that recorded `deepagents.langchain-message-ids`,
+`deepagents.shared-message-ids`, or `deepagents.shared-reducer-ids` with a Worker
+or Replayer using a LangChain Core version with the compatible automatic ID
+factory. Use Worker Versioning to route those runs if Workers with older
+LangChain Core versions poll the same Task Queue.
+
+**Breaking replay change for runs recorded on Core 1.9 before these patches.**
+The upgraded plugin uses pre-1.9 message semantics when the message-ID patch is
+absent. Earlier Workers on Core 1.9 generated IDs for messages constructed
+during Workflow module import and for typed Workflow arguments, Signals, and
+Updates whose payloads omitted `id`. The upgraded plugin leaves those IDs absent.
+Even a branch that only checks `message.id is None` can change which commands
+the Workflow emits. Replay can also differ for runs that depend on Core 1.9
+message equality, tool schemas, or model reply ID rewriting.
+
+Use Worker Versioning to keep affected in-flight runs on their original Worker
+build until they complete. For unversioned Workers, keep the original build
+polling the existing Task Queue and start new runs on a separate Task Queue
+with the upgraded Worker. For offline replay, use the original build's plugin
+and dependency versions. [Worker Versioning](https://docs.temporal.io/production-deployment/worker-deployments/worker-versioning)
+
+LangChain 1.3.x can raise `KeyError('model')` when middleware supplies tool
+results and routes back to the model. Reusing a tool-call ID across independent
+calls can hit the same error. Give independent calls distinct IDs, and use
+LangChain 1.4.0 or later if middleware needs to route synthetic tool results
+back to the model. LangChain 1.4.0 requires LangChain Core 1.6.0 or newer. [LangChain routing fix](https://github.com/langchain-ai/langchain/pull/38355)
+
 ## Hello world
 
 ```python
@@ -316,6 +361,79 @@ still arrives as a dict. Values inside a message, such as a `ToolMessage`
 artifact, keep their JSON form, so a `Document` artifact arrives as a dict.
 Update activity workers before or together with workflow workers: an older
 activity worker still passes the messages to the tool as dicts.
+
+A tool activity that Temporal gives up on (a non-retryable error, or a retry
+policy that ran out) raises `ActivityError` out of the tool node and fails the
+whole agent run. To let the model handle the failure instead, add a tool-call
+middleware to `create_deep_agent`. By the time the error reaches it, Temporal's
+retry policy has already finished, so the middleware only decides what the
+model sees: which tools and failure types to recover, and with what wording.
+
+Bound the tool's retries first. Temporal's default retry policy has no attempt
+limit and `start_to_close_timeout` applies to each attempt, so a tool that keeps
+failing with a retryable error retries forever and the middleware never sees an
+`ActivityError`. In the tools module, give the tool a retry policy (or a
+`schedule_to_close_timeout`):
+
+```python
+from datetime import timedelta
+
+from temporalio.common import RetryPolicy
+from temporalio.deepagents import tool_as_activity
+
+# Three attempts, then the ActivityError reaches the middleware.
+search_tool = tool_as_activity(
+    web_search,
+    start_to_close_timeout=timedelta(seconds=30),
+    activity_options={"retry_policy": RetryPolicy(maximum_attempts=3)},
+)
+```
+
+Then catch the error in the middleware. Re-raise cancellation so cancelling the
+workflow still cancels the run:
+
+```python
+from deepagents import create_deep_agent
+from langchain.agents.middleware import AgentMiddleware
+from langchain_core.messages import ToolMessage
+from temporalio import workflow
+from temporalio.exceptions import ActivityError, is_cancelled_exception
+
+with workflow.unsafe.imports_passed_through():
+    from myapp.tools import search_tool
+
+
+class ReturnSearchFailuresToModel(AgentMiddleware):
+    async def awrap_tool_call(self, request, handler):
+        try:
+            return await handler(request)
+        except ActivityError as err:
+            if is_cancelled_exception(err) or request.tool_call["name"] != "web_search":
+                raise
+            return ToolMessage(
+                content="Search is unavailable; try another source.",
+                tool_call_id=request.tool_call["id"],
+                status="error",
+            )
+
+
+@workflow.defn
+class SearchWorkflow:
+    @workflow.run
+    async def run(self, query: str) -> str:
+        agent = create_deep_agent(
+            model="anthropic:claude-sonnet-4-5",
+            tools=[search_tool],
+            middleware=[ReturnSearchFailuresToModel()],
+        )
+        result = await agent.ainvoke(
+            {"messages": [{"role": "user", "content": query}]}
+        )
+        return str(result["messages"][-1].content)
+```
+
+The middleware runs as workflow code, so keep it deterministic: build the
+message from the error and the request, not from the clock or random values.
 
 ## Durable file and shell backends
 
