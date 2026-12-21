@@ -2,16 +2,18 @@
 
 import asyncio
 import base64
+from typing import Annotated
 
 from mcp import types
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field
 
 server = MCPServer("echo")
 
 
 @server.tool()
-def echo(value: str, times: int = 1) -> str:
+def echo(value: str, times: Annotated[int, Field(title="Times")] = 1) -> str:
     """Return the input repeated."""
     return value * times
 
