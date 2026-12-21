@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import importlib.metadata
+from collections.abc import Callable, Mapping
+from contextlib import AbstractAsyncContextManager
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 import google.auth.credentials
 from google.genai import Client as GeminiClient
@@ -15,11 +17,58 @@ from temporalio.converter import DataConverter, DefaultPayloadConverter
 from temporalio.google_genai._errors import GoogleGenAIError
 from temporalio.google_genai._gemini_activity import GeminiApiCaller
 from temporalio.plugin import SimplePlugin
-from temporalio.worker import WorkflowRunner
+from temporalio.worker import (
+    Interceptor,
+    WorkflowInterceptorClassInput,
+    WorkflowRunner,
+)
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
+# The value type of mcp_servers. It is bound at run time, so the evaluated
+# constructor annotations are usable types. Without temporalio-mcp, no caller
+# can pass a NexusService, so the type is only the factory. The run-time factory
+# type does not name mcp.ClientSession, because mcp is optional.
 if TYPE_CHECKING:
     from temporalio.google_genai._mcp import McpSessionFactory
+    from temporalio.mcp import NexusService
+
+    _McpServerValue: TypeAlias = McpSessionFactory | NexusService
+else:
+    _McpSessionFactory = Callable[[], AbstractAsyncContextManager[Any]]
+    try:
+        from temporalio.mcp import NexusService
+    except ImportError:
+
+        class NexusService:
+            """Stand-in that no value matches, because temporalio-mcp is missing."""
+
+        _McpServerValue = _McpSessionFactory
+    else:
+        _McpServerValue = _McpSessionFactory | NexusService
+
+
+def _nexus_route_key(name: str) -> str:
+    return f"temporalio.google_genai.mcp.nexus.{name}"
+
+
+def _nexus_route() -> bool:
+    return True
+
+
+class _NexusRoutes(Interceptor):
+    """Mark the MCP server names this plugin registers as Nexus services.
+
+    ``TemporalMcpClientSession`` reads the mark to choose the Nexus route. A
+    name that another plugin registers, such as ``MCPPlugin``, has no mark, so
+    a factory registered here keeps its Activities.
+    """
+
+    def __init__(self, names: list[str]) -> None:
+        self._names = names
+
+    def workflow_interceptor_class(self, input: WorkflowInterceptorClassInput) -> None:
+        for name in self._names:
+            input.unsafe_extern_functions[_nexus_route_key(name)] = _nexus_route
 
 
 _RETRY_OPTIONS_MESSAGE = (
@@ -88,7 +137,7 @@ class GoogleGenAIPlugin(SimplePlugin):
         self,
         client: GeminiClient,
         extra_credentials: google.auth.credentials.Credentials | None = None,
-        mcp_servers: dict[str, McpSessionFactory] | None = None,
+        mcp_servers: Mapping[str, _McpServerValue] | None = None,
         mcp_connection_idle_timeout: timedelta | None = None,
     ) -> None:
         """Initialize the Gemini plugin.
@@ -110,6 +159,10 @@ class GoogleGenAIPlugin(SimplePlugin):
                 ``{name}-list-tools`` / ``{name}-call-tool`` activities against a
                 worker-side connection. Requires the
                 ``temporalio-google-genai[mcp]`` extra (MCP Python SDK v1 or v2).
+                A ``temporalio.mcp.NexusService`` value routes the same session
+                to a Nexus-backed MCP server: ``list_tools`` / ``call_tool`` run
+                as Nexus operations in the workflow. It requires the
+                ``temporalio-google-genai[nexus]`` extra (MCP Python SDK v2).
             mcp_connection_idle_timeout: How long a worker-process MCP
                 connection stays open while idle before being disconnected
                 (the timer resets on each reuse).  Defaults to 5 minutes.
@@ -118,14 +171,30 @@ class GoogleGenAIPlugin(SimplePlugin):
         self._api_caller = GeminiApiCaller(client, credentials=extra_credentials)
 
         activities = list(self._api_caller.activities())
-        if mcp_servers:
+        interceptors: list[Interceptor] = []
+        factories: dict[str, McpSessionFactory] = {}
+        nexus_services: dict[str, NexusService] = {}
+        for name, value in (mcp_servers or {}).items():
+            if isinstance(value, NexusService):
+                nexus_services[name] = value
+            else:
+                factories[name] = value
+        if factories:
             # Imported lazily: ``mcp`` is an optional dependency, only needed
             # when MCP servers are registered.
             from temporalio.google_genai._mcp import build_mcp_activities
 
             activities.extend(
-                build_mcp_activities(mcp_servers, mcp_connection_idle_timeout)
+                build_mcp_activities(factories, mcp_connection_idle_timeout)
             )
+        if nexus_services:
+            from temporalio.mcp._interceptor import _MCPRegistrations
+
+            # _MCPRegistrations is the registration that TemporalMCPClient
+            # reads. It rejects a name that MCPPlugin also registers when the
+            # Worker is built.
+            interceptors.append(_MCPRegistrations(nexus_services))
+            interceptors.append(_NexusRoutes(list(nexus_services)))
 
         def workflow_runner(runner: WorkflowRunner | None) -> WorkflowRunner:
             if not runner:
@@ -151,6 +220,7 @@ class GoogleGenAIPlugin(SimplePlugin):
             name="google_genai.GoogleGenAIPlugin",
             data_converter=_data_converter,
             activities=activities,
+            interceptors=interceptors,
             workflow_runner=workflow_runner,
             workflow_failure_exception_types=[GoogleGenAIError],
         )

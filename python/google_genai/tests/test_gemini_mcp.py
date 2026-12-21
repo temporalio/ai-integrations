@@ -300,8 +300,9 @@ async def test_mcp_replay(client: Client):
 
     Besides a history recorded here, this replays ``mcp_v1_tool_calls.json``:
     one ``echo`` call and one failing ``fail`` call, recorded on ``3363a79``
-    (main before MCP v2 support) with mcp 1.30.0. The nightly run installs MCP
-    v2, so there it checks that a v2 worker replays a v1 worker's history.
+    (main before MCP v2 support) with mcp 1.30.0. The locked and nightly runs
+    install MCP v2, so both check that a v2 worker replays a v1 worker's
+    history.
     """
     server = "echo_replay"
     new_client, _ = _apply_mcp_plugin(
@@ -333,6 +334,37 @@ async def test_mcp_replay(client: Client):
             "mcp-v1", (_HISTORIES / "mcp_v1_tool_calls.json").read_text()
         )
     )
+
+
+@workflow.defn
+class McpCachedToolsWorkflow:
+    @workflow.run
+    async def run(self, server_name: str) -> list[str]:
+        session = TemporalMcpClientSession(server_name, cache_tools=True)
+        first = await session.list_tools()
+        first.tools.clear()
+        second = await session.list_tools()
+        second.tools[0].name = "changed"
+        third = await session.list_tools()
+        return [tool.name for tool in third.tools]
+
+
+async def test_mcp_cached_tool_list_is_a_copy(client: Client):
+    """Changing a returned tool list does not change the cached list."""
+    server = "echo_cache_copy"
+    new_client, _ = _apply_mcp_plugin(client, [], mcp_servers={server: _echo_session})
+    async with new_worker(new_client, McpCachedToolsWorkflow) as worker:
+        handle = await new_client.start_workflow(
+            McpCachedToolsWorkflow.run,
+            server,
+            id=f"gemini-mcp-cache-copy-{uuid4()}",
+            task_queue=worker.task_queue,
+            execution_timeout=timedelta(seconds=30),
+        )
+        names = await handle.result()
+    assert "echo" in names
+    assert "changed" not in names
+    assert await _activity_names(handle) == [f"{server}-list-tools"]
 
 
 async def test_mcp_side_effects(client: Client):
