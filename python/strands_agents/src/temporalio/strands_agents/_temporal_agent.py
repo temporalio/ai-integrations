@@ -5,7 +5,9 @@ from typing import Any
 
 from strands import Agent
 from strands.agent._concurrency import _ConcurrencyController, _InflightInvocation
-from strands.agent.conversation_manager import NullConversationManager
+from strands.agent.conversation_manager import (
+    NullConversationManager,  # pyright: ignore[reportDeprecated]
+)
 from strands.hooks import BeforeModelCallEvent
 from strands.tools.registry import ToolRegistry
 from strands.types.agent import AgentInput
@@ -319,8 +321,13 @@ class TemporalAgent(Agent):
                 "context_manager and conversation_manager cannot be used with a "
                 "stateful model. The model manages conversation state server-side."
             )
-        if not isinstance(self.conversation_manager, NullConversationManager):
-            self.conversation_manager = NullConversationManager()
+        # Strands still installs this manager for stateful models. The public
+        # context_manager=False option can only be passed at construction.
+        if not isinstance(
+            self.conversation_manager,
+            NullConversationManager,  # pyright: ignore[reportDeprecated]
+        ):
+            self.conversation_manager = NullConversationManager()  # pyright: ignore[reportDeprecated]
 
     @property
     def model_state(self) -> dict[str, Any]:
