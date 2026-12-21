@@ -10,14 +10,14 @@ from pathlib import Path
 from check_npm_package import check_package
 
 
-def _package(tmp_path: Path, change: str = "") -> Path:
+def _package(tmp_path: Path, change: str = "", exports: dict | None = None) -> Path:
     plugin = tmp_path / "plugin"
     (plugin / "src").mkdir(parents=True)
     (plugin / "dist").mkdir()
     source = b"export const value = 1;\n"
     (plugin / "src/index.ts").write_bytes(source)
     manifest = {"name": "@temporalio/fake", "version": "0.0.0", "main": "lib/index.js",
-                "types": "lib/index.d.ts", "exports": {".": {"require": "./lib/index.js"}}}
+                "types": "lib/index.d.ts", "exports": exports or {".": {"require": "./lib/index.js"}}}
     (plugin / "package.json").write_text(json.dumps(manifest))
     files = {"package/package.json": json.dumps(manifest).encode(), "package/LICENSE": b"MIT\n",
              "package/src/index.ts": source, "package/lib/index.js": b"exports.value = 1;",
@@ -60,3 +60,14 @@ def test_built_source_matches_checkout(tmp_path: Path) -> None:
 def test_license_matches_repository(tmp_path: Path) -> None:
     errors = check_package(_package(tmp_path, "license-drift"), b"MIT\n")
     assert any("LICENSE differs" in error for error in errors)
+
+
+def test_subpath_pattern_matches_a_packaged_file(tmp_path: Path) -> None:
+    exports = {".": "./lib/index.js", "./lib/*": "./lib/*.js"}
+    assert check_package(_package(tmp_path, exports=exports), b"MIT\n") == []
+
+
+def test_subpath_pattern_without_a_packaged_file(tmp_path: Path) -> None:
+    exports = {".": "./lib/index.js", "./dist/*": "./dist/*.js"}
+    errors = check_package(_package(tmp_path, exports=exports), b"MIT\n")
+    assert "missing compiled entrypoint: ./dist/*.js" in errors

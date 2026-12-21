@@ -14,6 +14,9 @@ importers:
       '@temporalio/common':
         specifier: ^1.24.0
         version: 1.24.0
+      '@temporalio/nexus-mcp':
+        specifier: ^0.1.0
+        version: 0.1.0
       '@temporalio/plugin':
         specifier: ^1.24.0
         version: 1.24.0
@@ -49,6 +52,9 @@ importers:
         specifier: ^1.24.0
         version: 1.24.0
       '@temporalio/envconfig':
+        specifier: ^1.24.0
+        version: 1.24.0
+      '@temporalio/nexus':
         specifier: ^1.24.0
         version: 1.24.0
       '@temporalio/proto':
@@ -87,6 +93,9 @@ importers:
       long:
         specifier: ^5.3.2
         version: 5.3.2
+      nexus-rpc:
+        specifier: ^0.0.3
+        version: 0.0.3
       protobufjs:
         specifier: ^8.7.1
         version: 8.8.0
@@ -850,6 +859,10 @@ packages:
   '@temporalio/envconfig@1.24.0':
     resolution: {integrity: sha512-/96VUbnezQioGPwB+IH+awr0HAWWn81iD8mX1i1ydhN21Hi8P+FoxU2V5teKkKGDJowx1Ke+DB6MqcdWptGsXQ==}
     engines: {node: '>= 20.3.0'}
+
+  '@temporalio/nexus-mcp@0.1.0':
+    resolution: {integrity: sha512-qY+wVdw0eG9c1/AcIWeXggdp630LxUNSI+029ix75p2b8g2pdhxxLw5ZbP5I6suAh0I1Fnse8c5l3jbt1FhGWg==}
+    engines: {node: '>=22.12.0'}
 
   '@temporalio/nexus@1.24.0':
     resolution: {integrity: sha512-SQOQia98KFowgpgH6Cn+7rcpWVEjmJbV5FlqQVQoDH82Q7yl5gT81GO9vN7YRYj5RE2P+DVzEsCc8ohT7Hy57g==}
@@ -3708,6 +3721,16 @@ snapshots:
     dependencies:
       '@temporalio/common': 1.24.0
       smol-toml: 1.9.0
+
+  '@temporalio/nexus-mcp@0.1.0':
+    dependencies:
+      '@modelcontextprotocol/sdk': 1.32.2(zod@4.6.7)
+      '@temporalio/workflow': 1.24.0
+      nexus-rpc: 0.0.3
+      zod: 4.6.7
+    transitivePeerDependencies:
+      - '@cfworker/json-schema'
+      - supports-color
 
   '@temporalio/nexus@1.24.0':
     dependencies:

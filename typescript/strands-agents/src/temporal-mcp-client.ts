@@ -319,15 +319,23 @@ function matches(tool: TemporalMCPTool, matcher: McpToolMatcher): boolean {
   return anchored.test(tool.serverToolName);
 }
 
-// Strands' words when its ToolRegistry rejects a tool name, or undefined when it accepts it.
-function rejection(name: string): string | undefined {
+/**
+ * Strands' words when its ToolRegistry rejects a tool name, or undefined when it accepts it.
+ *
+ * @internal
+ */
+export function rejection(name: string): string | undefined {
   if (name.length < 1 || name.length > 64) return 'Tool name must be between 1 and 64 characters';
   if (!/^[a-zA-Z0-9_-]+$/.test(name)) return 'Tool name must contain only alphanumeric characters, hyphens, and underscores';
   return undefined;
 }
 
-// Strands' ToolRegistry refuses a name that differs from a registered one only by '-' or '_'.
-function normalized(name: string): string {
+/**
+ * Strands' ToolRegistry refuses a name that differs from a registered one only by '-' or '_'.
+ *
+ * @internal
+ */
+export function normalized(name: string): string {
   return name.replaceAll('-', '_');
 }
 

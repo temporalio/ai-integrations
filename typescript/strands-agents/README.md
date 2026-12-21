@@ -409,6 +409,40 @@ new StrandsPlugin({
 });
 ```
 
+### Nexus-backed MCP servers
+
+`NexusMCPServer` exposes the operations of a Nexus service as MCP tools. It is a Strands `McpClient`, so pass it in an agent's `tools`. Construct it in workflow code. Nothing is registered on the worker.
+
+```ts
+import { TemporalAgent } from '@temporalio/strands-agents';
+import { NexusMCPServer } from '@temporalio/strands-agents/nexus-mcp';
+
+export async function weatherWorkflow(question: string): Promise<string> {
+  const weather = new NexusMCPServer({
+    service: 'weather',
+    endpoint: 'weather-endpoint',
+    nexusOperationOptions: { scheduleToCloseTimeout: '5 minutes' }, // optional
+  });
+  const agent = new TemporalAgent({ activityOptions: { startToCloseTimeout: '60 seconds' }, tools: [weather] });
+  return (await agent.invoke(question)).toString();
+}
+```
+
+The service needs a `list_tools` operation and one operation per tool. The [`@temporalio/nexus-mcp`](https://github.com/temporalio/nexus-connector-mcp/tree/main/typescript) helpers add both to a Nexus service handler. Create the Nexus endpoint before workflows use it. Without it, the workflow task fails and retries until the run times out.
+
+- The agent lists the tools once, when it initializes, as for a Strands `McpClient`. Each tool call runs a workflow Nexus operation.
+- `prefix` and `toolFilters` work as on Strands' `McpClient`. A callback filter runs in the workflow, so it must be deterministic. Strands' `McpTool` maps each result to content blocks, images included.
+- Cancelling the workflow, or `agent.cancel()` during a tool call, cancels the operation as its `cancellationType` defines.
+- A failed or timed-out operation returns an error tool result. The model gets it as tool output.
+- `nexusOperationOptions` applies to every operation. Without a timeout, each operation gets a one-minute `scheduleToCloseTimeout`. `startToCloseTimeout` does not limit synchronous operations.
+- Other `McpClient` options, bad option values and an invalid tool list fail the workflow with a non-retryable `ApplicationFailure`. The list is invalid if Strands' tool registry refuses one of its names, or if two of its names differ only by `-` or `_`. A name that clashes with another tool of the agent, such as a tool of another server or a tool in `tools`, makes Strands throw `ToolValidationError`, which fails the workflow task until you fix it, for example with `prefix`.
+- Strands does not add trace context to the tool arguments, because a Nexus operation has no field for MCP `_meta`.
+- `list_tools` must return all tools in one response. `nextCursor` is ignored. Results are not checked against `outputSchema`.
+- A tool call can start any operation the service declares. Leave private operations out of the service.
+- Tool inputs and results are recorded in workflow history and count toward its payload size limit. So is the `list_tools` result, which holds every tool's description and schemas in one operation result.
+
+Import it from `@temporalio/strands-agents/nexus-mcp`, so workflows that do not use it do not bundle the Nexus MCP client. When the Temporal SDK does not supply `atob` and `btoa`, constructing a `NexusMCPServer` installs them in that workflow, because zod and Strands need them for image results. Other workflows keep the globals they had. Switching an existing server between `TemporalMCPClient` and `NexusMCPServer` changes the commands the workflow schedules, so guard the change with `patched()` or let open runs finish first.
+
 ## Observability
 
 `StrandsPlugin` composes cleanly with [`OpenTelemetryPlugin`](../interceptors-opentelemetry). Register `OpenTelemetryPlugin` on the client and the worker, and `StrandsPlugin` on the worker. List `OpenTelemetryPlugin` first, so that an activity span ending in an interrupt sees the benign failure and is not marked as an error. You'll get OTel spans around the model, tool, and MCP activities the plugin schedules, plus any spans Strands itself emits inside `invoke`:
