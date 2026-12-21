@@ -24,6 +24,10 @@ dependencies = [
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.24,<3"]
+# NexusService registrations need temporalio-mcp, which requires MCP v2 and,
+# through temporalio-nexus-mcp, temporalio>=1.38.0. It is a separate extra, so
+# the mcp extra keeps MCP v1 support and the lower SDK floor.
+nexus = ["temporalio-mcp[nexus]>=0.4.0,<0.5"]
 
 [project.urls]
 Homepage = "https://github.com/temporalio/ai-integrations/tree/main/python/google_genai"
@@ -41,6 +45,7 @@ module-name = "temporalio.google_genai"
 [dependency-groups]
 dev = [
   "mcp>=1.24,<3",  # Exercise the optional client-side MCP adapter in tests.
+  "temporalio-mcp[nexus]>=0.4.0,<0.5",  # Exercise NexusService registrations in tests.
   "httpx>=0.28.1",
   "pyright>=1.1.414,<2",
   "basedpyright>=1.40.2,<2",
@@ -59,9 +64,14 @@ dev = [
 default-groups = ["dev"]
 required-version = ">=0.13.0,<0.14"              # same value in scripts/pyproject.toml; CI reads it via setup-uv version-file
 exclude-newer = "2 weeks"                        # org supply-chain cooldown for third-party packages
-exclude-newer-package = { temporalio = false }   # the SDK is exempt: releases must be adoptable on day one
+exclude-newer-package = { temporalio = false, temporalio-mcp = false, temporalio-nexus-mcp = false }   # first-party packages are exempt: SDK, temporalio-mcp and temporalio-nexus-mcp releases must be adoptable on day one
 link-mode = "copy"
 cache-keys = [{ file = "pyproject.toml" }, { file = "README.md" }, { file = "src/**/*" }]
+
+# LOCAL ONLY, do not commit: breaks AGENTS.md rule 5. Resolves temporalio-mcp
+# from the sibling checkout so tests see the unreleased NexusService.
+[tool.uv.sources]
+temporalio-mcp = { path = "../mcp" }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

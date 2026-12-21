@@ -215,6 +215,41 @@ A factory that isn't callable makes `GoogleGenAIPlugin(...)` raise `TypeError`
 during construction, so the Worker won't start, even if no Workflow uses that
 server. Fix these factories before upgrading too.
 
+For Nexus-backed tools, register a `NexusService` instead of a factory. It
+needs the `nexus` extra, which requires MCP Python SDK v2 and
+`temporalio>=1.38.0`. The `mcp` extra keeps MCP v1 support. The workflow keeps
+`TemporalMcpClientSession("weather")` but drops `activity_config`, because the
+Nexus operation options come from the `NexusService`:
+
+```python
+from temporalio.mcp import NexusService
+
+plugin = GoogleGenAIPlugin(
+    genai.Client(api_key=os.environ["GOOGLE_API_KEY"]),
+    mcp_servers={
+        "weather": NexusService(service="Weather", endpoint="weather-endpoint"),
+    },
+)
+```
+
+`list_tools` and `call_tool` then run as Nexus operations in the workflow,
+without MCP Activities. Set operation options with the `nexus_operation_config`
+of `NexusService`. The session rejects `activity_config`, pagination arguments,
+request metadata, `read_timeout_seconds` and `progress_callback` with a
+non-retryable `ApplicationError` of type `MCPUnsupportedOption`. A failed tool operation reaches the model as an MCP
+result with `isError=True`. Cancelling the workflow cancels the running
+operation and stops the run. If the endpoint does not exist, the server rejects
+the operation, so its timeouts never start. The Workflow Task fails and retries
+until the workflow's execution or run timeout, or forever without one. Register each name in one plugin: `MCPPlugin` rejects a
+name that `GoogleGenAIPlugin` registers as a `NexusService`, and
+`TemporalMCPClient` can use that registration. See
+[Nexus-backed tools](https://github.com/temporalio/ai-integrations/tree/main/python/mcp#nexus-backed-tools)
+in the `temporalio-mcp` README for the options, the limits and how to move an
+existing name to Nexus.
+
+On both routes, Event History records each tool list and each tool call's
+arguments and result, so each one counts toward the payload size limit.
+
 ## Streaming
 
 `generate_content_stream` works as usual — the workflow iterates chunks (batched
