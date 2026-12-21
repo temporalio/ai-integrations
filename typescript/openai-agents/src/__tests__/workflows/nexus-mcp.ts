@@ -1,5 +1,5 @@
 import { Agent, RunContext, defineToolInputGuardrail, defineToolOutputGuardrail, ToolGuardrailFunctionOutputFactory, type MCPServer } from '@openai/agents-core';
-import { condition, createEventGroup, defineSignal, setHandler, workflowInfo, type EventGroupMarker } from '@temporalio/workflow';
+import { condition, createEventGroup, defineSignal, setHandler, workflowInfo } from '@temporalio/workflow';
 import type { NexusOperationOptions } from '@temporalio/nexus-mcp/workflow';
 import { WorkflowStream } from '@temporalio/workflow-streams/workflow';
 import { NexusMCPServer, TemporalOpenAIRunner, type NexusMCPServerOptions } from '../../workflow';
@@ -133,7 +133,7 @@ const BAD_OPTIONS: Partial<Record<NexusMcpRefusal, Record<string, unknown>>> = {
   nullEventGroups: { eventGroups: null },
   // String() of this value throws.
   unprintableTimeout: { scheduleToCloseTimeout: { toString: null } },
-  // Has the public EventGroupMarker shape, but is not from createEventGroup().
+  // Has the public event group shape, but is not from createEventGroup().
   lookalikeMarker: { eventGroups: [{ withScope: async (fn: () => Promise<unknown>) => await fn() }] },
 };
 
@@ -257,9 +257,9 @@ export async function nexusMcpBlockedWorkflow(): Promise<string> {
  * list. The server keeps its own copy, so list_tools schedules with the marker only.
  */
 export async function nexusMcpEventGroupsWorkflow(endpoint: string): Promise<number> {
-  const eventGroups: EventGroupMarker[] = [createEventGroup('weather tools')];
+  const eventGroups = [createEventGroup('weather tools')];
   const server = new NexusMCPServer({ service: SERVICE, endpoint, nexusOperationOptions: { eventGroups } });
-  eventGroups.push('not a marker' as unknown as EventGroupMarker);
+  eventGroups.push('not a marker' as unknown as (typeof eventGroups)[number]);
   return (await server.listTools()).length;
 }
 

@@ -3,7 +3,7 @@ import type { ToolSet } from 'ai';
 import { ApplicationFailure } from '@temporalio/common';
 import { msToNumber } from '@temporalio/common/lib/time';
 import { NexusMCPClient, type NexusOperationOptions } from '@temporalio/nexus-mcp/workflow';
-import { NexusOperationCancellationType, type EventGroupMarker } from '@temporalio/workflow';
+import { NexusOperationCancellationType } from '@temporalio/workflow';
 import { eventGroupMarkersToProto } from '@temporalio/workflow/lib/event-groups';
 import { runAbortable } from './provider';
 
@@ -207,7 +207,7 @@ function nexusOperationOptionsError(options: NexusOperationOptions): string | un
 function isMarkerArray(value: unknown): boolean {
   if (!Array.isArray(value)) return false;
   try {
-    eventGroupMarkersToProto(value as EventGroupMarker[]);
+    eventGroupMarkersToProto(value as Parameters<typeof eventGroupMarkersToProto>[0]);
     return true;
   } catch {
     return false;
