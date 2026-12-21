@@ -146,8 +146,8 @@ Install the optional client-side MCP dependency:
 uv add "temporalio-google-adk[mcp]"
 ```
 
-The MCP toolsets require MCP Python SDK v1. The base package does not require MCP
-and can be installed alongside MCP v2 integrations.
+The MCP toolsets work with MCP Python SDK v1 or v2. The base package does not
+require MCP.
 
 ```python
 import os
@@ -213,6 +213,8 @@ worker = Worker(
 
 Both MCP providers require the toolset factory to return an ADK `BaseToolset`, such as `McpToolset`. Any other result now fails the Activity without retries with type `MCPToolsetFactoryTypeError`. Fix these factories before upgrading; the next attempt of an in-flight Activity also runs this check.
 
+MCP tool lists, tool call arguments and tool results are recorded in Event History, on the Activity and Nexus routes alike, and count toward the payload size limit.
+
 **Do not pass secrets, credentials, or API keys through `factory_argument`.** It is an activity argument, so it is recorded in workflow history and, without a payload codec, visible in the web UI. Resolve credentials worker-side inside the toolset factory instead.
 
 **Stateful MCP toolsets:** `TemporalStatefulMcpToolSet` and `TemporalStatefulMcpToolSetProvider` keep one `McpToolset` open for an `async with` block, in a `-server-session` activity. Temporal cannot recreate that toolset's state on another worker. If the session activity is retried after its toolset opened an MCP session, for example after a graceful worker shutdown during a deploy or a lost host, the retry fails with a non-retryable `ApplicationError(type="DedicatedWorkerFailure")` instead of opening a new, empty session. Once the session activity has ended, `get_tools` and tool calls on the toolset, including any already waiting, fail with the same error type without waiting for a timeout. An operation still pending when the session ends is cancelled, except with `cancellation_type=WAIT_CANCELLATION_COMPLETED`: no worker may be left to acknowledge that cancellation, so the operation is left to its own timeout while the caller fails at once. On the agent route, ADK logs the failed `get_tools` and runs the turn without the toolset's tools. When the `async with` block exits, it raises `ApplicationError(type="DedicatedWorkerFailure")`, whatever ended the session, with the session activity's `ActivityError` as its cause; earlier versions raised that `ActivityError` itself, so catch `ApplicationError` (or `FailureError`) around the block. If the session ended in the block's last workflow task, the SDK drops its result when the block cancels it, so the error has no cause, and a cancellation then leaving the block, such as a workflow cancel or an `asyncio.timeout`, stays a cancellation. If code in the block closes the toolset first, for example with ADK's `runner.close()`, ADK closes it in its own task and only logs this error, and the block then exits without it. To recover, catch it around the block and open a new block, which starts a new, empty MCP session (but see the note on same-name blocks below). Tools listed in one block cannot be used in a later one: list the toolset's tools again inside each block. A retry in which no session was opened builds the toolset again.
@@ -225,6 +227,50 @@ Some consequences:
 - With `cancellation_type=WAIT_CANCELLATION_COMPLETED` in `config`, a stateful list or call and another activity that finish in the same workflow task, the stateful one first, resume in a different order than in earlier versions of this plugin. If the two branches next run the same activity type, as the model calls of an ADK `ParallelAgent` do, a run that crosses an upgrade or a rollback replays without an error and hands each branch the other's result. Let such runs finish before deploying.
 - An activity reset or unpause with `reset_heartbeat=True` erases the session activity's heartbeat details, which record that a session was or may be open, so the next attempt opens a new, empty MCP session and the waiting operation is retried on it.
 - Blocks with the same name in one run use the same task queue. A later block refuses any operation the server scheduled for an earlier block, whatever activity IDs `config` or `server_session_config` set, but until the earlier block's session activity notices its cancellation, which can take one heartbeat interval, it can still serve the later block's operations. Don't rely on a new block being isolated from the previous one during that time. Don't open two blocks with the same name at the same time: one block's operations can then fail with `DedicatedWorkerFailure`, or both blocks share one MCP session.
+
+**Nexus-backed MCP tools:** `TemporalNexusMcpToolSet` lists and calls the tools
+of a Nexus service built with
+[`temporalio.nexusmcp`](https://github.com/temporalio/nexus-connector-mcp). It
+needs the `nexus` extra, which requires `temporalio>=1.38.0` and MCP Python SDK
+v2. Each listing and tool call is a Nexus operation in the workflow, so the
+worker registers no provider and the workflow waits durably for long-running
+tools:
+
+```python
+from datetime import timedelta
+
+from temporalio.google_adk import TemporalModel, TemporalNexusMcpToolSet
+
+agent = Agent(
+    name="weather_agent",
+    model=TemporalModel("gemini-2.5-pro"),
+    tools=[
+        TemporalNexusMcpToolSet(
+            service="Weather",
+            endpoint="weather-endpoint",
+            nexus_operation_config={"schedule_to_close_timeout": timedelta(minutes=5)},
+        )
+    ],
+)
+```
+
+The toolset accepts `tool_filter`, `tool_name_prefix` and `require_confirmation`,
+as `McpToolset` does. An operation without a deadline gets a one-minute
+`schedule_to_close_timeout`. An invalid `nexus_operation_config` raises a
+non-retryable `ApplicationError` of type `MCPUnsupportedOption` when the toolset
+is built. A listed tool named `list_tools` fails the listing with type
+`MCPError`; ADK logs a failed listing and runs the agent without the toolset's
+tools. A failed operation returns a tool result with `isError` set, so
+`on_tool_error_callback` does not run. Cancelling the workflow cancels a running
+tool operation, and with the default `WAIT_COMPLETED` cancellation type the
+workflow closes after the operation is cancelled. If the endpoint does not exist,
+the server rejects the operation, so no operation starts and its timeout does
+not apply: the workflow task fails and retries until the endpoint exists or the
+workflow times out, and ADK cannot catch this. A selected tool whose `_meta`
+names an MCP Apps UI resource (`ui.resourceUri`) fails the listing with type
+`MCPUnsupportedOption`, because Nexus MCP servers serve no resources; exclude it
+with `tool_filter`. `list_tools` ignores `nextCursor`. Tool calls send no
+`_meta`, including the trace context that `McpTool` adds.
 
 ### Reading Session State in Activity Tools
 

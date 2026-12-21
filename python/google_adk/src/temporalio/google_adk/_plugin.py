@@ -185,7 +185,7 @@ class GoogleAdkPlugin(SimplePlugin):
                 (:class:`TemporalMcpToolSetProvider`) or stateful
                 (:class:`TemporalStatefulMcpToolSetProvider`) toolset providers
                 for MCP integration. Requires the ``temporalio-google-adk[mcp]``
-                extra (MCP Python SDK v1).
+                extra (MCP Python SDK v1 or v2).
         """
 
         @asynccontextmanager

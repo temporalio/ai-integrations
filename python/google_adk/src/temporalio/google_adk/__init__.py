@@ -23,12 +23,14 @@ if TYPE_CHECKING:
         TemporalStatefulMcpToolSet,
         TemporalStatefulMcpToolSetProvider,
     )
+    from temporalio.google_adk._nexus_mcp import TemporalNexusMcpToolSet
 
 __all__ = [
     "GoogleAdkPlugin",
     "HitlRequest",
     "TemporalMcpToolSet",
     "TemporalMcpToolSetProvider",
+    "TemporalNexusMcpToolSet",
     "TemporalStatefulMcpToolSet",
     "TemporalStatefulMcpToolSetProvider",
     "TemporalModel",
@@ -36,6 +38,16 @@ __all__ = [
     "hitl_input_response",
     "pending_hitl_requests",
 ]
+
+
+def _nexus_dependencies_present() -> bool:
+    try:
+        import mcp  # noqa: F401  # pyright: ignore[reportUnusedImport]
+
+        import temporalio.nexusmcp.workflow  # noqa: F401  # pyright: ignore[reportUnusedImport]
+    except ImportError:
+        return False
+    return True
 
 
 def __getattr__(name: str) -> Any:
@@ -49,4 +61,17 @@ def __getattr__(name: str) -> Any:
         from temporalio.google_adk import _mcp
 
         return getattr(_mcp, name)
+    if name == "TemporalNexusMcpToolSet":
+        try:
+            from temporalio.google_adk import _nexus_mcp
+        except ImportError as error:
+            # Without mcp, ADK's mcp_tool package hides the missing module and
+            # raises ImportError for its own names, so check the dependencies.
+            if _nexus_dependencies_present():
+                raise
+            raise ImportError(
+                "TemporalNexusMcpToolSet needs the temporalio-nexus-mcp package. "
+                "Install it with the nexus extra: temporalio-google-adk[nexus]"
+            ) from error
+        return _nexus_mcp.TemporalNexusMcpToolSet
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -27,6 +27,9 @@ dependencies = [
 
 [project.optional-dependencies]
 mcp = ["google-adk[mcp]>=2.14.1,<3"]
+# TemporalNexusMcpToolSet needs the connector, which requires temporalio>=1.38.0
+# and MCP Python SDK v2. It is an extra so other users keep the lower floors.
+nexus = ["google-adk[mcp]>=2.14.1,<3", "temporalio-nexus-mcp>=0.1.0,<0.2"]
 
 [project.urls]
 Homepage = "https://github.com/temporalio/ai-integrations/tree/main/python/google_adk"
@@ -44,6 +47,7 @@ module-name = "temporalio.google_adk"
 [dependency-groups]
 dev = [
   "google-adk[mcp]>=2.14.1,<3",  # Exercise the optional MCP toolsets in tests.
+  "temporalio-nexus-mcp>=0.1.0,<0.2",  # Exercise the optional Nexus MCP toolset in tests.
   "openinference-instrumentation-google-adk>=1.1.0",
   "litellm>=1.83.0; python_version < '3.15'",  # fastuuid does not support Python 3.15 yet.
   "pyright>=1.1.414,<2",
@@ -63,7 +67,7 @@ dev = [
 default-groups = ["dev"]
 required-version = ">=0.13.0,<0.14"              # same value in scripts/pyproject.toml; CI reads it via setup-uv version-file
 exclude-newer = "2 weeks"                        # org supply-chain cooldown for third-party packages
-exclude-newer-package = { temporalio = false }   # the SDK is exempt: releases must be adoptable on day one
+exclude-newer-package = { temporalio = false, temporalio-nexus-mcp = false }   # first-party packages are exempt: SDK and temporalio-nexus-mcp releases must be adoptable on day one
 link-mode = "copy"
 cache-keys = [{ file = "pyproject.toml" }, { file = "README.md" }, { file = "src/**/*" }]
 
