@@ -252,6 +252,25 @@ Tool names must be unique on an agent. A server tool with the name of one of the
 
 The activity options on `TemporalMCPToolProvider` apply to its list and call Activities; `summary` defaults to the server name. Without `start_to_close_timeout` or `schedule_to_close_timeout`, `temporalio-mcp`'s one-minute default applies. The default retry policy retries without limit, so a run waits while its MCP server is down; bound it with `retry_policy` or `schedule_to_close_timeout`. A `call-tool` Activity that runs out of attempts becomes an error result for the model; a `list-tools` Activity that runs out of attempts raises from `agent.run`. A workflow cancelled during a call stops, as with `activity_as_tool`: the cancelled Activity reaches the tool as `asyncio.CancelledError`, which Agent Framework does not turn into a tool result. MCP Activities heartbeat at half the `heartbeat_timeout` while they run, and `temporalio-mcp` defaults it to 10 seconds when the provider leaves it unset. A cancel reaches a request already running on a worker only through a heartbeat, and the heartbeat timeout is how Temporal notices a lost worker before the start-to-close timeout; in Temporal Cloud each heartbeat that reaches the service is an Action, with the default at most one every 8 seconds of a running request. Pass `heartbeat_timeout=` on `TemporalMCPToolProvider` to change it, or `None` to turn heartbeats off. The worker reuses one connection per server across Activities and closes it after `mcp_connection_idle_timeout` (default 5 minutes) of idleness; `None` keeps it until shutdown and `timedelta(0)` closes it after every Activity. Do not register the same server name through `MCPPlugin` on the same worker: the Activity names clash. A server name that no worker registered has no Activity to run, so the Activity attempt fails with a retryable `NotFoundError` and the run waits until a worker with that name polls the task queue.
 
+### Nexus-backed MCP servers
+
+To use tools from a Nexus-backed MCP server, register a `temporalio.mcp.NexusService` in `mcp_clients` instead of a factory. It needs `temporalio-mcp[nexus]`, which requires `temporalio>=1.38.0`. The workflow keeps the same `TemporalMCPToolProvider("weather")`:
+
+```python
+from temporalio.mcp import NexusService
+
+plugin = MicrosoftAgentFrameworkPlugin(
+    chat_clients=CHAT_CLIENTS,
+    mcp_clients={
+        "weather": NexusService(service="Weather", endpoint="weather-endpoint"),
+    },
+)
+```
+
+The provider then lists and calls the tools as Workflow Nexus operations, with no Activity. The service needs a `list_tools` operation and one operation per tool; the [`temporalio/nexus-connector-mcp`](https://github.com/temporalio/nexus-connector-mcp/tree/main/python) helpers add both. Create the Nexus endpoint before workflows use it; without it, the Workflow Task fails and retries until the run times out. `cache_tools`, `tool_name_prefix`, `allowed_tools`, `approval_mode` and `parse_tool_results` work as above. Set Nexus operation options, such as timeouts and `cancellation_type`, on the `NexusService`. An activity option on the provider fails the workflow with a non-retryable `ApplicationError` of type `MCPUnsupportedOption` before any operation starts. A failed operation becomes an error result for the model, as a server error result does. A workflow cancelled during a call stops after the operation ends as its cancellation type defines. See [Nexus-backed tools](https://github.com/temporalio/ai-integrations/tree/main/python/mcp#nexus-backed-tools) in the `temporalio-mcp` README for the supported options, the limits and how to move an existing name to Nexus.
+
+On both routes, the tool list, each tool's arguments and each tool result are recorded in Event History and count toward the payload size limit (2 MiB per payload by default).
+
 ## Approvals (human in the loop)
 
 Approvals are Agent Framework's own: a tool with `approval_mode="always_require"` is not executed, the run returns with the request in `response.user_input_requests`, and you answer with `request.to_function_approval_response(approved)` on the same session. In a workflow the wait is a Signal, an Update or both, and a Query shows what is pending:

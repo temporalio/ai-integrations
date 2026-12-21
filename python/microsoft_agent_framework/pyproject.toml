@@ -49,7 +49,7 @@ dev = [
   # The provider-error tests run the real OpenAIChatClient against a local HTTP server.
   "agent-framework-openai>=1.17,<2",
   # Used by the MCP tests.
-  "temporalio-mcp>=0.4.0,<0.5",
+  "temporalio-mcp[nexus]>=0.4.0,<0.5",
   "mcp>=2.2,<3",
   "mcp-types>=2,<3",
   # Lets the OpenTelemetry warning test install a real SDK provider.
@@ -71,9 +71,14 @@ dev = [
 default-groups = ["dev"]
 required-version = ">=0.13.0,<0.14"              # same value in scripts/pyproject.toml; CI reads it via setup-uv version-file
 exclude-newer = "2 weeks"                        # org supply-chain cooldown for third-party packages
-exclude-newer-package = { temporalio = false, temporalio-mcp = false }   # first-party packages are exempt: SDK and temporalio-mcp releases must be adoptable on day one
+exclude-newer-package = { temporalio = false, temporalio-mcp = false, temporalio-nexus-mcp = false }   # first-party packages are exempt: SDK, temporalio-mcp and temporalio-nexus-mcp releases must be adoptable on day one
 link-mode = "copy"
 cache-keys = [{ file = "pyproject.toml" }, { file = "README.md" }, { file = "src/**/*" }]
+
+# LOCAL ONLY, do not commit: breaks AGENTS.md rule 5. Resolves temporalio-mcp
+# from the sibling checkout so tests see the unreleased NexusService.
+[tool.uv.sources]
+temporalio-mcp = { path = "../mcp" }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

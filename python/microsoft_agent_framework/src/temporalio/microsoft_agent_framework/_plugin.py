@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import timedelta
 from types import FrameType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 import opentelemetry.metrics
 import opentelemetry.trace
@@ -35,8 +35,22 @@ from temporalio.plugin import SimplePlugin
 from temporalio.worker import ReplayerConfig, WorkerConfig, WorkflowRunner
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
+# The value type of mcp_clients. It is bound at run time, so the evaluated
+# constructor annotations are usable types. Without a temporalio-mcp that has
+# NexusService, no caller can pass one, so the type is only the factory.
 if TYPE_CHECKING:
     from mcp import Client
+
+    from temporalio.mcp import NexusService
+
+    _MCPClientValue: TypeAlias = Callable[[], Client] | NexusService
+else:
+    try:
+        from temporalio.mcp import NexusService
+    except ImportError:
+        _MCPClientValue = Callable[[], Any]
+    else:
+        _MCPClientValue = Callable[[], Any] | NexusService
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +93,11 @@ class MicrosoftAgentFrameworkPlugin(SimplePlugin):
     ``mcp_clients`` maps a server name to a factory returning an ``mcp.Client``
     (MCP Python SDK v2; needs the ``mcp`` extra) and registers the
     ``temporalio.mcp.{server}.*`` Activities of a ``temporalio.mcp.MCPPlugin``
-    for each entry; a workflow uses ``TemporalMCPToolProvider("server")``. Do
-    not register the same server name through ``MCPPlugin`` on the same worker.
+    for each entry; a workflow uses ``TemporalMCPToolProvider("server")``. A
+    ``temporalio.mcp.NexusService`` value registers a Nexus-backed MCP server
+    instead: the provider then lists and calls its tools as Nexus operations
+    from the workflow, with no Activity. Do not register the same server name
+    through ``MCPPlugin`` on the same worker.
     ``mcp_connection_idle_timeout`` is how long an idle worker-side MCP
     connection stays open between Activities (default 5 minutes; ``None``
     keeps it until shutdown, zero closes it after each Activity).
@@ -107,7 +124,7 @@ class MicrosoftAgentFrameworkPlugin(SimplePlugin):
         self,
         *,
         chat_clients: Mapping[str, ChatClientFactory] | None = None,
-        mcp_clients: Mapping[str, Callable[[], Client]] | None = None,
+        mcp_clients: Mapping[str, _MCPClientValue] | None = None,
         mcp_connection_idle_timeout: timedelta | None = timedelta(minutes=5),
         hosted_mcp_headers: Mapping[str, HostedMCPHeaders] | None = None,
     ) -> None:
@@ -126,7 +143,7 @@ class MicrosoftAgentFrameworkPlugin(SimplePlugin):
         mcp_plugin = None
         if mcp_clients:
             try:
-                from temporalio.mcp import MCPPlugin
+                from temporalio.mcp import MCPPlugin, NexusService
             except ImportError as err:
                 raise RuntimeError(
                     "mcp_clients requires the 'mcp' extra and MCP Python SDK v2; "
@@ -134,8 +151,10 @@ class MicrosoftAgentFrameworkPlugin(SimplePlugin):
                 ) from err
             mcp_plugin = MCPPlugin(
                 {
-                    server: _mcp_client_factory(server, factory)
-                    for server, factory in mcp_clients.items()
+                    server: value
+                    if isinstance(value, NexusService)
+                    else _mcp_client_factory(server, value)
+                    for server, value in mcp_clients.items()
                 },
                 connection_idle_timeout=mcp_connection_idle_timeout,
             )
@@ -143,6 +162,9 @@ class MicrosoftAgentFrameworkPlugin(SimplePlugin):
         super().__init__(
             "microsoft.AgentFrameworkPlugin",
             activities=activities,
+            # MCPPlugin's interceptor records which names are NexusService
+            # registrations; TemporalMCPClient reads it to pick the route.
+            interceptors=mcp_plugin.interceptors if mcp_plugin else None,
             data_converter=_data_converter,
             workflow_runner=_workflow_runner,
             # Every framework exception raised in workflow code is deterministic

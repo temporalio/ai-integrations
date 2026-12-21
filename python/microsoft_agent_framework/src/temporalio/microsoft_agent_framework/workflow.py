@@ -17,6 +17,7 @@ from temporalio.common import Priority, RetryPolicy
 from temporalio.exceptions import (
     ActivityError,
     ApplicationError,
+    NexusOperationError,
     is_cancelled_exception,
 )
 from temporalio.workflow import (
@@ -191,18 +192,19 @@ def activity_as_tool(
 
 @contextmanager
 def _propagate_workflow_cancellation() -> Generator[None, None, None]:
-    """Raise ``asyncio.CancelledError`` from a tool whose Activity the workflow's cancel ended.
+    """Raise ``asyncio.CancelledError`` from a tool whose Activity or Nexus operation the workflow's cancel ended.
 
     Agent Framework catches ``Exception`` around a tool and would keep the run
     going on an ``ActivityError``; a cancelled workflow has to stop instead.
     After the task's cancellation the SDK keeps waiting for the Activity's own
     resolution, so the cancelled Activity arrives as an ``ActivityError`` with
-    a ``CancelledError`` cause while the task's cancel count has gone up.
+    a ``CancelledError`` cause while the task's cancel count has gone up. A
+    Nexus operation arrives the same way as a ``NexusOperationError``.
     """
     cancel_requests = _cancel_requests()
     try:
         yield
-    except ActivityError as error:
+    except (ActivityError, NexusOperationError) as error:
         if is_cancelled_exception(error) and _cancel_requests() > cancel_requests:
             raise asyncio.CancelledError() from error
         raise
