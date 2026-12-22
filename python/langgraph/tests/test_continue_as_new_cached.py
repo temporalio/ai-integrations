@@ -936,8 +936,11 @@ def _scopes_read_values() -> None:
     assert _scope({(1, 2): Tags({"a", "b"}), "n": 1}) == _scope(
         {"n": 1, (1, 2): Tags({"b", "a"})}
     )
-    assert _scope(HumanMessage("hi")) == _scope(HumanMessage("hi"))
-    assert _scope(HumanMessage("hi")) != _scope(HumanMessage("bye"))
+    # LangChain Core 1.9 generates a random ID when none is provided.
+    message_scope = _scope(HumanMessage("hi", id="message"))
+    assert message_scope == _scope(HumanMessage("hi", id="message"))
+    assert message_scope != _scope(HumanMessage("bye", id="message"))
+    assert message_scope != _scope(HumanMessage("hi", id="another-message"))
     assert _scope(Tags({"a"})) != _scope(Tags({"b"}))
     assert _scope(Tags({"a"})) != _scope({"names": ["a"]})
     assert _scope("a") != _scope("b")
