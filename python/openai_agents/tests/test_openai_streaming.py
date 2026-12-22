@@ -89,6 +89,7 @@ from temporalio.openai_agents import (
     OpenAIPayloadConverter,
     _heartbeat_decorator,
 )
+from temporalio.openai_agents._invoke_model_activity import StreamEventList
 from temporalio.openai_agents.testing import AgentEnvironment
 from temporalio.worker import Replayer
 from temporalio.workflow import ActivityCancellationType
@@ -507,6 +508,52 @@ async def test_streaming_drifted_event_in_fresh_process(
             )
         ],
     ).replay_workflow(history)
+
+
+@pytest.mark.asyncio
+async def test_streaming_result_reuses_validator_across_runs(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+):
+    """Each workflow run decodes streamed results with one shared validator.
+
+    Each run has its own payload converter. The union of stream events is large,
+    so a validator built again for each run makes each run slow.
+    """
+    validators: list[Any] = []
+    original_init = pydantic.TypeAdapter.__init__
+
+    def recording_init(
+        self: pydantic.TypeAdapter[Any], type: Any, *args: Any, **kwargs: Any
+    ) -> None:
+        original_init(self, type, *args, **kwargs)
+        if type is StreamEventList:
+            validators.append(self.validator)
+
+    monkeypatch.setattr(pydantic.TypeAdapter, "__init__", recording_init)
+    async with AgentEnvironment(
+        model=StreamingTestModel(),
+        model_params=ModelActivityParameters(
+            start_to_close_timeout=timedelta(seconds=30),
+            streaming_topic="events",
+        ),
+    ) as env:
+        client = env.applied_on_client(client)
+        async with new_worker(
+            client, StreamingOpenAIWorkflow, max_cached_workflows=0
+        ) as worker:
+            for _ in range(2):
+                result = await client.execute_workflow(
+                    StreamingOpenAIWorkflow.run,
+                    "Hello",
+                    id=f"openai-streaming-validator-{uuid.uuid4()}",
+                    task_queue=worker.task_queue,
+                    execution_timeout=timedelta(seconds=30),
+                )
+                assert result == "Hello world!"
+
+    # Without a workflow cache, each run decodes with a new converter.
+    assert len(validators) >= 2
+    assert all(v is StreamEventList.__pydantic_validator__ for v in validators)
 
 
 @pytest.mark.asyncio
