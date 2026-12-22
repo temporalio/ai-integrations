@@ -332,7 +332,7 @@ Equal arguments have equal values of equal types. Results that come from the cac
 
 Carry such values with their types. One way is a typed Workflow parameter, for example a Pydantic model with `messages: list[AnyMessage]`, together with `pydantic_data_converter`. The other is to rebuild them before you call the graph: `TypeAdapter(list[AnyMessage]).validate_python(...)` for messages, `Answer.model_validate(...)` for a model. A graph whose state schema is a Pydantic model rebuilds its own fields. `convert_to_messages()` is not enough, and neither is passing the carried dictionaries into an `add_messages` state: LangChain rebuilds an `AIMessage` from a dictionary with `invalid_tool_calls` and `usage_metadata` in its `additional_kwargs`, which the message the Activity returned does not have.
 
-A message that a node returns without an `id` gets a random one in the Workflow, new in every run, so the nodes that get that message as input run again after continue-as-new. `ToolNode` returns its tool messages without an `id`.
+The cache compares message IDs along with the other message fields. Preserve those IDs when carrying or rebuilding messages across continue-as-new. LangChain Core 1.9 and later generate a random ID when you construct a message without an `id` argument, and the `add_messages` reducer assigns a random ID to messages whose `id` is `None`. If a message gets a fresh ID in the new run, a node or task that takes it as input runs its Activity again.
 
 ### Upgrading
 
