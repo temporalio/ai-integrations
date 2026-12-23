@@ -18,6 +18,7 @@ from typing import (
     get_type_hints,
 )
 
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import BaseMessage
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command, Interrupt, Send, TimeoutPolicy
@@ -25,9 +26,9 @@ from pydantic import BaseModel
 from typing_extensions import is_typeddict
 
 from temporalio import activity, workflow
-from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.converter import PayloadConverter
 from temporalio.exceptions import ApplicationError
+from temporalio.langgraph._callbacks import CallbackFactory, activity_callbacks
 from temporalio.langgraph._langgraph_config import (
     context_schema_id,
     get_langgraph_config,
@@ -40,6 +41,8 @@ from temporalio.langgraph._task_cache import (
     cache_key,
     cache_lookup,
     cache_put,
+    occurrence_key,
+    release,
 )
 
 # Per-run dedupe so we only warn once when a user passes a Store via
@@ -358,6 +361,7 @@ def wrap_activity(
     context_schemas: dict[str, type[Any]] | None = None,
     value_types: ValueTypes | None = None,
     streaming_topic: str | None = None,
+    callbacks: Sequence[CallbackFactory] = (),
     streaming_batch_interval: timedelta = timedelta(milliseconds=100),
 ) -> Callable[[ActivityInput], Awaitable[ActivityOutput]]:
     """Wrap a function as a Temporal activity that handles LangGraph config and interrupts."""
@@ -365,7 +369,10 @@ def wrap_activity(
     known = value_types if value_types is not None else ValueTypes()
 
     async def wrapper(input: ActivityInput) -> ActivityOutput:
-        async def run(stream_writer: Callable[[Any], None] | None) -> ActivityOutput:
+        async def run(
+            stream_writer: Callable[[Any], None] | None,
+            handlers: list[BaseCallbackHandler] | None = None,
+        ) -> ActivityOutput:
             # Sync funcs run on a thread (so the loop keeps flushing the
             # stream client mid-execution); marshal writer calls back to
             # the loop thread because the client's flush event is an
@@ -390,6 +397,7 @@ def wrap_activity(
                 input.langgraph_config,
                 context_schema=schema,
                 stream_writer=effective_writer,
+                callbacks=handlers,
             )
             values = {"args": list(input.args), "kwargs": input.kwargs}
             if input.value_types:
@@ -400,6 +408,8 @@ def wrap_activity(
             kwargs = dict(values["kwargs"])
             if accepts_runtime:
                 kwargs["runtime"] = runtime
+            if handlers and "config" in kwargs:
+                kwargs["config"] = {**kwargs["config"], "callbacks": handlers}
 
             try:
                 if iscoroutinefunction(func):
@@ -418,13 +428,20 @@ def wrap_activity(
             except GraphInterrupt as e:
                 return ActivityOutput(langgraph_interrupts=e.args[0])
 
-        if streaming_topic is None:
+        if streaming_topic is None and not callbacks:
             return await run(stream_writer=None)
-        async with WorkflowStreamClient.from_within_activity(
-            batch_interval=streaming_batch_interval,
-        ) as client:
-            topic = client.topic(streaming_topic)
-            return await run(stream_writer=topic.publish)
+        async with activity_callbacks(callbacks, streaming_batch_interval) as (
+            client,
+            handlers,
+        ):
+            return await run(
+                stream_writer=(
+                    client.topic(streaming_topic).publish
+                    if streaming_topic is not None
+                    else None
+                ),
+                handlers=handlers,
+            )
 
     return wrapper
 
@@ -490,22 +507,27 @@ def wrap_execute_activity(
                 )
             langgraph_config["context_schema_id"] = schema_id
 
-        # Check task result cache (for continue-as-new deduplication). The
+        # Check task result cache (for continue-as-new deduplication). Each
+        # repeat of an identical call from the same caller gets a key of its
+        # own, so the next run gets each call's result back in order. The
         # config LangGraph injects stays out of the key: it is not the
         # caller's input, and its task and checkpoint IDs are new in every run.
         key = (
-            cache_key(
-                task_id,
-                args,
-                {name: value for name, value in kwargs.items() if name != "config"},
-                langgraph_config.get("context"),
+            occurrence_key(
+                cache_key(
+                    task_id,
+                    args,
+                    {name: value for name, value in kwargs.items() if name != "config"},
+                    langgraph_config.get("context"),
+                )
             )
             if task_id
             else ""
         )
         # The cache travels through workflow.continue_as_new(), so a Command is
         # stored in its payload form under a separate "<key>:command" entry and
-        # rebuilt on lookup. cache_key() returns 32 hex characters, so this
+        # rebuilt on lookup. cache_key() returns 32 hex characters and
+        # occurrence_key() adds at most "@<scope>" and "#<n>", so this
         # namespace can't collide with a plain result key, and a result dict
         # is never mistaken for a Command. Value types go under "<key>:types",
         # so older Workflows still find the plain entry.
@@ -518,25 +540,32 @@ def wrap_execute_activity(
                     cached.get(f"{key}:types"),
                 )
 
-        arg_types: list[Any] = []
-        values = known.encode({"args": args, "kwargs": kwargs}, [], arg_types)
-        input = ActivityInput(
-            args=tuple(values["args"]),
-            kwargs=values["kwargs"],
-            langgraph_config=langgraph_config,
-            value_types=arg_types or None,
-        )
-        # Compute a dynamic activity summary (if configured) on the schedule
-        # path only; a cache hit above returns before reaching here, so no
-        # activity is scheduled and no summary is needed.
-        call_kwargs = dict(execute_activity_kwargs)
-        if summary_fn is not None:
-            summary = summary_fn(args, kwargs)
-            if summary:
-                call_kwargs["summary"] = summary
-        output = await workflow.execute_activity(afunc, input, **call_kwargs)
-        if output.langgraph_interrupts is not None:
-            raise GraphInterrupt(output.langgraph_interrupts)
+        # A failure from here on, in encoding the input or in summary_fn too,
+        # gives the call's place back, as a failed Activity does.
+        try:
+            arg_types: list[Any] = []
+            values = known.encode({"args": args, "kwargs": kwargs}, [], arg_types)
+            input = ActivityInput(
+                args=tuple(values["args"]),
+                kwargs=values["kwargs"],
+                langgraph_config=langgraph_config,
+                value_types=arg_types or None,
+            )
+            # Compute a dynamic activity summary (if configured) on the schedule
+            # path only; a cache hit above returns before reaching here, so no
+            # activity is scheduled and no summary is needed.
+            call_kwargs = dict(execute_activity_kwargs)
+            if summary_fn is not None:
+                summary = summary_fn(args, kwargs)
+                if summary:
+                    call_kwargs["summary"] = summary
+            output = await workflow.execute_activity(afunc, input, **call_kwargs)
+            if output.langgraph_interrupts is not None:
+                raise GraphInterrupt(output.langgraph_interrupts)
+        except BaseException:
+            if task_id:
+                release(key)
+            raise
 
         # Store in cache for future continue-as-new cycles.
         if task_id:

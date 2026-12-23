@@ -140,8 +140,7 @@ class _StreamingModel(BaseLlm):
     """Streams one response, then raises ``error``, waits, or ends."""
 
     error: ClassVar[Exception | None] = None
-    wait: ClassVar[bool] = False
-    streamed: ClassVar[asyncio.Event]
+    waiting: ClassVar[asyncio.Event | None] = None
 
     @classmethod
     def supported_models(cls) -> list[str]:
@@ -151,8 +150,8 @@ class _StreamingModel(BaseLlm):
         self, llm_request: LlmRequest, stream: bool = False
     ) -> AsyncGenerator[LlmResponse, None]:
         yield LlmResponse(content=Content(role="model", parts=[Part(text="hello")]))
-        self.streamed.set()
-        if self.wait:
+        if self.waiting is not None:
+            self.waiting.set()
             await asyncio.Event().wait()
         if self.error is not None:
             raise self.error
@@ -192,24 +191,18 @@ async def _run_failing(error: Exception, streaming: bool) -> BaseException:
 async def _run_refused_stream(
     publish_error: Exception,
     model_error: Exception | None = None,
-    cancel: bool = False,
 ) -> BaseException:
-    """Stream one response while publishing it fails with ``publish_error``.
-
-    The model then raises ``model_error``, or waits for the activity to be
-    cancelled when ``cancel`` is set, or ends.
-    """
+    """Stream one response whose final publish fails with ``publish_error``."""
     _StreamingModel.error = model_error
-    _StreamingModel.wait = cancel
-    _StreamingModel.streamed = asyncio.Event()
+    _StreamingModel.waiting = None
     LLMRegistry.register(_StreamingModel)
     client = MagicMock()
     client.data_converter = DataConverter.default
     signal = AsyncMock(side_effect=publish_error)
     client.get_workflow_handle.return_value.signal = signal
     env = ActivityEnvironment(client=client)
-    call = asyncio.ensure_future(
-        env.run(
+    with pytest.raises(BaseException) as raised:
+        await env.run(
             invoke_model_streaming,
             StreamingInvokeInput(
                 llm_request=_request("streaming-model"),
@@ -218,12 +211,6 @@ async def _run_refused_stream(
                 streaming_batch_interval=timedelta(hours=1),
             ),
         )
-    )
-    if cancel:
-        await _StreamingModel.streamed.wait()
-        env.cancel()
-    with pytest.raises(BaseException) as raised:
-        await call
     signal.assert_awaited_once()
     return raised.value
 
@@ -352,25 +339,23 @@ async def test_model_error_wins_over_failed_stream_publish() -> None:
     assert failure.application_failure_info.non_retryable, failure
 
 
-async def test_cancellation_wins_over_failed_stream_publish() -> None:
-    exc = await _run_refused_stream(_BATCH_REFUSED, cancel=True)
-    assert isinstance(exc, asyncio.CancelledError), exc
-
-
-async def test_cancellation_during_last_publish_stays_cancelled() -> None:
+@pytest.mark.parametrize("during_publish", [False, True], ids=["model", "publish"])
+async def test_activity_cancellation_stays_cancelled(during_publish: bool) -> None:
+    ready_to_cancel = asyncio.Event()
     _StreamingModel.error = None
-    _StreamingModel.wait = False
-    _StreamingModel.streamed = asyncio.Event()
+    _StreamingModel.waiting = None if during_publish else ready_to_cancel
     LLMRegistry.register(_StreamingModel)
-    sending = asyncio.Event()
 
     async def slow_signal(*_args: object, **_kwargs: object) -> None:
-        sending.set()
+        ready_to_cancel.set()
         await asyncio.Event().wait()
 
     client = MagicMock()
     client.data_converter = DataConverter.default
-    client.get_workflow_handle.return_value.signal = AsyncMock(side_effect=slow_signal)
+    # Some SDK versions still attempt a final publish after model cancellation.
+    client.get_workflow_handle.return_value.signal = AsyncMock(
+        side_effect=slow_signal if during_publish else _BATCH_REFUSED
+    )
     env = ActivityEnvironment(client=client)
     call = asyncio.ensure_future(
         env.run(
@@ -382,7 +367,7 @@ async def test_cancellation_during_last_publish_stays_cancelled() -> None:
             ),
         )
     )
-    await sending.wait()
+    await ready_to_cancel.wait()
     env.cancel()
     with pytest.raises(asyncio.CancelledError):
         await call

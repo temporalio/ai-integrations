@@ -8,15 +8,16 @@ import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import timedelta
-from typing import Any
+from importlib import import_module
+from typing import Any, cast
 
 from claude_agent_sdk import ClaudeAgentOptions, Transport
 from claude_agent_sdk import __version__ as sdk_version
+from claude_agent_sdk import types as sdk_types
 from claude_agent_sdk._internal.transport.subprocess_cli import (
     _SDK_READS_SESSION_STATE_ENV,
     SubprocessCLITransport,
 )
-from claude_agent_sdk.types import _configure_can_use_tool
 
 from temporalio import workflow
 from temporalio.claude_agent_sdk._constants import (
@@ -51,6 +52,18 @@ from temporalio.exceptions import (
     TimeoutError,
     TimeoutType,
 )
+
+
+def _permission_options(options: ClaudeAgentOptions) -> ClaudeAgentOptions:
+    # The SDK moved this helper out of types in newer releases. Use the SDK's
+    # validation and stdio routing on both sides of that move.
+    configure = getattr(sdk_types, "_configure_can_use_tool", None)
+    if configure is None:
+        configure = getattr(
+            import_module("claude_agent_sdk._internal.permissions"),
+            "configure_can_use_tool",
+        )
+    return cast(Callable[[ClaudeAgentOptions], ClaudeAgentOptions], configure)(options)
 
 
 def _should_raise(error: ActivityError) -> bool:
@@ -102,6 +115,11 @@ class TemporalTransport(Transport):
             raise ApplicationError(
                 f"{type(self).__name__} needs options.settings to be a JSON "
                 "object, not a file path"
+            )
+
+        if getattr(options, "session_store", None) is not None:
+            raise ValueError(
+                f"{type(self).__name__} does not support options.session_store."
             )
 
         self._options = options
@@ -350,7 +368,7 @@ class TemporalTransport(Transport):
 
     def _connect_input(self) -> ConnectActivityInput:
         """Claude Code's command line and environment, built from the options as in the Claude Agent SDK."""
-        options = _configure_can_use_tool(self._options)
+        options = _permission_options(self._options)
         # The Claude Agent SDK builds the command line only inside its
         # subprocess transport, so that code is borrowed here. Replace this once
         # the Python Claude Agent SDK has a hook like the TypeScript one's
@@ -375,6 +393,10 @@ class TemporalTransport(Transport):
 
         if options.enable_file_checkpointing:
             env["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] = "true"
+
+        client_app = getattr(options, "client_app", None)
+        if client_app is not None:
+            env["CLAUDE_AGENT_SDK_CLIENT_APP"] = client_app
 
         return ConnectActivityInput(
             args,

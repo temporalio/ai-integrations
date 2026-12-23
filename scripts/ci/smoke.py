@@ -3,12 +3,10 @@
 
 Two modes:
 
-Orchestrator (default; needs uv on PATH and the scripts project's Python 3.11+):
+Orchestrator (default; needs uv on PATH and Python 3.11+):
     smoke.py --plugin python/<name> --dist python/<name>/dist
-  For the wheel and the sdist: create a fresh venv, install the artifact with
-  its dependencies, then reinstall the artifact alone (`--no-deps --reinstall`)
-  so our files are written last, then run this script in `--in-env` mode inside
-  that venv.
+  Install each artifact in a fresh venv with the publish-age filter disabled.
+  Run this script in `--in-env` mode inside the venv.
 
 In-env (stdlib only; runs inside the target environment, Python 3.11+):
     smoke.py --in-env --coordinate C --root-api M [--imports a,b,c]
@@ -222,7 +220,12 @@ def run_isolated(plugin_dir: Path, dist: Path, keep: bool = False) -> int:
             subprocess.run([uv, "venv", "--quiet", "--python", sys.executable, str(venv)], check=True)
             py = _venv_python(venv)
             env = {**os.environ, "VIRTUAL_ENV": str(venv), "UV_LINK_MODE": "copy"}
-            subprocess.run([uv, "pip", "install", "--quiet", "--python", str(py), str(artifact)], check=True, env=env)
+            subprocess.run(
+                [uv, "pip", "install", "--quiet", "--exclude-newer=false", "--python", str(py), str(artifact)],
+                check=True,
+                env=env,
+                cwd=tmp,
+            )
             cmd = [str(py), str(Path(__file__).resolve()), "--in-env", "--coordinate", coordinate, "--root-api", root_api]
             if imports:
                 cmd += ["--imports", ",".join(imports)]

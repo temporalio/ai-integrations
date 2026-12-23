@@ -103,6 +103,23 @@ class ModelActivityParameters:
         Streaming support is experimental and may change in future
         versions."""
 
+    streaming_return_terminal_events_only: bool = False
+    """When ``True``, ``invoke_model_activity_streaming`` still publishes every
+    provider event to ``streaming_topic`` as it arrives, but returns only the
+    terminal event(s) needed by the Agents SDK (plus
+    ``response.output_item.done`` items when a completed response has an empty
+    ``output``) as the activity result.
+
+    Returning every raw delta event expands the activity result to roughly
+    40 bytes per output character and can exceed Temporal's 2 MiB payload limit
+    around 50 KB of output text. Enable this when workflows do not inspect
+    intermediate ``RawResponsesStreamEvent`` deltas from
+    ``RunResultStreaming.stream_events()``.
+
+    .. warning::
+        Streaming support is experimental and may change in future
+        versions."""
+
     background_retrieval_timeout: timedelta | None = timedelta(minutes=30)
     """How long a model call in OpenAI's background mode waits for its
     response. It is the ``schedule_to_close_timeout`` of the activity that

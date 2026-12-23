@@ -38,6 +38,23 @@ test('A history whose reasoning metadata the Workflow never saw still replays', 
   );
 });
 
+test('A history whose text citations the Workflow never saw still replays', async (t) => {
+  // Recorded with `citationsTimerWorkflow`, with the Workflow code of main at f8bce18 and
+  // an Activity that keeps citations, as in a run whose model Activity completed on an
+  // upgraded Worker and whose Workflow Task ran on an older one. The Activity result holds
+  // the citations, but the Workflow replayed `text-end` without them and started no timer.
+  const history = await loadHistory(path.join(histories, 'text-end-citations-f8bce18.json'));
+  await t.notThrowsAsync(
+    CoreWorker.runReplayHistory(
+      {
+        workflowBundle: t.context.workflowBundle,
+        plugins: [new AiSdkPlugin({ modelProvider: new TestProvider(helloWorkflowGenerator()) })],
+      },
+      history
+    )
+  );
+});
+
 test('Captured multi-step tools history replays deterministically', async (t) => {
   const { createWorker, startWorkflow } = helpers(t);
 

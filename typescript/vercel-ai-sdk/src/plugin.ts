@@ -134,7 +134,22 @@ export class AiSdkPlugin extends SimplePlugin {
             : [];
         // Webpack refuses a repeated entry, and another AiSdkPlugin may have added it.
         if (entries.includes(polyfillPath)) return cfg;
-        return { ...cfg, entry: [polyfillPath, ...entries] };
+        return {
+          ...cfg,
+          entry: [polyfillPath, ...entries],
+          module: {
+            ...cfg.module,
+            rules: [
+              ...(cfg.module?.rules ?? []),
+              {
+                // The gateway dynamically imports its OIDC provider. The Workflow
+                // VM runs a single script, so include the import in that bundle.
+                test: /[\\/]@ai-sdk[\\/]gateway[\\/].*\.[cm]?js$/,
+                parser: { dynamicImportMode: 'eager' },
+              },
+            ],
+          },
+        };
       },
     };
   }

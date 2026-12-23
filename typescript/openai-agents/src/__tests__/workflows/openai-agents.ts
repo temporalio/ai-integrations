@@ -48,6 +48,7 @@ export {
   statefulMcpCancelWorkflow,
   statefulMcpGatherWorkflow,
 } from './stateful-mcp-replay';
+export * from './nexus-mcp';
 
 export interface StreamingAgentResult {
   finalOutput: string;

@@ -13,3 +13,5 @@ export { TemporalProvider, TemporalLanguageModel, TemporalEmbeddingModel, tempor
 export type { TemporalProviderOptions } from './provider';
 export { TemporalMCPClient } from './mcp';
 export type { TemporalMCPClientOptions, McpClientFactory, McpClientFactories } from './mcp';
+// NexusMCPServer is exported from '@temporalio/vercel-ai-sdk/nexus-mcp', so Workflows that do not
+// use it do not bundle the Nexus connector and the MCP libraries.

@@ -13,7 +13,9 @@ from uuid import uuid4
 import pytest
 import strands._async
 from strands import Agent, tool
-from strands.agent.conversation_manager import SlidingWindowConversationManager
+from strands.agent.conversation_manager import (
+    SlidingWindowConversationManager,  # pyright: ignore[reportDeprecated]
+)
 from strands.multiagent import Swarm
 from strands.multiagent.graph import Graph
 from strands.types.content import Messages
@@ -379,7 +381,8 @@ class StatefulModelWorkflow:
     async def run(self, mode: str) -> list[int] | str:
         kwargs: dict[str, Any] = {}
         if mode == "manager":
-            kwargs["conversation_manager"] = SlidingWindowConversationManager()
+            # Exercise the legacy option as well as the context-manager cases.
+            kwargs["conversation_manager"] = SlidingWindowConversationManager()  # pyright: ignore[reportDeprecated]
         if mode == "streaming":
             kwargs["streaming_topic"] = "events"
         if mode == "models-queue":
@@ -605,7 +608,7 @@ class CompressionWorkflow:
         agent = TemporalAgent(
             model="usage",
             start_to_close_timeout=timedelta(seconds=15),
-            conversation_manager=SlidingWindowConversationManager(
+            conversation_manager=SlidingWindowConversationManager(  # pyright: ignore[reportDeprecated]
                 proactive_compression=True
             ),
         )

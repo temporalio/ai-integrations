@@ -89,6 +89,9 @@ jobs:
         # Resolve once without changing the lock used by the test/build matrix.
         if: matrix.dist && inputs.deps == 'locked'
         run: cd "$PLUGIN_DIR" && make check-deps
+      - name: Disable the dependency cooldown
+        if: inputs.deps == 'latest'
+        run: echo 'UV_EXCLUDE_NEWER=false' >> "$GITHUB_ENV"
       - name: Sync environment
         run: |
           cd "$PLUGIN_DIR"
@@ -101,12 +104,17 @@ jobs:
         run: cd "$PLUGIN_DIR" && make lint
       - name: Test
         run: cd "$PLUGIN_DIR" && make test TEST_ARGS="-s --junit-xml=junit/test.xml"
-      - name: Build, verify, and smoke-test distributions
+      - name: Build and verify distributions
         # Only on the designated dist cell: the release pipeline publishes the ubuntu-built artifacts.
         if: matrix.dist
         uses: ./.github/actions/python-build-check
         with:
           plugin-dir: python/${{ inputs.plugin }}
+      - name: Smoke-test distributions
+        if: matrix.dist && (inputs.deps == 'latest' || inputs.version != '')
+        run: >-
+          uv run --no-project python scripts/ci/smoke.py
+          --plugin "$PLUGIN_DIR" --dist "$PLUGIN_DIR/dist"
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

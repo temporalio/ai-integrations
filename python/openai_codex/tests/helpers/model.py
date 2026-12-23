@@ -37,7 +37,6 @@ class LocalModel:
                 'model_providers.local.wire_api="responses"',
                 "model_providers.local.requires_openai_auth=false",
                 "model_context_window=100000",
-                "model_supports_reasoning=false",
                 'web_search="disabled"',
             ),
         )
