@@ -219,8 +219,9 @@ class ActivityModelInput(TypedDict, total=False):
 
     model_name: str | None
     system_instructions: str | None
-    # The Agents SDK consumes plain dicts. Trying every branch of the item union
-    # on each turn copies large tool outputs repeatedly during JSON decoding.
+    # Trying every branch of the item union repeatedly copies large tool outputs
+    # and drops fields such as provider_data. Pass the plain dicts to the model
+    # so the Agents SDK can handle those fields for the selected provider.
     input: Required[str | list[SkipValidation[TResponseInputItem]]]
     model_settings: Required[ModelSettings]
     tools: list[ToolInput]
