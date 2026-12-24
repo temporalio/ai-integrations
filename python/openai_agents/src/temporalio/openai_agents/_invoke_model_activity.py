@@ -57,6 +57,7 @@ from openai.types.responses import (
     ResponseOutputItemDoneEvent,
 )
 from openai.types.responses.tool_param import Mcp
+from pydantic import SkipValidation
 from typing_extensions import Required, TypedDict
 
 from temporalio import activity
@@ -218,7 +219,9 @@ class ActivityModelInput(TypedDict, total=False):
 
     model_name: str | None
     system_instructions: str | None
-    input: Required[str | list[TResponseInputItem]]
+    # The Agents SDK consumes plain dicts. Trying every branch of the item union
+    # on each turn copies large tool outputs repeatedly during JSON decoding.
+    input: Required[str | list[SkipValidation[TResponseInputItem]]]
     model_settings: Required[ModelSettings]
     tools: list[ToolInput]
     output_schema: AgentOutputSchemaInput | None
