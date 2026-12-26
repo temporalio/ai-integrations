@@ -45,8 +45,10 @@ _REJECTED_HTTP_OPTION_FIELDS = frozenset(
 )
 
 
-def _validate_http_options(http_options: HttpOptions | None) -> None:
-    """Raise if http_options contains non-serializable fields."""
+def _validate_http_options(
+    http_options: HttpOptions | None, *, file_request: bool = False
+) -> None:
+    """Reject non-serializable fields and per-request SDK retries."""
     if http_options is None:
         return
     bad_fields = [
@@ -58,6 +60,22 @@ def _validate_http_options(http_options: HttpOptions | None) -> None:
         raise ValueError(
             f"http_options cannot include {bad_fields}. "
             f"Configure custom HTTP clients at GoogleGenAIPlugin init instead."
+        )
+    if http_options.retry_options is not None:
+        # Older workflows scheduled file Activities with these options.
+        # Replay that command, but keep the existing model rejection unconditional.
+        if (
+            file_request
+            and temporal_workflow.in_workflow()
+            and not temporal_workflow.patched(
+                "temporalio.google_genai.reject-file-retry-options"
+            )
+        ):
+            return
+        raise GoogleGenAIError(
+            "Per-request http_options.retry_options is not supported in "
+            "Temporal workflows. Temporal owns retries; configure them with "
+            "the activity retry_policy via activity_config instead."
         )
 
 
@@ -155,13 +173,6 @@ class _TemporalApiClient(BaseApiClient):  # pyright: ignore[reportUnusedClass]
             opts = HttpOptions.model_validate(http_options)
 
         _validate_http_options(opts)
-
-        if opts.retry_options is not None:
-            raise GoogleGenAIError(
-                "Per-request http_options.retry_options is not supported in "
-                "Temporal workflows. Temporal owns retries; configure them with "
-                "the activity retry_policy via activity_config instead."
-            )
 
         # timeout is owned by Temporal — apply it to the activity config
         # rather than forwarding to the underlying HTTP client.

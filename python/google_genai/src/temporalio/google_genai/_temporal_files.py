@@ -77,7 +77,7 @@ class TemporalAsyncFiles(AsyncFiles):
                 upload_config = types.UploadFileConfig.model_validate(config)
             else:
                 upload_config = config
-            _validate_http_options(upload_config.http_options)
+            _validate_http_options(upload_config.http_options, file_request=True)
 
         if isinstance(file, io.IOBase):
             file_bytes = file.read()
@@ -142,7 +142,7 @@ class TemporalAsyncFiles(AsyncFiles):
                 download_config = types.DownloadFileConfig.model_validate(config)
             else:
                 download_config = config
-            _validate_http_options(download_config.http_options)
+            _validate_http_options(download_config.http_options, file_request=True)
 
         if isinstance(file, types.GeneratedVideo):
             file_video = file.video
@@ -213,7 +213,7 @@ class TemporalAsyncFiles(AsyncFiles):
                 register_config = types.RegisterFilesConfig.model_validate(config)
             else:
                 register_config = config
-            _validate_http_options(register_config.http_options)
+            _validate_http_options(register_config.http_options, file_request=True)
 
         return await temporal_workflow.execute_activity(
             "gemini_files_register",

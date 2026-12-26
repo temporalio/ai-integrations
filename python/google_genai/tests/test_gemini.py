@@ -2284,6 +2284,62 @@ def test_process_http_options_rejects_retry_options():
         )
 
 
+@pytest.mark.parametrize(
+    "operation", ["upload", "download", "register_files", "upload_to_file_search_store"]
+)
+async def test_file_calls_reject_retry_options_before_scheduling(
+    operation: str, monkeypatch: pytest.MonkeyPatch
+):
+    """File calls leave retries to Temporal, just like model requests."""
+    client = TemporalAsyncClient()
+    execute = AsyncMock(return_value=b"content")
+    monkeypatch.setattr(workflow, "execute_activity", execute)
+    options = types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=2))
+
+    with pytest.raises(GoogleGenAIError, match="retry_options"):
+        if operation == "upload":
+            await client.files.upload(
+                file=io.BytesIO(b"data"),
+                config=types.UploadFileConfig(http_options=options),
+            )
+        elif operation == "download":
+            await client.files.download(
+                file="files/example",
+                config={"http_options": {"retry_options": {"attempts": 2}}},
+            )
+        elif operation == "register_files":
+            await client.files.register_files(
+                auth=MagicMock(),
+                uris=["gs://bucket/example"],
+                config=types.RegisterFilesConfig(http_options=options),
+            )
+        else:
+            await client.file_search_stores.upload_to_file_search_store(
+                file_search_store_name="fileSearchStores/example",
+                file=io.BytesIO(b"data"),
+                config=types.UploadToFileSearchStoreConfig(http_options=options),
+            )
+    execute.assert_not_awaited()
+
+
+async def test_file_retry_options_replay_before_validation(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """An older history already contains the download Activity."""
+    monkeypatch.setattr(workflow, "in_workflow", lambda: True)
+    monkeypatch.setattr(workflow, "patched", lambda _: False)
+    execute = AsyncMock(return_value=b"content")
+    monkeypatch.setattr(workflow, "execute_activity", execute)
+
+    result = await TemporalAsyncClient().files.download(
+        file="files/example",
+        config={"http_options": {"retry_options": {"attempts": 2}}},
+    )
+
+    assert result == b"content"
+    execute.assert_awaited_once()
+
+
 def test_classify_api_error_retryable_vs_non_retryable():
     """Transient HTTP statuses stay retryable; client errors are non-retryable."""
     from google.genai import errors
