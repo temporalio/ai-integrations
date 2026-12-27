@@ -1,6 +1,7 @@
 package io.temporal.springai.activity;
 
 import io.temporal.springai.model.VectorStoreTypes;
+import io.temporal.springai.util.ActivityHeartbeats;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,12 +30,12 @@ public class VectorStoreActivityImpl implements VectorStoreActivity {
   public void addDocuments(VectorStoreTypes.AddDocumentsInput input) {
     List<Document> documents =
         input.documents().stream().map(this::toSpringDocument).collect(Collectors.toList());
-    vectorStore.add(documents);
+    ActivityHeartbeats.run(() -> vectorStore.add(documents));
   }
 
   @Override
   public void deleteByIds(VectorStoreTypes.DeleteByIdsInput input) {
-    vectorStore.delete(input.ids());
+    ActivityHeartbeats.run(() -> vectorStore.delete(input.ids()));
   }
 
   @Override
@@ -50,7 +51,8 @@ public class VectorStoreActivityImpl implements VectorStoreActivity {
       requestBuilder.filterExpression(filterParser.parse(input.filterExpression()));
     }
 
-    List<Document> results = vectorStore.similaritySearch(requestBuilder.build());
+    SearchRequest request = requestBuilder.build();
+    List<Document> results = ActivityHeartbeats.run(() -> vectorStore.similaritySearch(request));
 
     List<VectorStoreTypes.SearchResult> searchResults =
         results.stream()

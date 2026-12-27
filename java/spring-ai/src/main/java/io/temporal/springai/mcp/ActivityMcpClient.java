@@ -46,6 +46,15 @@ public class ActivityMcpClient {
   /** Default timeout for MCP activity calls (30 seconds). */
   public static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(30);
 
+  /**
+   * Default heartbeat timeout for MCP activity calls (10 seconds). The activity heartbeats on a
+   * timer at half this timeout while the call runs, so a lost worker is noticed after 10 seconds
+   * instead of at the start-to-close timeout, and a cancel reaches the activity. Set {@link
+   * Duration#ZERO} with {@link ActivityOptions.Builder#setHeartbeatTimeout(Duration)} to turn
+   * heartbeats off.
+   */
+  public static final Duration DEFAULT_HEARTBEAT_TIMEOUT = Duration.ofSeconds(10);
+
   /** Default maximum retry attempts for MCP activity calls. */
   public static final int DEFAULT_MAX_ATTEMPTS = 3;
 
@@ -74,7 +83,8 @@ public class ActivityMcpClient {
 
   /**
    * Creates an ActivityMcpClient with the plugin's default {@link ActivityOptions} (30-second
-   * start-to-close timeout, 3 attempts, {@link IllegalArgumentException} marked non-retryable).
+   * start-to-close timeout, 10-second heartbeat timeout, 3 attempts, {@link
+   * IllegalArgumentException} marked non-retryable).
    *
    * <p><strong>Must be called from workflow code.</strong>
    *
@@ -117,6 +127,7 @@ public class ActivityMcpClient {
   private static ActivityOptions defaultActivityOptions(Duration timeout, int maxAttempts) {
     return ActivityOptions.newBuilder()
         .setStartToCloseTimeout(timeout)
+        .setHeartbeatTimeout(DEFAULT_HEARTBEAT_TIMEOUT)
         .setRetryOptions(
             RetryOptions.newBuilder()
                 .setMaximumAttempts(maxAttempts)
