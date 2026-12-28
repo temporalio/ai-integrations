@@ -1256,7 +1256,9 @@ it:
   task before the workflow ends.
 - The workflow is reset to a point before Temporal records the ID. Cancel the workflow before
   resetting it.
-- A Worker crash or a cancel interrupts the submission before Temporal records the ID.
+- A Worker crash/shutdown or a cancel interrupts the submission before Temporal records the ID. Set
+  the Worker's `graceful_shutdown_timeout` to a few seconds so the ID is recorded before the Worker
+  shuts down.
 
 ### Failed Responses
 
