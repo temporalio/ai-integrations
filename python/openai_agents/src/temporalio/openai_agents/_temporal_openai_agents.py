@@ -589,6 +589,9 @@ class OpenAIAgentsPlugin(SimplePlugin):
             new_activities = [
                 model_activity.invoke_model_activity,
                 model_activity.invoke_model_activity_streaming,
+                model_activity.submit_background_response,
+                model_activity.retrieve_background_response,
+                model_activity.cancel_background_response,
             ]
 
             if mcp_activities:

@@ -28,6 +28,7 @@ from tests.test_openai import (
     RunModelProviderWorkflow,
     ToolsWorkflow,
 )
+from tests.test_openai_background import BackgroundAgentWorkflow
 
 # Replay is promised only within a major (see AGENTS.md), so only the histories
 # in the current major's folder replay.
@@ -38,6 +39,12 @@ HISTORIES = Path(__file__).with_name("histories") / f"{REPLAY_MAJOR}.x"
 @pytest.mark.parametrize(
     "file_name",
     [
+        # Recorded before the background-responses patch: one model activity returned
+        # the unfinished response. Without the patch, the run fails replay.
+        "background-model-call-workflow-history.json",
+        # The same call recorded with the patch: its first response failed, so a
+        # timer waits before the second submission.
+        "background-model-call-submitted-again-marker-workflow-history.json",
         # The run gets its own agent back, so it starts a timer.
         "caller-agent-workflow-history.json",
         # The final output didn't match output_type, so the run failed the Workflow
@@ -75,6 +82,7 @@ async def test_replay(file_name: str) -> None:
         )
         await Replayer(
             workflows=[
+                BackgroundAgentWorkflow,
                 ResearchWorkflow,
                 ToolsWorkflow,
                 CustomerServiceWorkflow,
