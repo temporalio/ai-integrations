@@ -171,6 +171,7 @@ class DeepAgentsPlugin(SimplePlugin):
         super().__init__(
             "langchain.DeepAgentsPlugin",
             activities=list(self._builtin_activities),
+            interceptors=[_sync_calls.WorkflowLoopInterceptor()],
             data_converter=self._configure_data_converter,
             workflow_runner=self._make_workflow_runner(),
             workflow_failure_exception_types=_workflow_failure_exception_types,
