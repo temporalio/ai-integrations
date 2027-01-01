@@ -99,11 +99,26 @@ export async function callToolWithMeta(
 // codes stay retryable.
 const NON_RETRYABLE_PROTOCOL_ERROR_CODES = new Set([-32700, -32600, -32601, -32602]);
 
+// Cross-realm brand registry stamped by MCP SDK v2 on ProtocolError subclasses.
+const MCP_ERROR_BRANDS = Symbol.for('mcp.sdk.errorBrands');
+
+// MCP SDK v2 normalizes a `-32002` (or `-32602`) resource-not-found response with `data.uri`
+// into a `ResourceNotFoundError` whose `.name` is `'ProtocolError'` and `.code` is `-32602`.
+function isResourceNotFoundError(err: Error): boolean {
+  const brands = (err as { [MCP_ERROR_BRANDS]?: unknown })[MCP_ERROR_BRANDS];
+  if (brands instanceof Set && brands.has('mcp.ResourceNotFoundError')) {
+    return true;
+  }
+  return err.name === 'ResourceNotFoundError' || err.constructor?.name === 'ResourceNotFoundError';
+}
+
 // The MCP SDK raises `McpError` (v1) or `ProtocolError` (v2) for a JSON-RPC error response.
 function protocolErrorOf(err: unknown): { code: number; message: string } | undefined {
   for (let current = err, depth = 0; current instanceof Error && depth < 8; current = current.cause, depth++) {
     // An ApplicationFailure is already classified by whoever threw it.
     if (current instanceof ApplicationFailure) return undefined;
+    // Keep SDK-normalized resource misses retryable even though MCP SDK v2 maps them to -32602.
+    if (isResourceNotFoundError(current)) return undefined;
     const { name, code } = current as Error & { code?: unknown };
     if ((name === 'ProtocolError' || name === 'McpError') && typeof code === 'number') {
       return current as Error & { code: number };

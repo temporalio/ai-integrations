@@ -268,3 +268,42 @@ test('stateless MCP activities keep an ApplicationFailure thrown by the server',
     }
   }
 });
+
+test('stateless MCP activities keep SDK-normalized ResourceNotFoundError retryable', async (t) => {
+  for (const code of [-32002, -32602]) {
+    const script = `process.stdin.on('data', (chunk) => {
+      for (const line of String(chunk).split('\\n').filter(Boolean)) {
+        const msg = JSON.parse(line);
+        if (msg.id === undefined) continue;
+        if (msg.method === 'initialize') {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: msg.params?.protocolVersion ?? '2025-11-25',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'test', version: '1.0.0' },
+            },
+          }) + '\\n');
+          continue;
+        }
+        const error = { code: ${code}, message: 'Resource not found', data: { uri: 'file:///missing' } };
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error }) + '\\n');
+      }
+    });`;
+    const activities = new StatelessMCPServerProvider(
+      'files',
+      () => new MCPServerStdio({ command: process.execPath, args: ['-e', script] })
+    )._getActivities();
+    for (const name of ['files-stateless-list-tools', 'files-stateless-call-tool']) {
+      const err = await t.throwsAsync(activities[name]!({ toolName: 'read', args: {} }));
+      t.false(err instanceof ApplicationFailure);
+      t.is((err as Error & { code?: number }).code, -32602);
+      t.is((err as Error & { uri?: string }).uri, 'file:///missing');
+      const wrapped = new Error('call failed', { cause: err });
+      const wrappedActivities = new StatelessMCPServerProvider('files', () => failingServer(wrapped))._getActivities();
+      const wrappedErr = await t.throwsAsync(wrappedActivities[name]!({ toolName: 'read', args: {} }));
+      t.is(wrappedErr, wrapped);
+    }
+  }
+});
