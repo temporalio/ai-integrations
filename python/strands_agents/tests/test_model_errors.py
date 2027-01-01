@@ -13,6 +13,7 @@ on a 400, and an ``x-should-retry`` header decides before the status, as in
 
 The plugin's default ``BedrockModel`` runs with botocore's ``Stubber``, so the
 real Bedrock error handling runs without AWS credentials or network access.
+Strands' ``LlamaCppModel`` runs on an httpx ``MockTransport`` for the same reason.
 """
 
 from __future__ import annotations
@@ -46,6 +47,7 @@ with workflow.unsafe.imports_passed_through():
     from botocore.exceptions import ClientError, EventStreamError
     from botocore.stub import Stubber
     from strands.models import BedrockModel, Model
+    from strands.models.llamacpp import LlamaCppModel
 
 
 @pytest.fixture(autouse=True)
@@ -266,6 +268,42 @@ async def test_should_retry_header_overrides_status(
     failure = _recorded(exc)
     assert failure.application_failure_info.type == "APIStatusError", failure
     assert failure.application_failure_info.non_retryable == non_retryable, failure
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "non_retryable"),
+    [
+        (401, {}, True),
+        (404, {}, True),
+        (429, {}, False),
+        (500, {}, False),
+        (401, {"x-should-retry": "true"}, False),
+        (429, {"x-should-retry": "false"}, True),
+    ],
+    ids=["401", "404", "429", "500", "true_on_401", "false_on_429"],
+)
+async def test_llamacpp_response_status_is_classified(
+    status: int, headers: dict[str, str], non_retryable: bool
+) -> None:
+    """LlamaCppModel re-raises httpx's error, whose status is only on its response."""
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, headers=headers, json={"error": {}})
+
+    model = LlamaCppModel()
+    model.client = httpx.AsyncClient(
+        base_url=model.base_url, transport=httpx.MockTransport(respond)
+    )
+    async with model.client:
+        exc = await _run(model)
+    assert len(requests) == 1
+    failure = _recorded(exc)
+    assert failure.application_failure_info.type == "HTTPStatusError", failure
+    assert failure.application_failure_info.non_retryable == non_retryable, failure
+    assert isinstance(exc, ApplicationError)
+    assert isinstance(exc.__cause__, httpx.HTTPStatusError)
 
 
 async def test_genai_code_is_classified(monkeypatch: pytest.MonkeyPatch) -> None:

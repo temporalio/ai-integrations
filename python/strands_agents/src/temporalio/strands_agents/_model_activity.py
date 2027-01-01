@@ -316,7 +316,12 @@ def _http_status(err: Exception) -> object:
     genai_errors = sys.modules.get("google.genai.errors")
     if genai_errors is not None and isinstance(err, genai_errors.APIError):
         return getattr(err, "code", None)
-    return getattr(err, "status_code", None)
+    status = getattr(err, "status_code", None)
+    if isinstance(status, int):
+        return status
+    # Strands' LlamaCppModel re-raises httpx's HTTPStatusError, which carries the
+    # status only on its response.
+    return getattr(getattr(err, "response", None), "status_code", None)
 
 
 @contextmanager
@@ -327,8 +332,9 @@ def _classify_model_errors() -> Generator[None, None, None]:
     window overflow, and re-raise other provider errors unchanged: botocore's
     ``ClientError`` from ``BedrockModel``, with the status in its response
     metadata, google-genai's ``APIError`` from ``GeminiModel``, with the status in
-    ``code``, and the ``status_code`` errors of the OpenAI, Anthropic and other
-    SDKs. A permanent status is non-retryable, so the Workflow fails instead of
+    ``code``, httpx's ``HTTPStatusError`` from ``LlamaCppModel``, with the status
+    on its response, and the ``status_code`` errors of the OpenAI, Anthropic and
+    other SDKs. A permanent status is non-retryable, so the Workflow fails instead of
     re-sending a request that cannot succeed. An ``x-should-retry`` response
     header of ``true`` or ``false``, which the OpenAI and Anthropic SDKs follow,
     decides before the status, and a botocore error code that botocore itself
