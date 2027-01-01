@@ -361,7 +361,8 @@ export function callToolActivityName(server: string): string {
 }
 
 // JSON-RPC codes that make a cached connection unsafe to reuse. Every other
-// McpError is an error response, proof that the transport still works. -32001
+// McpError is an error response, proof that the transport still works, except
+// that -32603 from a tool call can be either (see `answersPing`). -32001
 // (request timeout) is retired because the peer may be stuck, and -32022
 // (unsupported protocol version) invalidates the protocol this connection
 // negotiated. Same set as the Python MCP connection pool.
@@ -374,6 +375,28 @@ function connectionUnusable(err: unknown): boolean {
   // name stays `McpError` on subclasses such as URL elicitation.
   if (error.name !== 'McpError' || typeof error.code !== 'number') return true;
   return UNUSABLE_CONNECTION_ERROR_CODES.has(error.code);
+}
+
+const INTERNAL_ERROR_CODE = -32603;
+const PING_TIMEOUT_MS = 5_000;
+
+// With `tasksConfig`, Strands calls tools through the MCP SDK's `requestStream`,
+// which turns a transport failure, such as the HTTP 404 for an expired session,
+// into the McpError(-32603) a server sends for an internal error. A ping isn't
+// wrapped, so it tells them apart: any response, even an error, proves the
+// connection works.
+async function answersPing(client: McpClient): Promise<boolean> {
+  try {
+    await client.client.ping({ timeout: PING_TIMEOUT_MS });
+    return true;
+  } catch (err) {
+    return !connectionUnusable(err);
+  }
+}
+
+async function toolCallConnectionUnusable(client: McpClient, err: unknown): Promise<boolean> {
+  if (connectionUnusable(err)) return true;
+  return (err as { code: number }).code === INTERNAL_ERROR_CODE && !(await answersPing(client));
 }
 
 /**
@@ -633,13 +656,14 @@ export function buildCallToolActivity(
     // reads `tool.name` to build the request. A minimal `{ name }` matches the
     // by-name dispatch the Python SDK does via `session.call_tool`.
     const tool = { name: input.toolName } as unknown as Parameters<McpClient['callTool']>[0];
+    let client: McpClient | undefined;
     try {
-      const client = await record.client;
+      client = await record.client;
       return await client.callTool(tool, input.args);
     } catch (err) {
       // Same rule as listTools: an error response leaves the connection in
       // place, and only a failure that makes the transport unusable retires it.
-      if (connectionUnusable(err)) connections.retire(server, record);
+      if (client === undefined || (await toolCallConnectionUnusable(client, err))) connections.retire(server, record);
       throw err;
     } finally {
       // Closes the connection if it was retired and this was the last in-flight
