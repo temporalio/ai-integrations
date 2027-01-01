@@ -25,16 +25,20 @@ class McpClientActivityImplTest {
   private static final McpSchema.CallToolRequest REQUEST =
       new McpSchema.CallToolRequest("tool", java.util.Map.of());
 
-  static Stream<Integer> nonRetryableCodes() {
+  static Stream<Integer> listToolsNonRetryableCodes() {
     return Stream.of(
         McpSchema.ErrorCodes.PARSE_ERROR,
         McpSchema.ErrorCodes.INVALID_REQUEST,
-        McpSchema.ErrorCodes.METHOD_NOT_FOUND,
-        McpSchema.ErrorCodes.INVALID_PARAMS);
+        McpSchema.ErrorCodes.METHOD_NOT_FOUND);
+  }
+
+  static Stream<Integer> callToolNonRetryableCodes() {
+    return Stream.concat(
+        listToolsNonRetryableCodes(), Stream.of(McpSchema.ErrorCodes.INVALID_PARAMS));
   }
 
   @ParameterizedTest
-  @MethodSource("nonRetryableCodes")
+  @MethodSource("callToolNonRetryableCodes")
   void callToolProtocolErrorIsNonRetryable(int code) {
     McpSyncClient client = client("srv");
     McpError error = protocolError(code);
@@ -51,7 +55,7 @@ class McpClientActivityImplTest {
   }
 
   @ParameterizedTest
-  @MethodSource("nonRetryableCodes")
+  @MethodSource("listToolsNonRetryableCodes")
   void listToolsProtocolErrorIsNonRetryable(int code) {
     McpSyncClient client = client("srv");
     McpError error = protocolError(code);
@@ -62,6 +66,19 @@ class McpClientActivityImplTest {
             ApplicationFailure.class, () -> new McpClientActivityImpl(List.of(client)).listTools());
 
     assertConvertedFailure(error, failure);
+  }
+
+  @Test
+  void listToolsInvalidParamsStaysRetryable() {
+    // The code a server returns for a pagination cursor that expired between two pages.
+    McpSyncClient client = client("srv");
+    McpError error = protocolError(McpSchema.ErrorCodes.INVALID_PARAMS);
+    when(client.listTools()).thenThrow(error);
+
+    McpError thrown =
+        assertThrows(McpError.class, () -> new McpClientActivityImpl(List.of(client)).listTools());
+
+    assertSame(error, thrown);
   }
 
   @Test
