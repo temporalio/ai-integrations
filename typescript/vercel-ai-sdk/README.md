@@ -51,7 +51,11 @@ attempt of an in-flight Activity also runs this check.
 An MCP Activity fails without retries when the server answers with a JSON-RPC
 parse error, invalid request, method not found or invalid params error, also on
 `initialize`. The failure type is `MCPProtocolError`, `details` holds the error
-code, and the error `data` of the server is not recorded. Such errors were
+code, and the error `data` of the server is not recorded. A lost session stays
+retryable, because a retry opens a new one: an invalid request error that came
+with HTTP 404, or with the message `Session not found` or `Session terminated`
+and no `data`. Versions of `@ai-sdk/mcp` that do not report the HTTP status of
+a JSON-RPC error are covered by the message only. The other errors were
 retried before, with type `MCPClientError`. This is a breaking change for retry
 policies and Workflow code that match on that type: update them before upgrading.
 An Activity of an in-flight execution that is retrying one of these errors stops
