@@ -5,6 +5,7 @@ import { msOptionalToNumber } from '@temporalio/common/lib/time';
 import type { Context as ActivityContext } from '@temporalio/activity';
 import type { ActivityInboundCallsInterceptor, BundleOptions, Worker, WorkerOptions } from '@temporalio/worker';
 import { SimplePlugin } from '@temporalio/plugin';
+import { classifyProviderError } from './provider-errors';
 import { rewriteError } from './strands-errors';
 import { ModelActivity } from './model-activity';
 import type {
@@ -80,10 +81,18 @@ export interface StrandsPluginOptions {
 /** The plugin's model activities, whose context overflows the agent recovers from. */
 const MODEL_ACTIVITIES = new Set(['invokeModel', 'invokeModelStreaming']);
 
+/** Every activity that calls a model, so its errors can be the provider's. */
+const PROVIDER_ACTIVITIES = new Set([
+  ...MODEL_ACTIVITIES,
+  INVOKE_STATEFUL_MODEL_ACTIVITY,
+  INVOKE_STATEFUL_MODEL_STREAMING_ACTIVITY,
+]);
+
 /**
- * Rethrows Strands' interrupt and terminal errors from activities as typed, non-retryable
- * failures. The worker turns any other error an activity throws into a retryable
- * `ApplicationFailure` before a failure converter sees it, so this cannot be left to one.
+ * Rethrows Strands' interrupt and terminal errors from activities, and permanent provider errors
+ * from the model activities, as typed, non-retryable failures. The worker turns any other error an
+ * activity throws into a retryable `ApplicationFailure` before a failure converter sees it, so this
+ * cannot be left to one.
  */
 function strandsActivityInbound(ctx: ActivityContext): ActivityInboundCallsInterceptor {
   return {
@@ -91,7 +100,9 @@ function strandsActivityInbound(ctx: ActivityContext): ActivityInboundCallsInter
       try {
         return await next(input);
       } catch (err) {
-        throw rewriteError(err, { benignOverflow: MODEL_ACTIVITIES.has(ctx.info.activityType) });
+        const { activityType } = ctx.info;
+        const rewritten = rewriteError(err, { benignOverflow: MODEL_ACTIVITIES.has(activityType) });
+        throw PROVIDER_ACTIVITIES.has(activityType) ? classifyProviderError(rewritten) : rewritten;
       }
     },
   };
