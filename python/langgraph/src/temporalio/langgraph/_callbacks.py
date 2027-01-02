@@ -65,7 +65,20 @@ class _TopicHandler(BaseCallbackHandler):
         run_id: UUID,
         **kwargs: Any,
     ) -> None:
-        name = str(kwargs.get("name") or (serialized or {}).get("name") or "model")
+        self._model_start(serialized, run_id, kwargs.get("name"))
+
+    def on_llm_start(
+        self,
+        serialized: dict[str, Any],
+        prompts: list[str],
+        *,
+        run_id: UUID,
+        **kwargs: Any,
+    ) -> None:
+        self._model_start(serialized, run_id, kwargs.get("name"))
+
+    def _model_start(self, serialized: dict[str, Any], run_id: UUID, name: Any) -> None:
+        name = str(name or (serialized or {}).get("name") or "model")
         self._names[run_id] = name
         self._publish("model_start", name)
 
@@ -77,7 +90,13 @@ class _TopicHandler(BaseCallbackHandler):
         run_id: UUID,
         **kwargs: Any,
     ) -> None:
-        text = chunk.message.text if isinstance(chunk, ChatGenerationChunk) else ""
+        text: str
+        if isinstance(chunk, ChatGenerationChunk):
+            text = chunk.message.text
+        elif isinstance(chunk, GenerationChunk):
+            text = chunk.text
+        else:
+            text = ""
         if text and (name := self._names.get(run_id)) is not None:
             self._publish("token", name, text=text)
 
