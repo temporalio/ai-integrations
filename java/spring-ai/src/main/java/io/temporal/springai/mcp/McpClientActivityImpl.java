@@ -3,6 +3,7 @@ package io.temporal.springai.mcp;
 import io.modelcontextprotocol.client.McpSyncClient;
 import io.modelcontextprotocol.spec.McpSchema;
 import io.temporal.failure.ApplicationFailure;
+import io.temporal.springai.util.ActivityHeartbeats;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -63,12 +64,14 @@ public class McpClientActivityImpl implements McpClientActivity {
           .setNonRetryable(true)
           .build();
     }
-    return client.callTool(request);
+    return ActivityHeartbeats.run(() -> client.callTool(request));
   }
 
   @Override
   public Map<String, McpSchema.ListToolsResult> listTools() {
-    return mcpClients.entrySet().stream()
-        .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().listTools()));
+    return ActivityHeartbeats.run(
+        () ->
+            mcpClients.entrySet().stream()
+                .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().listTools())));
   }
 }

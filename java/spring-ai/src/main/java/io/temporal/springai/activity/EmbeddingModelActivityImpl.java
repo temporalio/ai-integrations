@@ -1,6 +1,7 @@
 package io.temporal.springai.activity;
 
 import io.temporal.springai.model.EmbeddingModelTypes;
+import io.temporal.springai.util.ActivityHeartbeats;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -24,12 +25,18 @@ public class EmbeddingModelActivityImpl implements EmbeddingModelActivity {
 
   @Override
   public EmbeddingModelTypes.EmbedOutput embed(EmbeddingModelTypes.EmbedTextInput input) {
-    float[] embedding = embeddingModel.embed(input.text());
+    float[] embedding = ActivityHeartbeats.run(() -> embeddingModel.embed(input.text()));
     return new EmbeddingModelTypes.EmbedOutput(embedding);
   }
 
   @Override
   public EmbeddingModelTypes.EmbedBatchOutput embedBatch(
+      EmbeddingModelTypes.EmbedBatchInput input) {
+    // dimensions() can call the model too, so it runs under the same heartbeats.
+    return ActivityHeartbeats.run(() -> embedBatchNow(input));
+  }
+
+  private EmbeddingModelTypes.EmbedBatchOutput embedBatchNow(
       EmbeddingModelTypes.EmbedBatchInput input) {
     EmbeddingResponse response = embeddingModel.embedForResponse(input.texts());
 
@@ -59,6 +66,7 @@ public class EmbeddingModelActivityImpl implements EmbeddingModelActivity {
 
   @Override
   public EmbeddingModelTypes.DimensionsOutput dimensions() {
-    return new EmbeddingModelTypes.DimensionsOutput(embeddingModel.dimensions());
+    return new EmbeddingModelTypes.DimensionsOutput(
+        ActivityHeartbeats.run(() -> embeddingModel.dimensions()));
   }
 }

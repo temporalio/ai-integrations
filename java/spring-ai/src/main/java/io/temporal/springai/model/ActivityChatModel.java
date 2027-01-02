@@ -78,6 +78,15 @@ public class ActivityChatModel implements ChatModel {
   /** Default timeout for chat model activity calls (2 minutes). */
   public static final Duration DEFAULT_TIMEOUT = Duration.ofMinutes(2);
 
+  /**
+   * Default heartbeat timeout for chat model activity calls (10 seconds). The activity heartbeats
+   * on a timer at half this timeout while the call runs, so a lost worker is noticed after 10
+   * seconds instead of at the start-to-close timeout, and a cancel reaches the activity. Set {@link
+   * Duration#ZERO} with {@link ActivityOptions.Builder#setHeartbeatTimeout(Duration)} to turn
+   * heartbeats off.
+   */
+  public static final Duration DEFAULT_HEARTBEAT_TIMEOUT = Duration.ofSeconds(10);
+
   /** Default maximum retry attempts for chat model activity calls. */
   public static final int DEFAULT_MAX_ATTEMPTS = 3;
 
@@ -119,8 +128,8 @@ public class ActivityChatModel implements ChatModel {
    * <ol>
    *   <li>An entry registered on {@link SpringAiPlugin} under {@link
    *       ChatModelTypes#DEFAULT_MODEL_NAME} in the per-model {@code ActivityOptions} map, if any.
-   *   <li>The plugin's default {@link ActivityOptions} (2-minute start-to-close, 3 attempts,
-   *       clearly permanent AI errors marked non-retryable).
+   *   <li>The plugin's default {@link ActivityOptions} (2-minute start-to-close, 10-second
+   *       heartbeat, 3 attempts, clearly permanent AI errors marked non-retryable).
    * </ol>
    *
    * <p>Callers who want to set explicit options should use {@link #forDefault(ActivityOptions)} —
@@ -162,8 +171,8 @@ public class ActivityChatModel implements ChatModel {
    *       {@code ActivityOptions} map, if any.
    *   <li>An entry registered under {@link ChatModelTypes#DEFAULT_MODEL_NAME} in the per-model map,
    *       which acts as a user-declared catch-all for models without a specific entry.
-   *   <li>The plugin's default {@link ActivityOptions} (2-minute start-to-close, 3 attempts,
-   *       clearly permanent AI errors marked non-retryable).
+   *   <li>The plugin's default {@link ActivityOptions} (2-minute start-to-close, 10-second
+   *       heartbeat, 3 attempts, clearly permanent AI errors marked non-retryable).
    * </ol>
    *
    * <p>Callers who want to set explicit options should use {@link #forModel(String,
@@ -219,6 +228,7 @@ public class ActivityChatModel implements ChatModel {
   private static ActivityOptions defaultActivityOptions(Duration timeout, int maxAttempts) {
     return ActivityOptions.newBuilder()
         .setStartToCloseTimeout(timeout)
+        .setHeartbeatTimeout(DEFAULT_HEARTBEAT_TIMEOUT)
         .setRetryOptions(
             RetryOptions.newBuilder()
                 .setMaximumAttempts(maxAttempts)

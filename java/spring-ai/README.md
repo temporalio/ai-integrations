@@ -127,6 +127,44 @@ spring.ai.openai.chat.max-retries=0
 Set these options when constructing the provider client. Use a separate client
 for calls outside Temporal that need SDK retries.
 
+## Heartbeats and cancellation
+
+The chat, embedding, vector store and MCP Activities heartbeat on a timer while
+their call runs, when the Activity has a heartbeat timeout. The first heartbeat
+goes out half the timeout into the call, and the next ones every half timeout
+after that, so a call shorter than half the timeout sends none.
+
+`ActivityChatModel.defaultActivityOptions()` and
+`ActivityMcpClient.defaultActivityOptions()` set a 10-second heartbeat timeout,
+so a lost Worker is noticed after 10 seconds instead of at the start-to-close
+timeout. Options you build on top of them keep it. Options you pass to
+`forDefault(ActivityOptions)`, `forModel(String, ActivityOptions)` or
+`ActivityMcpClient.create(ActivityOptions)` are used as they are, so set a
+heartbeat timeout there yourself. Embedding and vector store Activities use the
+options of the stub you create, with no default. Set `Duration.ZERO` to turn
+heartbeats off:
+
+```java
+ActivityChatModel.forDefault(
+    ActivityOptions.newBuilder(ActivityChatModel.defaultActivityOptions())
+        .setHeartbeatTimeout(Duration.ZERO)
+        .build());
+```
+
+The first heartbeat must reach the server within the timeout, so the Worker's
+startup work for the attempt (interceptors and payload decoding) and the
+heartbeat's encoding must fit in the other half: under 5 seconds with the
+default. A slower setup, such as a payload codec that calls a remote key
+service, needs a heartbeat timeout of more than twice that time, or `Duration.ZERO`.
+In Temporal Cloud, a call that runs past 5 seconds now sends heartbeats.
+
+Spring AI's blocking `ChatModel`, `EmbeddingModel`, `VectorStore` and
+`McpSyncClient` calls take no cancellation handle, so a cancel can't stop a call
+that is running. The call keeps running on the Activity thread; when it returns,
+the Activity fails as cancelled instead of returning the result. Without a
+heartbeat timeout, a cancel doesn't reach the Activity, and the call's result is
+returned.
+
 ## Development
 
 ```bash
