@@ -2,9 +2,11 @@ import { McpClient, ToolValidationError } from '@strands-agents/sdk';
 import type { JSONSchema, JSONValue } from '@strands-agents/sdk';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { ApplicationFailure } from '@temporalio/common';
+import { isAbortError } from '@temporalio/common/lib/type-helpers';
 import * as workflow from '@temporalio/workflow';
 import type { ActivityOptions } from '@temporalio/workflow';
 import { activityInfo, Context as ActivityContext } from '@temporalio/activity';
+import { autoHeartbeat } from './heartbeat';
 import type { TemporalMCPTool } from './temporal-mcp-tool';
 
 /** Tool descriptor returned by the per-server `{server}-listTools` activity. */
@@ -18,6 +20,12 @@ export interface McpToolInfo {
 export interface CallToolInput {
   toolName: string;
   args: JSONValue;
+  factoryArgument?: JSONValue;
+}
+
+interface ListToolsInput {
+  server: string;
+  factoryArgument?: JSONValue;
 }
 
 const STUB_TRANSPORT: Transport = {
@@ -56,6 +64,8 @@ const STUB_TRANSPORT: Transport = {
  */
 export interface TemporalMCPClientOptions {
   server: string;
+  /** JSON data passed to the worker's factory and recorded in history. Use a non-secret reference. */
+  factoryArgument?: JSONValue;
   activityOptions?: ActivityOptions;
   cacheTools?: boolean;
   /** Prefix for the agent's tool names, applied as `{prefix}_{name}`. */
@@ -95,9 +105,9 @@ export interface ToolRegistryView {
  *
  * The transport factory and tool discovery live worker-side via
  * `StrandsPlugin({ mcpClients: { server: () => new McpClient(...) } })`.
- * This handle carries the server name (which selects the registered
- * factory), the tool `prefix` and `toolFilters`, and the per-call activity
- * options.
+ * This handle carries the server name (which selects the registered factory),
+ * its optional `factoryArgument`, the tool `prefix` and `toolFilters`, and
+ * the per-call activity options.
  *
  * Extends {@link McpClient} so it can be passed directly in an
  * {@link AgentConfig.tools | Agent.tools} array (Strands' `flattenTools`
@@ -108,6 +118,7 @@ export interface ToolRegistryView {
  */
 export class TemporalMCPClient extends McpClient {
   private readonly server: string;
+  private readonly factoryArgument: JSONValue | undefined;
   private readonly activityOptions: ActivityOptions;
   private readonly prefix: string | undefined;
   private readonly toolFilters: McpToolFilters | undefined;
@@ -123,6 +134,7 @@ export class TemporalMCPClient extends McpClient {
   constructor(options: TemporalMCPClientOptions) {
     super({ transport: STUB_TRANSPORT });
     this.server = options.server;
+    this.factoryArgument = copyFactoryArgument(this.server, options.factoryArgument);
     this.activityOptions = options.activityOptions ?? {};
     this.cacheTools = options.cacheTools ?? false;
     this.prefix = options.prefix;
@@ -147,14 +159,17 @@ export class TemporalMCPClient extends McpClient {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { TemporalMCPTool } = require('./temporal-mcp-tool') as typeof import('./temporal-mcp-tool');
     const activities = workflow.proxyActivities<{
-      [key: string]: (args: { server: string }) => Promise<McpToolInfo[]>;
+      [key: string]: (args: ListToolsInput) => Promise<McpToolInfo[]>;
     }>({
       startToCloseTimeout: '10 minutes',
       ...this.activityOptions,
     });
-    const infos = await activities[listToolsActivityName(this.server)]!({ server: this.server });
+    const infos = await activities[listToolsActivityName(this.server, this.factoryArgument !== undefined)]!({
+      server: this.server,
+      ...(this.factoryArgument === undefined ? {} : { factoryArgument: this.factoryArgument }),
+    });
     const tools = infos
-      .map((info) => new TemporalMCPTool(this.server, info, this.activityOptions, this.prefix))
+      .map((info) => new TemporalMCPTool(this.server, info, this.activityOptions, this.prefix, this.factoryArgument))
       .filter((tool) => included(tool, this.toolFilters));
     for (const tool of tools) this.listed.add(tool);
     return tools as never[];
@@ -352,12 +367,81 @@ function duplicateToolName(name: string, other: string, source: string): ToolVal
   return new ToolValidationError(`${refused} ${source}`);
 }
 
-export function listToolsActivityName(server: string): string {
-  return `${server}-listTools`;
+// Workers that only register the original names must never run an argument-bearing call.
+export function listToolsActivityName(server: string, withFactoryArgument: boolean): string {
+  return withFactoryArgument ? `${server}-listToolsWithFactoryArgument` : `${server}-listTools`;
 }
 
-export function callToolActivityName(server: string): string {
-  return `${server}-callTool`;
+export function callToolActivityName(server: string, withFactoryArgument: boolean): string {
+  return withFactoryArgument ? `${server}-callToolWithFactoryArgument` : `${server}-callTool`;
+}
+
+/** A worker-side MCP client factory. Its argument comes from a Workflow payload. */
+export type McpClientFactory = (factoryArgument: unknown) => McpClient;
+
+export type McpClientRegistration =
+  | { withFactoryArgument: false; factory: () => McpClient }
+  | { withFactoryArgument: true; factory: McpClientFactory };
+
+/** Validates and snapshots the argument before it can be changed or encoded as a payload. */
+export function copyFactoryArgument(server: string, argument: JSONValue | undefined): JSONValue | undefined {
+  if (argument === undefined) return undefined;
+  const invalid = ApplicationFailure.nonRetryable(
+    `factoryArgument for MCP server '${server}' must be JSON data.`,
+    'MCPClientFactoryArgumentError'
+  );
+  const parents = new Set<object>();
+
+  function copy(value: unknown): JSONValue {
+    if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+    if (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0)) return value;
+    if (typeof value !== 'object' || parents.has(value)) throw invalid;
+
+    // Read own data properties so accessors and toJSON cannot change the value being validated.
+    const copyProperty = (key: string): JSONValue => {
+      const property = Object.getOwnPropertyDescriptor(value, key);
+      if (property === undefined || !('value' in property)) throw invalid;
+      return copy(property.value);
+    };
+
+    parents.add(value);
+    try {
+      const prototype: unknown = Object.getPrototypeOf(value);
+      const ownKeyCount = Reflect.ownKeys(value).length;
+      if (Array.isArray(value)) {
+        // Only the dense indices and the built-in length property can be represented in JSON.
+        if (prototype !== Array.prototype || ownKeyCount !== value.length + 1) throw invalid;
+        return Array.from({ length: value.length }, (_, index) => copyProperty(String(index)));
+      }
+      const keys = Object.keys(value);
+      if ((prototype !== Object.prototype && prototype !== null) || ownKeyCount !== keys.length) throw invalid;
+      return Object.fromEntries(keys.map((key) => [key, copyProperty(key)]));
+    } finally {
+      parents.delete(value);
+    }
+  }
+
+  try {
+    return copy(argument);
+  } catch {
+    throw invalid;
+  }
+}
+
+function connectionParameters(
+  server: string,
+  factoryArgument: JSONValue | undefined
+): { key: string; argument: JSONValue | undefined } {
+  if (factoryArgument === undefined) return { key: JSON.stringify([server]), argument: undefined };
+  const { namespace, workflowExecution } = activityInfo();
+  if (workflowExecution === undefined) {
+    throw ApplicationFailure.nonRetryable(
+      `An Activity with factoryArgument for MCP server '${server}' must be scheduled by a Workflow.`,
+      'MCPClientFactoryArgumentError'
+    );
+  }
+  const argument = copyFactoryArgument(server, factoryArgument);
+  return { key: JSON.stringify([server, namespace, workflowExecution.runId, argument]), argument };
 }
 
 /**
@@ -368,15 +452,15 @@ export function callToolActivityName(server: string): string {
  */
 export function buildListToolsActivity(
   server: string,
-  factory: () => McpClient,
+  registration: McpClientRegistration,
   connections: McpConnections
-): (input: { server: string }) => Promise<McpToolInfo[]> {
-  const name = listToolsActivityName(server);
-  const fn = async (_input: { server: string }): Promise<McpToolInfo[]> => {
-    const record = connections.acquire(server, factory);
+): (input: ListToolsInput) => Promise<McpToolInfo[]> {
+  const name = listToolsActivityName(server, registration.withFactoryArgument);
+  const fn = autoHeartbeat(async (input: ListToolsInput): Promise<McpToolInfo[]> => {
+    const record = connections.acquire(server, registration, input?.factoryArgument);
     try {
       const client = await record.client;
-      refuseFactoryPrefix(server, client);
+      refuseFactoryPrefix(server, client, registration.withFactoryArgument);
       const tools = await client.listTools();
       return tools.map((t) => ({
         name: t.name,
@@ -387,26 +471,27 @@ export function buildListToolsActivity(
       // The session may be broken (e.g. the server was redeployed); stop handing
       // it out so the next call reconnects to the current deployment. It is
       // closed once the calls still using it have finished.
-      connections.retire(server, record);
+      connections.retire(record);
       throw err;
     } finally {
       // Closes the connection if it was retired and this was the last in-flight
       // call; otherwise lets idle eviction resume.
-      connections.release(server, record);
+      connections.release(record);
     }
-  };
+  });
   Object.defineProperty(fn, 'name', { value: name });
   return fn;
 }
 
 // A prefix on the factory's McpClient renames the tools the agent sees, and the callTool activity
 // then asks the server for those names. Refuse it, retryably, so a run waits for a fixed worker.
-function refuseFactoryPrefix(server: string, client: McpClient): void {
+function refuseFactoryPrefix(server: string, client: McpClient, withFactoryArgument: boolean): void {
   // Strands' McpClient keeps the option in a private field.
   const prefix = (client as unknown as { _prefix?: string })._prefix;
   if (prefix) {
+    const option = withFactoryArgument ? 'mcpClientsWithFactoryArgument' : 'mcpClients';
     throw new Error(
-      `The McpClient that the StrandsPlugin mcpClients factory returns for MCP server '${server}' sets ` +
+      `The McpClient that the StrandsPlugin ${option} factory returns for MCP server '${server}' sets ` +
         `prefix '${prefix}'. Set it on the workflow-side TemporalMCPClient instead: ` +
         `new TemporalMCPClient({ server: '${server}', prefix: '${prefix}' }).`
     );
@@ -424,6 +509,8 @@ export const MCP_CONNECTION_IDLE_MS = 5 * 60 * 1000;
 
 /** A worker-process MCP connection plus the state governing its idle eviction. */
 interface ConnectionRecord {
+  /** Key under which this record is cached. */
+  key: string;
   /** Resolves to the connected client, or rejects if the handshake failed. */
   client: Promise<McpClient>;
   /** Number of activities currently using this connection. */
@@ -465,7 +552,8 @@ export function describeValue(value: unknown): string {
 
 /**
  * The worker-process MCP connections of one {@link StrandsPlugin}, keyed by
- * server name. Workers that share a plugin instance share its connections;
+ * server name and, when supplied, factory argument and Workflow Run ID.
+ * Workers that share a plugin instance share its connections;
  * another plugin instance opens its own through its own factories, even for
  * the same server name. The plugin's `runContext` counts the Workers using
  * them, and the last one to stop closes them. A connection that a call still
@@ -489,21 +577,21 @@ export class McpConnections {
     } finally {
       this.workers -= 1;
       if (this.workers === 0) {
-        await Promise.all([...this.records.keys()].map((server) => this.evict(server)));
+        await Promise.all([...this.records.keys()].map((key) => this.evict(key)));
       }
     }
   }
 
   /**
-   * Stop handing out `server`'s connection, and disconnect it now or when the
+   * Stop handing out the cached connection, and disconnect it now or when the
    * last call still using it finishes.
    */
-  async evict(server: string): Promise<void> {
-    const record = this.records.get(server);
+  private async evict(key: string): Promise<void> {
+    const record = this.records.get(key);
     if (record === undefined) return;
     // Delete before awaiting: a call arriving during `disconnect` must open a
     // fresh connection rather than join the one being torn down.
-    this.records.delete(server);
+    this.records.delete(key);
     clearIdleTimer(record);
     if (record.inflight > 0) {
       record.retired = true;
@@ -513,19 +601,30 @@ export class McpConnections {
   }
 
   /**
-   * Return the cached connection for `server`, opening one lazily if needed,
+   * Return the cached connection, opening one lazily if needed,
    * and mark a call in flight so idle eviction can't disconnect underneath it.
    * Concurrent first-callers dedupe onto a single connect handshake by awaiting
    * the same record. Every caller must {@link release} once its call completes.
    */
-  acquire(server: string, factory: () => McpClient): ConnectionRecord {
-    let record = this.records.get(server);
+  acquire(server: string, registration: McpClientRegistration, factoryArgument: JSONValue | undefined): ConnectionRecord {
+    const { factory, withFactoryArgument } = registration;
+    if (withFactoryArgument !== (factoryArgument !== undefined)) {
+      const requirement = withFactoryArgument ? 'requires' : 'does not accept';
+      throw ApplicationFailure.nonRetryable(
+        `This Activity for MCP server '${server}' ${requirement} factoryArgument.`,
+        'MCPClientFactoryArgumentError'
+      );
+    }
+    const { key, argument } = connectionParameters(server, factoryArgument);
+    let record = this.records.get(key);
     if (record === undefined) {
       const entry: ConnectionRecord = {
+        key,
         inflight: 0,
         retired: false,
         client: (async () => {
-          const client = factory();
+          // Preserve the zero-argument call for existing factories.
+          const client = withFactoryArgument ? factory(argument) : factory();
           if (
             client == null ||
             typeof client.connect !== 'function' ||
@@ -546,9 +645,9 @@ export class McpConnections {
       // If the connect handshake fails, drop the rejected promise so the next
       // call retries instead of caching the failure forever.
       entry.client.catch(() => {
-        if (this.records.get(server) === entry) this.records.delete(server);
+        if (this.records.get(key) === entry) this.records.delete(key);
       });
-      this.records.set(server, entry);
+      this.records.set(key, entry);
       record = entry;
     }
     record.inflight += 1;
@@ -561,11 +660,11 @@ export class McpConnections {
    * new calls open a fresh connection, but not disconnected until the calls
    * still using it have released it (see {@link release}).
    */
-  retire(server: string, record: ConnectionRecord): void {
+  retire(record: ConnectionRecord): void {
     // Already evicted or replaced; whoever did that is closing it.
-    if (this.records.get(server) !== record) return;
+    if (this.records.get(record.key) !== record) return;
     record.retired = true;
-    this.records.delete(server);
+    this.records.delete(record.key);
     clearIdleTimer(record);
   }
 
@@ -573,25 +672,43 @@ export class McpConnections {
    * Mark a call done. Once no calls remain in flight, disconnect a retired
    * connection or arm idle eviction for a healthy one.
    */
-  release(server: string, record: ConnectionRecord): void {
+  release(record: ConnectionRecord): void {
     record.inflight -= 1;
     if (record.retired) {
       if (record.inflight === 0) void closeRecord(record);
       return;
     }
-    // Only the record still cached under this server arms a timer; a record
+    // Only the record still cached under this key arms a timer; a record
     // already evicted must not schedule one, or it could later evict a
-    // different, healthy connection for the same server.
-    if (record.inflight > 0 || this.records.get(server) !== record) return;
+    // different, healthy connection for the same key.
+    if (record.inflight > 0 || this.records.get(record.key) !== record) return;
     const timer = setTimeout(() => {
       // `acquire` clears this timer synchronously, so a pending timer implies
       // the connection is still idle; re-checked to keep that invariant local.
-      if (record.inflight === 0) void this.evict(server);
+      if (record.inflight === 0) void this.evict(record.key);
     }, this.idleMs);
     // Don't let an idle MCP connection keep the worker process alive.
     timer.unref?.();
     record.idleTimer = timer;
   }
+}
+
+function isMcpRequestCancellation(err: unknown, signal: AbortSignal): boolean {
+  if (!signal.aborted) return false;
+  const reason: unknown = signal.reason;
+  if (err === reason || isAbortError(err)) return true;
+  if (!(err instanceof Error)) return false;
+  if (err.cause !== undefined && err.cause === reason) return true;
+  if (!('code' in err)) return false;
+  // Both SDK majors put the abort reason in their timeout wrapper. Match the
+  // reason as well as the code to distinguish it from an MCP request timeout.
+  if (err.name === 'SdkError') return err.code === 'REQUEST_TIMEOUT' && err.message === String(reason);
+  // MCP SDK 1.x also wraps aborts between task polls as InternalError.
+  return (
+    err.name === 'McpError' &&
+    (err.code === -32001 || err.code === -32603) &&
+    err.message === `MCP error ${err.code}: ${String(reason)}`
+  );
 }
 
 /**
@@ -602,15 +719,18 @@ export class McpConnections {
  */
 export function buildCallToolActivity(
   server: string,
-  factory: () => McpClient,
+  registration: McpClientRegistration,
   connections: McpConnections
 ): (input: CallToolInput) => Promise<JSONValue> {
-  const name = callToolActivityName(server);
-  const fn = async (input: CallToolInput): Promise<JSONValue> => {
-    ActivityContext.current().log.debug(`Calling MCP tool ${input.toolName} on server ${server}`, {
-      activityId: activityInfo().activityId,
+  const name = callToolActivityName(server, registration.withFactoryArgument);
+  const fn = autoHeartbeat(async (input: CallToolInput): Promise<JSONValue> => {
+    const ctx = ActivityContext.current();
+    const signal = ctx.cancellationSignal;
+    signal.throwIfAborted();
+    ctx.log.debug(`Calling MCP tool ${input.toolName} on server ${server}`, {
+      activityId: ctx.info.activityId,
     });
-    const record = connections.acquire(server, factory);
+    const record = connections.acquire(server, registration, input.factoryArgument);
     // Dispatch by name without re-listing tools on the connection: the agent
     // already has the schema from `listTools`, and `McpClient.callTool` only
     // reads `tool.name` to build the request. A minimal `{ name }` matches the
@@ -618,18 +738,25 @@ export function buildCallToolActivity(
     const tool = { name: input.toolName } as unknown as Parameters<McpClient['callTool']>[0];
     try {
       const client = await record.client;
-      return await client.callTool(tool, input.args);
-    } catch (err) {
-      // The session may be broken; stop handing it out so the next call
-      // reconnects. It is closed once the calls still using it have finished.
-      connections.retire(server, record);
-      throw err;
+      signal.throwIfAborted();
+      try {
+        return await client.callTool(tool, input.args, { signal });
+      } catch (err) {
+        // A cancelled request leaves the session available. A separate failure
+        // may make it unusable even if the Activity was also cancelled.
+        if (!isMcpRequestCancellation(err, signal)) connections.retire(record);
+        // MCP can wrap the abort reason in a protocol error. The Worker needs its cancellation reason.
+        signal.throwIfAborted();
+        throw err;
+      }
     } finally {
-      // Closes the connection if it was retired and this was the last in-flight
-      // call; otherwise lets idle eviction resume.
-      connections.release(server, record);
+      // A heartbeat after a server-side timeout can report that the attempt
+      // was not found. Retire the potentially stalled session in either case.
+      const cancellation = ctx.cancellationDetails;
+      if (cancellation?.timedOut || cancellation?.notFound) connections.retire(record);
+      connections.release(record);
     }
-  };
+  });
   Object.defineProperty(fn, 'name', { value: name });
   return fn;
 }

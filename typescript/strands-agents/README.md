@@ -99,7 +99,7 @@ A worker model that keeps the conversation server-side, such as `OpenAIModel` wi
 
 Stateful model calls run as their own activities, `strandsInvokeStatefulModel` and `strandsInvokeStatefulModelStreaming`, chosen from the stateful flag that `strandsGetModelConfig` returns, so a run that uses a stateful model needs the workflow and the config activity from the same version. An earlier workflow that reads this version's config schedules `invokeModel`, and this version then fails to replay the run with a nondeterminism error. This version's workflow that reads an earlier config, which has no flag, keeps the stateless path for the rest of the run, and an upgraded worker fails each of its model calls with a non-retryable `StatefulModelOnStatelessPath` error. Changing a worker model between stateful and stateless, such as adding `stateful: true` to a deployed `OpenAIModel`, also applies only to new runs: an open run keeps the mode its config read recorded, and its model calls fail with `StatefulModelOnStatelessPath`, or with `StatelessModelOnStatefulPath` when the model became stateless. None of these runs recovers. The agent's `invoke()` throws an `ActivityFailure` whose cause has that type, so unless the workflow catches it, the run fails; reset a run you want to continue. Roll out with Worker Versioning, keeping each run's workflow and activity workers on one version, including any task queue set in `activityOptions`. Without it, stop the runs that use a stateful model, replace every worker on those task queues, and then start new runs.
 
-The plugin's activities are named `invokeModel`, `invokeModelStreaming`, `strandsGetModelConfig`, `strandsInvokeStatefulModel`, `strandsInvokeStatefulModelStreaming`, and `{name}-listTools` and `{name}-callTool` for each MCP client. A different activity with one of these names (your own activity, another integration's activity, or one from another `StrandsPlugin` that is not the same) fails with `Duplicate registration of Activity '<name>'`. If it is registered before `StrandsPlugin` (in the worker's `activities` or by an earlier plugin), creating the worker fails. If a plugin applied after `StrandsPlugin` replaces one, `worker.run()` fails before the worker polls. `Worker.create` applies the worker's `plugins` in order, then the `NativeConnection`'s. Rename your activity, run the other integration on its own worker and task queue, or put every model and MCP client in one `StrandsPlugin`. The same instance on the `NativeConnection` and the worker still works. Two instances count as the same only when they share the `models` object (or both omit it) and, for each MCP server name they share, the same factory function and idle timeout, as when both are built from one options object. Two equal object literals are refused.
+The plugin's model Activities are named `invokeModel`, `invokeModelStreaming`, `strandsGetModelConfig`, `strandsInvokeStatefulModel`, and `strandsInvokeStatefulModelStreaming`. For each MCP server the plugin reserves `{name}-listTools`, `{name}-callTool`, `{name}-listToolsWithFactoryArgument`, and `{name}-callToolWithFactoryArgument`. A different activity with one of these names (your own activity, another integration's activity, or one from another `StrandsPlugin` that is not the same) fails with `Duplicate registration of Activity '<name>'`. If it is registered before `StrandsPlugin` (in the worker's `activities` or by an earlier plugin), creating the worker fails. If a plugin applied after `StrandsPlugin` replaces one, `worker.run()` fails before the worker polls. `Worker.create` applies the worker's `plugins` in order, then the `NativeConnection`'s. Rename your activity, run the other integration on its own worker and task queue, or put every model and MCP client in one `StrandsPlugin`. The same instance on the `NativeConnection` and the worker still works. Two instances count as the same only when they share the `models` object (or both omit it) and, for each MCP server name they share, the same factory registrations and idle timeout, as when both are built from one options object. Two equal object literals are refused.
 
 ## Retries
 
@@ -400,7 +400,7 @@ const echo = new TemporalMCPClient({
 
 Tool names must be unique on one agent, as in Strands: two tools may not have the same name, or names that differ only by `-` or `_`. Strands refuses such a name when the agent first lists its MCP servers. After each tool round, the agent re-lists its `cacheTools: false` servers, checks their new listings against each other and against its other tools, and then applies them together, so a name can move from one server to another. When a re-listed server starts listing a name that another tool of the agent has, such as a tool of another server or a tool in `tools`, or lists a name twice or one that Strands rejects, the listing throws Strands' `ToolValidationError` and leaves the agent's tools as they were. Like other errors thrown in workflow code, it fails the workflow task on every attempt, until the run is reset or terminated. To fix it, set a `prefix` (or a different one) on one server's `TemporalMCPClient`, or drop the tool with its `toolFilters`. Both are workflow code, and they rename or drop that server's tools in every replay: an open run fails to replay if its model called such a tool, if its workflow code acted on one among the agent's tools, or if it met the error and went on. So deploy such a change with Worker Versioning, and reset a run that met the error to before the first listing that returned a tool the change renames or drops. Or, without changing workflow code, stop the server from listing the name, or drop the tool with the `toolFilters` of the `McpClient` that the server's factory returns. The round's listings are in the run's history, and the agent checks them only after the last one, so then reset the run to before that tool round's first `{name}-listTools` activity, or, if you changed a `cacheTools: true` server, to before its only listing. For a `cacheTools: false` server, a name is the server's from the listing that added its tool under it until a re-listing of that server drops the name: a tool you put under it is replaced at the next listing, and removed by the listing that drops the name. A `cacheTools: true` server is not listed again, so a tool you put under one of its names stays for the run.
 
-To amortize connection setup, the `{name}-listTools` and `{name}-callTool` activities share one MCP connection per server and reuse it across calls. Each `StrandsPlugin` instance has its own connections: workers that use the same instance (for example through the `NativeConnection`) share them, and another `StrandsPlugin` opens its own through its own factory, even for the same server name. The connection is disconnected after it sits idle for `mcpConnectionIdleTimeout` (default 5 minutes), and when the last worker using the plugin stops; a call still running keeps it open until it finishes. The idle timer resets on every reuse. `mcpConnectionIdleTimeout` accepts a millisecond number or a duration string (e.g. `'30 seconds'`), like `startToCloseTimeout`:
+With no `factoryArgument`, the `{name}-listTools` and `{name}-callTool` Activities share one MCP connection per server and call the factory with zero arguments. Workers in the same process share connections when they use the same `StrandsPlugin` instance, for example through the `NativeConnection`. A separate plugin instance opens its own connections. Each connection closes after `mcpConnectionIdleTimeout` of inactivity (5 minutes by default) or when the last Worker using the plugin stops. An in-flight Activity can finish before the connection closes. The timeout accepts a millisecond number or a duration string like `'30 seconds'`.
 
 ```ts
 new StrandsPlugin({
@@ -408,6 +408,45 @@ new StrandsPlugin({
   mcpConnectionIdleTimeout: '30 seconds',
 });
 ```
+
+### Passing an argument to the factory
+
+Supply `factoryArgument` on `TemporalMCPClient` and register its factory under `mcpClientsWithFactoryArgument` on the Worker. The example uses an application-provided `headersForAuthorizedCaller` function to check that the run may act for the caller and resolve their MCP request headers on the Worker.
+
+```ts
+// Workflow
+const tools = [new TemporalMCPClient({ server: 'files', factoryArgument: callerRef })];
+```
+
+```ts
+import { McpClient } from '@strands-agents/sdk';
+import { ApplicationFailure } from '@temporalio/common';
+import { StrandsPlugin } from '@temporalio/strands-agents';
+
+const plugin = new StrandsPlugin({
+  mcpClientsWithFactoryArgument: {
+    files: (callerRef) => {
+      if (typeof callerRef !== 'string') {
+        throw ApplicationFailure.nonRetryable('The files MCP server requires a caller reference');
+      }
+      return new McpClient({
+        url: 'https://mcp.example.com/mcp',
+        headers: headersForAuthorizedCaller(callerRef),
+      });
+    },
+  },
+});
+```
+
+The argument travels through `{name}-listToolsWithFactoryArgument` and `{name}-callToolWithFactoryArgument`. A handle without an argument selects `mcpClients`. Each Worker registers only the Activity types for its configured factories. During a rolling upgrade, an attempt that reaches a Worker without the corresponding factory gets a retryable `NotFoundError`, so a later attempt can reach a Worker with the factory. Register the server in both maps on Workers that need to serve both kinds of handles.
+
+Use JSON data such as a string ID or a plain object. Both `TemporalMCPClient` and `TemporalMCPTool` take a copy when constructed. Invalid data, including named properties on arrays that JSON would discard, raises a non-retryable `ApplicationFailure` of type `MCPClientFactoryArgumentError`. The argument is recorded in each MCP Activity input in Workflow History, so keep it small and resolve tokens and other secrets on the Worker. Large arguments, tool schemas, tool arguments, and tool results can exceed Temporal's payload size limit.
+
+With `factoryArgument`, the Worker reuses one connection per server, Workflow Run, and JSON-encoded argument. A different Run (including Continue-As-New) or argument opens its own connection. A connection can stay open for the full `mcpConnectionIdleTimeout` after its last Activity, even after the Run ends. Workers serving many short Runs or launching stdio servers can use a shorter idle timeout to release those resources sooner. If an MCP session expires, a call fails, or an Activity lands on another Worker process, the factory can open a new session.
+
+Adding `factoryArgument` to an existing handle changes the scheduled Activity types. If you deploy that change in place, replay fails with a nondeterminism error for open Runs that already scheduled either of the original Activity types through that handle. Use Workflow patching to preserve the original Activity types on replay, or use Worker Versioning to keep those Runs on the previous Workflow code.
+
+Set `activityOptions.heartbeatTimeout` to let a running remote MCP Activity receive cancellation through its heartbeats. The Worker passes its cancellation signal to MCP tool calls. If the request rejects on abort, the Activity reports Temporal's cancellation reason. Request cancellation leaves a healthy connection available for later Activities. If Temporal reports that the Activity timed out or that its attempt no longer exists, the Worker retires the connection so a later call can reconnect.
 
 ## Observability
 

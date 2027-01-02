@@ -3,7 +3,7 @@ import type { JSONValue, ToolContext, ToolSpec, ToolStreamGenerator } from '@str
 import * as workflow from '@temporalio/workflow';
 import type { ActivityOptions } from '@temporalio/workflow';
 import type { CallToolInput, McpToolInfo } from './temporal-mcp-client';
-import { callToolActivityName } from './temporal-mcp-client';
+import { callToolActivityName, copyFactoryArgument } from './temporal-mcp-client';
 import { activityErrorResult } from './temporal-activity-tool';
 import { toJsonSchema } from './json-schema';
 
@@ -26,10 +26,18 @@ export class TemporalMCPTool extends Tool {
   /** The tool's name on the MCP server, which a `prefix` does not change. */
   readonly serverToolName: string;
   private readonly activityOptions: ActivityOptions;
+  private readonly factoryArgument: JSONValue | undefined;
 
-  constructor(server: string, info: McpToolInfo, activityOptions: ActivityOptions, prefix?: string) {
+  constructor(
+    server: string,
+    info: McpToolInfo,
+    activityOptions: ActivityOptions,
+    prefix?: string,
+    factoryArgument?: JSONValue
+  ) {
     super();
     this.server = server;
+    this.factoryArgument = copyFactoryArgument(server, factoryArgument);
     this.serverToolName = info.name;
     this.name = prefix ? `${prefix}_${info.name}` : info.name;
     this.description = info.description || `Tool which performs ${info.name}`;
@@ -52,9 +60,10 @@ export class TemporalMCPTool extends Tool {
       ...this.activityOptions,
     });
     try {
-      const raw = await activities[callToolActivityName(this.server)]!({
+      const raw = await activities[callToolActivityName(this.server, this.factoryArgument !== undefined)]!({
         toolName: this.serverToolName,
         args: input,
+        ...(this.factoryArgument === undefined ? {} : { factoryArgument: this.factoryArgument }),
       });
       const result = raw as { content?: unknown[]; isError?: boolean } | null;
       if (result === null || typeof result !== 'object' || !Array.isArray(result.content)) {
