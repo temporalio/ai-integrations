@@ -6,12 +6,29 @@ import { SimplePlugin } from '@temporalio/plugin';
 import type { BaseContext } from '@temporalio/test-helpers';
 import { test as anyTest } from '@temporalio/test-helpers';
 import { NativeConnection, Worker, type WorkerOptions } from '@temporalio/worker';
-import { StrandsPlugin } from '..';
+import { MODEL_ACTIVITY_TYPES, StrandsPlugin } from '..';
 import { setupTestEnv, StubMcpClient, StubModel } from './helpers/strands';
 
 const test = anyTest as TestFn<BaseContext>;
 
 setupTestEnv(test);
+
+test('MODEL_ACTIVITY_TYPES lists the registered model invocation Activities', (t) => {
+  const plugin = new StrandsPlugin({ mcpClients: { test: () => new StubMcpClient([]) } });
+  const { activities } = plugin.configureWorker({ taskQueue: 'q' });
+
+  t.true(Object.isFrozen(MODEL_ACTIVITY_TYPES));
+  t.deepEqual([...MODEL_ACTIVITY_TYPES].sort(), [
+    'invokeModel',
+    'invokeModelStreaming',
+    'strandsInvokeStatefulModel',
+    'strandsInvokeStatefulModelStreaming',
+  ]);
+  t.deepEqual(
+    Object.keys(activities ?? {}).sort(),
+    [...MODEL_ACTIVITY_TYPES, 'strandsGetModelConfig', 'test-callTool', 'test-listTools'].sort()
+  );
+});
 
 test('StrandsPlugin refuses to replace a different Activity with the same name', (t) => {
   type Activities = Record<string, unknown>;

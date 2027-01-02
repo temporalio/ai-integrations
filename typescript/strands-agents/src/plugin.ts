@@ -16,6 +16,8 @@ import type {
 } from './model-activity';
 import {
   GET_MODEL_CONFIG_ACTIVITY,
+  INVOKE_MODEL_ACTIVITY,
+  INVOKE_MODEL_STREAMING_ACTIVITY,
   INVOKE_STATEFUL_MODEL_ACTIVITY,
   INVOKE_STATEFUL_MODEL_STREAMING_ACTIVITY,
 } from './temporal-model';
@@ -77,8 +79,8 @@ export interface StrandsPluginOptions {
   mcpConnectionIdleTimeout?: Duration;
 }
 
-/** The plugin's model activities, whose context overflows the agent recovers from. */
-const MODEL_ACTIVITIES = new Set(['invokeModel', 'invokeModelStreaming']);
+/** The stateless model activities, whose context overflows the agent recovers from. */
+const STATELESS_MODEL_ACTIVITY_TYPES = new Set<string>([INVOKE_MODEL_ACTIVITY, INVOKE_MODEL_STREAMING_ACTIVITY]);
 
 /**
  * Rethrows Strands' interrupt and terminal errors from activities as typed, non-retryable
@@ -91,7 +93,7 @@ function strandsActivityInbound(ctx: ActivityContext): ActivityInboundCallsInter
       try {
         return await next(input);
       } catch (err) {
-        throw rewriteError(err, { benignOverflow: MODEL_ACTIVITIES.has(ctx.info.activityType) });
+        throw rewriteError(err, { benignOverflow: STATELESS_MODEL_ACTIVITY_TYPES.has(ctx.info.activityType) });
       }
     },
   };
@@ -138,8 +140,8 @@ export class StrandsPlugin extends SimplePlugin {
 
     const modelActivity = new ModelActivity(modelFactories, defaultName);
     const activities: Record<string, (...args: never[]) => unknown> = {
-      invokeModel: (input: InvokeModelInput) => modelActivity.invokeModel(input),
-      invokeModelStreaming: (input: InvokeModelStreamingInput) => modelActivity.invokeModelStreaming(input),
+      [INVOKE_MODEL_ACTIVITY]: (input: InvokeModelInput) => modelActivity.invokeModel(input),
+      [INVOKE_MODEL_STREAMING_ACTIVITY]: (input: InvokeModelStreamingInput) => modelActivity.invokeModelStreaming(input),
       [INVOKE_STATEFUL_MODEL_ACTIVITY]: (input: InvokeStatefulModelInput) => modelActivity.invokeStatefulModel(input),
       [INVOKE_STATEFUL_MODEL_STREAMING_ACTIVITY]: (input: InvokeStatefulModelStreamingInput) =>
         modelActivity.invokeStatefulModelStreaming(input),

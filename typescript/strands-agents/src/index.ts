@@ -3,7 +3,7 @@ import './load-polyfills';
 
 export { StrandsPlugin, type StrandsPluginOptions } from './plugin';
 export { TemporalAgent, type TemporalAgentOptions } from './temporal-agent';
-export { TemporalModel, type TemporalModelOptions } from './temporal-model';
+export { MODEL_ACTIVITY_TYPES, TemporalModel, type TemporalModelOptions } from './temporal-model';
 export {
   TemporalMCPClient,
   type TemporalMCPClientOptions,
