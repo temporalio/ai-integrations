@@ -964,6 +964,36 @@ worker is unaffected, and the original function is restored when the worker
 stops. If you would rather be explicit, use `create_temporal_deep_agent` or
 pass `TemporalModel("provider:name")` yourself.
 
+When a model, `tool_as_activity` tool, or `TemporalBackend` operation is
+dispatched while another Activity of the same kind is in flight, its Activity ID
+includes the agent name, the enclosing tool call IDs, and the call's position
+on that lane. For example, a sub-agent's lane includes the `task` call ID that
+started it, and two parallel tool calls have distinct IDs in the recorded model
+response. The IDs use routing metadata and a counter. Prompt text, tool arguments
+and results never enter the ID. Temporal compares Activity IDs during replay,
+so reordering these calls across lanes raises a nondeterminism error before
+replay can silently exchange their results.
+
+One workflow patch covers all three dispatchers. Sequential calls and histories
+with overlaps recorded before the patch keep their sequence IDs. Explicit
+Activity IDs are preserved; an empty or `None` `activity_id` counts as unset. A
+call under a tool call ID that no recorded model response contains, such as one
+that middleware generates in the workflow, keeps its sequence ID, because that
+ID can change on replay. So does every call in a workflow class whose instances
+take no new attributes (for example `__slots__ = ()`), where the plugin cannot
+keep its per-run state. Middleware that generates tool call IDs should make them
+unique, as Deep Agents' text tool-call parser does with `uuid4`: an ID that
+repeats one the model returned earlier in the run counts as recorded.
+
+Give independent agents that run side by side distinct names using
+`create_deep_agent(name=...)`. Concurrent calls on the same lane, or under
+generated tool call IDs, can still exchange results if their order changes on
+replay. This includes backend operations that middleware runs after a tool
+returns, such as offloading a large tool result, which share the agent's lane.
+The first call of each overlap starts while nothing else is in flight, so it
+keeps its sequence ID too, and swapping two such calls from different overlaps
+is not detected.
+
 Each plugin instance registers four Activities: `deepagents.invoke_model`,
 `deepagents.invoke_tool`, `deepagents.backend_op` and
 `deepagents.get_model_profile`. Use one

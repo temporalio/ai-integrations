@@ -14,10 +14,15 @@ still works without it.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
+import hashlib
 import importlib
+import json
 import warnings
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Generator, Mapping
 from typing import TYPE_CHECKING, Any
 
 from temporalio import workflow
@@ -32,6 +37,97 @@ _CACHE_KEY = "__temporal_cache__"
 _INPUT_CARRIED_KEY = "__temporal_input_in_transcript__"
 
 _CONTINUE_INPUT_UNSET = object()
+
+# One patch covers all three dispatchers. Histories recorded before it use
+# the SDK's sequence IDs.
+_CALL_IDENTITY_PATCH = "deepagents.parallel-model-call-lanes"
+
+
+@dataclasses.dataclass
+class _ActivityDispatches:
+    """Track overlapping Activities and positions within each dispatch lane."""
+
+    in_flight: Counter[str] = dataclasses.field(default_factory=Counter)
+    named: bool | None = None
+    calls: Counter[tuple[str, str]] = dataclasses.field(default_factory=Counter)
+    # Tool call ids found in model Activity results. They replay from history,
+    # unlike an id that middleware generates in the workflow.
+    recorded_call_ids: set[str] = dataclasses.field(default_factory=set)
+
+
+# The ids of the tool calls the current code runs under, outermost first: a
+# sub-agent started by the ``task`` tool call ``call_1`` runs under
+# ``("call_1",)``. Set by the ``BaseTool`` patch in ``_tools``. A lane uses the
+# path only when every id in it came from a recorded model response, so the
+# path replays identically however the lanes interleave.
+_TOOL_CALL_PATH: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "temporal_deepagents_tool_call_path", default=()
+)
+
+
+@contextlib.contextmanager
+def tool_call_scope(tool_call_id: str | None) -> Generator[None, None, None]:
+    """Run the enclosed code under the tool call ``tool_call_id``."""
+    if not tool_call_id:
+        yield
+        return
+    token = _TOOL_CALL_PATH.set((*_TOOL_CALL_PATH.get(), tool_call_id))
+    try:
+        yield
+    finally:
+        # A coroutine closed outside its task (workflow eviction) finishes in
+        # another context, where the token does not apply and nothing leaks.
+        with contextlib.suppress(ValueError):
+            _TOOL_CALL_PATH.reset(token)
+
+
+def _call_lane(
+    state: _ActivityDispatches, tool_call_id: str | None, agent: Any = None
+) -> str | None:
+    """Build a lane from the agent name and the tool call path.
+
+    ``agent`` is the name the call's own config carries; without one, the name
+    comes from the ambient LangChain config. Returns None when an id on the
+    path is not in a recorded model response. Middleware that creates tool
+    calls in the workflow (a text tool-call parser, for example) can give them
+    new random ids on replay.
+    """
+    if not agent:
+        try:
+            with workflow.unsafe.imports_passed_through():
+                from langchain_core.runnables.config import ensure_config
+
+            agent = (ensure_config().get("metadata") or {}).get("lc_agent_name")
+        except Exception:
+            agent = None
+    path = _TOOL_CALL_PATH.get()
+    if tool_call_id and (not path or path[-1] != tool_call_id):
+        path = (*path, tool_call_id)
+    if not state.recorded_call_ids.issuperset(path):
+        return None
+    return json.dumps([str(agent or ""), *path], separators=(",", ":"))
+
+
+# Per-run state lives on the workflow instance itself: it is created and
+# dropped with the run (an evicted run replays on a new instance with fresh
+# state), and the SDK runs one activation of a run at a time, so it needs no
+# lock. A workflow class whose instances take no new attributes (custom
+# ``__slots__``) keeps the SDK's sequence ids.
+_DISPATCHES_ATTR = "_temporal_deepagents_activity_dispatches"
+
+
+def _run_dispatches() -> _ActivityDispatches | None:
+    """This run's dispatch state, or None if the instance cannot hold it."""
+    instance = workflow.instance()
+    state = getattr(instance, _DISPATCHES_ATTR, None)
+    if isinstance(state, _ActivityDispatches):
+        return state
+    state = _ActivityDispatches()
+    try:
+        setattr(instance, _DISPATCHES_ATTR, state)
+    except (AttributeError, TypeError):
+        return None
+    return state
 
 
 def warn_durable_checkpointer(checkpointer: Any) -> None:
@@ -113,6 +209,82 @@ def _legacy_result_cache() -> bool:
     return not workflow.patched("deepagents.retire-result-cache")
 
 
+def _lane_activity_id(
+    state: _ActivityDispatches,
+    kind: str,
+    opts: Mapping[str, Any],
+    tool_call_id: str | None,
+    agent: Any = None,
+) -> str | None:
+    """Name an overlapping Activity by its lane and its position there.
+
+    Temporal compares Activity IDs during replay. Distinct lane IDs expose a
+    reorder that would otherwise match an Activity result by sequence alone.
+    The first named overlap across all dispatchers decides whether this run
+    uses lane IDs. Calls with explicit IDs keep the caller's choice, and calls
+    whose lane would not replay keep sequence IDs. The SDK treats an empty or
+    None ``activity_id`` as unset, so those calls are named.
+    """
+    if opts.get("activity_id"):
+        return None
+    lane = _call_lane(state, tool_call_id, agent)
+    if lane is None:
+        return None
+    state.calls[kind, lane] += 1
+    if state.in_flight[kind] == 0:
+        return None
+    if state.named is None:
+        state.named = workflow.patched(_CALL_IDENTITY_PATCH)
+    if not state.named:
+        return None
+    position = state.calls[kind, lane]
+    activity_id = f"deepagents.{kind}:{lane}:{position}"
+    if len(activity_id.encode("utf-8")) > 200:
+        # Tool-call ids are provider-supplied; a deep path can exceed the
+        # server's Activity id limit. Hash only the lane, keeping the ordinal
+        # readable and the result stable across replay and Workflow Reset.
+        lane = hashlib.sha256(lane.encode("utf-8")).hexdigest()[:32]
+        activity_id = f"deepagents.{kind}:{lane}:{position}"
+    return activity_id
+
+
+def _record_tool_call_ids(message: Any) -> None:
+    """Remember the tool call ids in a model Activity result (``dumpd`` form)."""
+    state = _run_dispatches()
+    kwargs = message.get("kwargs") if isinstance(message, Mapping) else None
+    if state is None or not isinstance(kwargs, Mapping):
+        return
+    for key in ("tool_calls", "invalid_tool_calls"):
+        calls = kwargs.get(key)
+        for call in calls if isinstance(calls, list) else ():
+            call_id = call.get("id") if isinstance(call, Mapping) else None
+            if isinstance(call_id, str) and call_id:
+                state.recorded_call_ids.add(call_id)
+
+
+@contextlib.contextmanager
+def _dispatch_options(
+    kind: str,
+    opts: dict[str, Any],
+    *,
+    tool_call_id: str | None = None,
+    agent: Any = None,
+) -> Generator[dict[str, Any], None, None]:
+    """Track an Activity until it completes, fails, or is cancelled."""
+    state = _run_dispatches()
+    if state is None:
+        yield opts
+        return
+    activity_id = _lane_activity_id(state, kind, opts, tool_call_id, agent)
+    if activity_id is not None:
+        opts = {**opts, "activity_id": activity_id}
+    state.in_flight[kind] += 1
+    try:
+        yield opts
+    finally:
+        state.in_flight[kind] -= 1
+
+
 async def call_model(
     activity_name: str,
     activity_input: _activity.ModelActivityInput,
@@ -127,14 +299,21 @@ async def call_model(
         [activity_input.messages, activity_input.tool_schemas],
     )
     if hit:
+        _record_tool_call_ids(cached)
         return _activity.ModelActivityOutput(message=cached)
-    output = await workflow.execute_activity(
-        activity_name,
-        activity_input,
-        result_type=_activity.ModelActivityOutput,
-        summary=summary,
-        **opts,
-    )
+    # A direct model call can name its agent in its own config.
+    metadata = (activity_input.config or {}).get("metadata") or {}
+    with _dispatch_options(
+        "model", opts, agent=metadata.get("lc_agent_name")
+    ) as activity_options:
+        output = await workflow.execute_activity(
+            activity_name,
+            activity_input,
+            result_type=_activity.ModelActivityOutput,
+            summary=summary,
+            **activity_options,
+        )
+    _record_tool_call_ids(output.message)
     if legacy_key is not None:
         _serde.cache_put(legacy_key, output.message)
     return output
@@ -156,13 +335,16 @@ async def call_tool(
         activity_input,
         arg_messages=_serde.find_tool_arg_messages(activity_input.args),
     )
-    output = await workflow.execute_activity(
-        _activity.INVOKE_TOOL,
-        activity_input,
-        result_type=_activity.ToolActivityOutput,
-        summary=summary,
-        **opts,
-    )
+    with _dispatch_options(
+        "tool", opts, tool_call_id=activity_input.tool_call_id
+    ) as activity_options:
+        output = await workflow.execute_activity(
+            _activity.INVOKE_TOOL,
+            activity_input,
+            result_type=_activity.ToolActivityOutput,
+            summary=summary,
+            **activity_options,
+        )
     if legacy_key is not None:
         _serde.cache_put(legacy_key, output.message)
     return output
@@ -182,13 +364,14 @@ async def call_backend_op(
     )
     if hit:
         return _activity.BackendOpOutput(result=cached)
-    output = await workflow.execute_activity(
-        _activity.BACKEND_OP,
-        activity_input,
-        result_type=_activity.BackendOpOutput,
-        summary=summary,
-        **opts,
-    )
+    with _dispatch_options("backend", opts) as activity_options:
+        output = await workflow.execute_activity(
+            _activity.BACKEND_OP,
+            activity_input,
+            result_type=_activity.BackendOpOutput,
+            summary=summary,
+            **activity_options,
+        )
     if legacy_key is not None:
         _serde.cache_put(legacy_key, output.result)
     return output

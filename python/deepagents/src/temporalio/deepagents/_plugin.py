@@ -248,6 +248,7 @@ class DeepAgentsPlugin(SimplePlugin):
 
             _model.install_model_patch()
             _tools.install_backend_async_patch()
+            _tools.install_tool_call_scope_patch()
             patched = True
         except ImportError as exc:  # LangChain / deepagents absent on this worker
             # Deliberately ImportError only: a *missing* optional dependency
@@ -272,6 +273,7 @@ class DeepAgentsPlugin(SimplePlugin):
 
                 _model.uninstall_model_patch()
                 _tools.uninstall_backend_async_patch()
+                _tools.uninstall_tool_call_scope_patch()
 
     # -- worker config -------------------------------------------------------
 
