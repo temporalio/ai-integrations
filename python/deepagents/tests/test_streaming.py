@@ -15,7 +15,10 @@ pytest.importorskip("langchain_core")
 
 from temporalio import workflow  # noqa: E402
 from temporalio.worker import Worker  # noqa: E402
-from tests.helpers.deepagents import count_scheduled_activities  # noqa: E402
+from tests.helpers.deepagents import (  # noqa: E402
+    count_scheduled_activities,
+    scheduled_attributes,
+)
 
 with workflow.unsafe.imports_passed_through():
     from langchain_core.messages import HumanMessage
@@ -69,6 +72,11 @@ async def test_stream_chunks_published(env: WorkflowEnvironment) -> None:
     assert events[-1]["event"] == "model_end"
     counts = await count_scheduled_activities(handle)
     assert counts[INVOKE_MODEL] == 1, counts
+    # A streamed model call is the same invoke_model Activity, so it gets the
+    # default heartbeat timeout too (10 s, under the 30 s start-to-close).
+    attrs = await scheduled_attributes(handle, INVOKE_MODEL)
+    assert attrs.heartbeat_timeout.ToTimedelta() == timedelta(seconds=10)
+    assert attrs.start_to_close_timeout.ToTimedelta() == timedelta(seconds=30)
 
 
 @pytest.mark.asyncio
