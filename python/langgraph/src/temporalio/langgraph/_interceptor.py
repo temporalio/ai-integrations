@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import sys
+import threading
 from types import FrameType
 from typing import Any, Callable
 
@@ -57,7 +59,9 @@ class LangGraphInterceptor(Interceptor):
                 super().init(outbound)
 
             async def execute_workflow(self, input: ExecuteWorkflowInput) -> Any:
-                _run_langchain_sync_calls_inline(asyncio.get_running_loop())
+                loop = asyncio.get_running_loop()
+                _run_langchain_sync_calls_inline(loop)
+                _support_workflow_thread_callbacks(loop)
                 if (
                     streaming_topic is not None
                     and workflow.get_signal_handler(_PUBLISH_SIGNAL) is None
@@ -97,6 +101,50 @@ def _run_langchain_sync_calls_inline(loop: asyncio.AbstractEventLoop) -> None:
 # plugin that adds its own caller uses this same list on the same loop, so with
 # several plugins one wrapper checks the original caller against all of them.
 _INLINE_CALLERS = "_temporal_inline_executor_callers"
+
+# Sentinel marking a workflow loop whose same-thread call_soon_threadsafe and
+# is_closed shims are already installed, so multiple plugins do not double-wrap.
+_WORKFLOW_THREAD_CALLBACKS = "_temporal_workflow_thread_callbacks"
+
+
+def _support_workflow_thread_callbacks(loop: asyncio.AbstractEventLoop) -> None:
+    """Run same-thread ``call_soon_threadsafe`` via ``call_soon`` and report open.
+
+    LangChain's ``astream_events`` memory stream and LangGraph's
+    ``stream_mode="messages"`` bridge schedule callbacks with
+    ``loop.call_soon_threadsafe`` and check ``loop.is_closed`` on errors. The
+    workflow event loop leaves both unimplemented. Calls made from the workflow
+    thread run through ``loop.call_soon``; calls from any other thread (or when
+    the workflow has no active thread) still delegate to the loop's original
+    implementation. ``is_closed`` reports ``True`` once the workflow instance
+    begins eviction.
+    """
+    if getattr(loop, _WORKFLOW_THREAD_CALLBACKS, False):
+        return
+    get_thread_id = getattr(loop, "get_thread_id", None)
+    if not callable(get_thread_id):
+        return
+    orig_call_soon_threadsafe = loop.call_soon_threadsafe
+    orig_is_closed = loop.is_closed
+
+    def call_soon_threadsafe(
+        callback: Callable[..., Any],
+        *args: Any,
+        context: contextvars.Context | None = None,
+    ) -> asyncio.Handle:
+        if get_thread_id() != threading.get_ident():
+            return orig_call_soon_threadsafe(callback, *args, context=context)
+        return loop.call_soon(callback, *args, context=context)
+
+    def is_closed() -> bool:
+        try:
+            return orig_is_closed()
+        except NotImplementedError:
+            return bool(getattr(loop, "_deleting", False))
+
+    setattr(loop, "call_soon_threadsafe", call_soon_threadsafe)
+    setattr(loop, "is_closed", is_closed)
+    setattr(loop, _WORKFLOW_THREAD_CALLBACKS, True)
 
 
 def _run_inline_when_called_by(

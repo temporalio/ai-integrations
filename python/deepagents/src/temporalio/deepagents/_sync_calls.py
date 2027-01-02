@@ -23,6 +23,7 @@ thread. A graph whose steps each run one node never uses the pool.
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import importlib
 import inspect
@@ -32,6 +33,12 @@ from functools import partial
 from typing import Any
 
 from temporalio import workflow
+from temporalio.worker import (
+    ExecuteWorkflowInput,
+    Interceptor,
+    WorkflowInboundInterceptor,
+    WorkflowInterceptorClassInput,
+)
 from temporalio.worker.workflow_sandbox import RestrictedWorkflowAccessError
 
 # The modules whose ``run_in_executor`` runs a tool, an output parser, a
@@ -57,12 +64,72 @@ _EXECUTOR_CHECK = "_is_executor_backed_afunc"
 # before, and the thread pool stays open to them.
 _PATCH = "deepagents-sync-calls-inline"
 
+# Sentinel marking a workflow loop whose same-thread call_soon_threadsafe and
+# is_closed shims are already installed, so multiple plugins do not double-wrap.
+_WORKFLOW_THREAD_CALLBACKS = "_temporal_workflow_thread_callbacks"
+
 _POOL_MESSAGE = (
     "LangChain tried to run work on its thread pool in a Workflow, for example a "
     "LangGraph step with several nodes, batch() or RunnableParallel. Those threads "
     "run outside the Workflow. Use the async form, such as await graph.ainvoke(...), "
     "or move the call into an Activity."
 )
+
+
+class WorkflowLoopInterceptor(Interceptor):
+    """Interceptor that enables same-thread callbacks on the workflow loop."""
+
+    def workflow_interceptor_class(
+        self, input: WorkflowInterceptorClassInput
+    ) -> type[WorkflowInboundInterceptor]:
+        """Return the inbound interceptor that configures the workflow loop."""
+
+        class Inbound(WorkflowInboundInterceptor):
+            async def execute_workflow(self, input: ExecuteWorkflowInput) -> Any:
+                _support_workflow_thread_callbacks(asyncio.get_running_loop())
+                return await self.next.execute_workflow(input)
+
+        return Inbound
+
+
+def _support_workflow_thread_callbacks(loop: asyncio.AbstractEventLoop) -> None:
+    """Run same-thread ``call_soon_threadsafe`` via ``call_soon`` and report open.
+
+    LangChain's ``astream_events`` memory stream and LangGraph's
+    ``stream_mode="messages"`` bridge schedule callbacks with
+    ``loop.call_soon_threadsafe`` and check ``loop.is_closed`` on errors. The
+    workflow event loop leaves both unimplemented. Calls made from the workflow
+    thread run through ``loop.call_soon``; calls from any other thread (or when
+    the workflow has no active thread) still delegate to the loop's original
+    implementation. ``is_closed`` reports ``True`` once the workflow instance
+    begins eviction.
+    """
+    if getattr(loop, _WORKFLOW_THREAD_CALLBACKS, False):
+        return
+    get_thread_id = getattr(loop, "get_thread_id", None)
+    if not callable(get_thread_id):
+        return
+    orig_call_soon_threadsafe = loop.call_soon_threadsafe
+    orig_is_closed = loop.is_closed
+
+    def call_soon_threadsafe(
+        callback: Callable[..., Any],
+        *args: Any,
+        context: contextvars.Context | None = None,
+    ) -> asyncio.Handle:
+        if get_thread_id() != threading.get_ident():
+            return orig_call_soon_threadsafe(callback, *args, context=context)
+        return loop.call_soon(callback, *args, context=context)
+
+    def is_closed() -> bool:
+        try:
+            return orig_is_closed()
+        except NotImplementedError:
+            return bool(getattr(loop, "_deleting", False))
+
+    setattr(loop, "call_soon_threadsafe", call_soon_threadsafe)
+    setattr(loop, "is_closed", is_closed)
+    setattr(loop, _WORKFLOW_THREAD_CALLBACKS, True)
 
 
 def _refuse_in_workflows(pool: type) -> type:
