@@ -292,6 +292,7 @@ test('an interceptor inside the plugin sees the provider error itself', async (t
 for (const [code, status, body] of [
   ['RequestTimeout', 400, {}],
   ['ModelErrorException', 424, { originalStatusCode: 503 }],
+  ['InvalidSignatureException', 403, { message: 'Signature expired: 1 is now earlier than 2' }],
 ] as const) {
   test(`a Bedrock ${status} ${code} is retried`, async (t) => {
     const { createWorker, startWorkflow } = helpers(t);
@@ -348,12 +349,15 @@ test('the provider error classification honors each SDK retry signal', (t) => {
 
   const permanent = [
     aws('ValidationException', 400),
+    aws('InvalidSignatureException', 403),
     aws('ModelErrorException', 424, { originalStatusCode: 400 }),
     http(404),
     http(429, 'false'),
     http(503, 'false'),
     http(401, 'unknown'),
     vercel(401, false),
+    vercel(200, false),
+    vercel(undefined, false),
   ];
   for (const err of permanent) {
     const failure = classifyProviderError(err);
@@ -364,6 +368,7 @@ test('the provider error classification honors each SDK retry signal', (t) => {
     aws('Throttling', 400),
     aws('SomeException', 400, { $retryable: {} }),
     aws('RequestTimeTooSkewed', 403, { $metadata: { httpStatusCode: 403, clockSkewCorrected: true } }),
+    aws('InvalidSignatureException', 403, { message: 'Signature expired: 1 is now earlier than 2' }),
     aws('ModelErrorException', 424),
     aws('ModelErrorException', 424, { originalStatusCode: 429 }),
     aws('InternalServerException', 500),
@@ -372,7 +377,7 @@ test('the provider error classification honors each SDK retry signal', (t) => {
     http(undefined),
     vercel(400, true),
     vercel(503, true),
-    vercel(undefined, false),
+    vercel(undefined, true),
     new ModelError('no cause'),
     new ModelThrottledError('throttled', { cause: aws('ValidationException', 400) }),
     ApplicationFailure.retryable('mine'),

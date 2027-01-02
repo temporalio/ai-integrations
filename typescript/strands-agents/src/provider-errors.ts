@@ -31,6 +31,7 @@ const AWS_RETRYABLE_CODES = new Set<unknown>([
 /** What the providers' SDKs put on an error about its HTTP response. */
 interface ProviderError {
   name?: unknown;
+  message?: unknown;
   /** AWS SDK. */
   $metadata?: { httpStatusCode?: unknown; clockSkewCorrected?: unknown };
   /** AWS SDK: set on the errors a service's model marks as retryable. */
@@ -41,9 +42,13 @@ interface ProviderError {
   status?: unknown;
   /** OpenAI and Anthropic SDKs. */
   headers?: { get?: unknown };
-  /** AI SDK. */
-  statusCode?: unknown;
+  /** AI SDK: its own verdict, set on every `APICallError`. */
   isRetryable?: unknown;
+}
+
+/** A signature that expired on the way, which the AWS SDK retries: the next attempt signs again. */
+function isExpiredSignature({ name, message }: ProviderError): boolean {
+  return name === 'InvalidSignatureException' && String(message).includes('Signature expired');
 }
 
 function isPermanentStatus(status: unknown): boolean {
@@ -55,12 +60,15 @@ function isPermanent(err: ProviderError): boolean {
   const { $metadata, headers } = err;
   if ($metadata) {
     if (err.$retryable !== undefined || $metadata.clockSkewCorrected || AWS_RETRYABLE_CODES.has(err.name)) return false;
+    if (isExpiredSignature(err)) return false;
     return isPermanentStatus($metadata.httpStatusCode === 424 ? err.originalStatusCode : $metadata.httpStatusCode);
   }
+  // The AI SDK's verdict is final whatever the status, as in the Vercel AI SDK plugin.
+  if (typeof err.isRetryable === 'boolean') return !err.isRetryable;
   // `x-should-retry` overrides the status, as it does in those SDKs.
   const shouldRetry = typeof headers?.get === 'function' ? headers.get('x-should-retry') : undefined;
-  if (shouldRetry === 'true' || err.isRetryable === true) return false;
-  return shouldRetry === 'false' || isPermanentStatus(err.status ?? err.statusCode);
+  if (shouldRetry === 'true') return false;
+  return shouldRetry === 'false' || isPermanentStatus(err.status);
 }
 
 /**

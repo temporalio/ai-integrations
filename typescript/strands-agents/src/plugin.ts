@@ -90,8 +90,9 @@ const PROVIDER_ACTIVITIES = new Set([
 
 /**
  * Rethrows Strands' interrupt and terminal errors from activities, and permanent provider errors
- * from the model activities, as typed, non-retryable failures. The worker turns any other error an activity throws into a retryable
- * `ApplicationFailure` before a failure converter sees it, so this cannot be left to one.
+ * from the model activities, as typed, non-retryable failures. The worker turns any other error an
+ * activity throws into a retryable `ApplicationFailure` before a failure converter sees it, so this
+ * cannot be left to one.
  */
 function strandsActivityInbound(ctx: ActivityContext): ActivityInboundCallsInterceptor {
   return {
