@@ -35,8 +35,8 @@ build:
 	$(PNPM) run pack
 
 clean:
-	$(PNPM) exec tsc --build --clean
-	node -e "for (const path of ['lib', 'dist', 'tests/helpers/lib']) require('node:fs').rmSync(path, {recursive: true, force: true})"
+	$(PNPM) exec tsc --build --clean tsconfig.json tsconfig.esm.json
+	node -e "for (const path of ['lib', 'esm', 'dist', 'tests/helpers/lib']) require('node:fs').rmSync(path, {recursive: true, force: true})"
 
 help:
 	@echo "sync sync-latest check-deps lint test build clean"

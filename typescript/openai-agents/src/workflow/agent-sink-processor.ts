@@ -1,9 +1,9 @@
 import type { Span as AgentSpan, SpanData, Trace as AgentTrace, TracingProcessor } from '@openai/agents-core';
 import { proxySinks, workflowInfo } from '@temporalio/workflow';
-import { AGENT_TRACING_SINK_NAME } from '../common/agent-sink-types';
-import type { AgentTracingSinks, SerializedAgentSpan, SerializedAgentTrace } from '../common/agent-sink-types';
-import { refuseTracingApiKey } from '../common/headers';
-import { getCurrentPluginConfig } from './plugin-config-store';
+import { AGENT_TRACING_SINK_NAME } from '../common/agent-sink-types.js';
+import type { AgentTracingSinks, SerializedAgentSpan, SerializedAgentTrace } from '../common/agent-sink-types.js';
+import { refuseTracingApiKey } from '../common/headers.js';
+import { getCurrentPluginConfig } from './plugin-config-store.js';
 
 function isReplayingHistoryEvents(): boolean {
   return workflowInfo().unsafe.isReplayingHistoryEvents;

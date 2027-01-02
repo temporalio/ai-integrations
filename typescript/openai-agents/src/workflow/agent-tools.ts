@@ -10,8 +10,8 @@ import {
 import type { SandboxRunConfig } from '@openai/agents-core/sandbox';
 import { ApplicationFailure } from '@temporalio/common';
 import { inWorkflowContext } from '@temporalio/workflow';
-import { refuseTracingApiKey } from '../common/headers';
-import { validateTemporalSandboxClient } from './sandbox-client';
+import { refuseTracingApiKey } from '../common/headers.js';
+import { validateTemporalSandboxClient } from './sandbox-client.js';
 
 type AnyAgentTool = AgentTool<any, any, any>;
 type AnyAgentToolOptions = AgentToolOptions<any, any, any>;

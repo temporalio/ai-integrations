@@ -19,8 +19,14 @@ import {
   type SandboxSessionResult,
   type SandboxSessionStateInput,
   type SerializedSandboxSessionState,
-} from '../common/sandbox-activity-types';
-import { isNonRetryable, SandboxProviderBase, type ActivityFunction } from './sandbox-provider';
+} from '../common/sandbox-activity-types.js';
+import { isNonRetryable, SandboxProviderBase, type ActivityFunction } from './sandbox-provider.js';
+
+const providerBrand = Symbol.for('@temporalio/openai-agents.onHostSandboxClientProvider');
+
+export function isOnHostSandboxClientProvider(provider: object): provider is OnHostSandboxClientProvider {
+  return providerBrand in provider;
+}
 
 export interface OnHostSandboxClientProviderOptions {
   /**
@@ -62,6 +68,11 @@ export interface OnHostSandboxClientProviderOptions {
  * @experimental Sandbox support is experimental and may change without notice.
  */
 export class OnHostSandboxClientProvider extends SandboxProviderBase {
+  static {
+    // The marker is shared across loaders and stays out of the class's declaration.
+    Object.defineProperty(this.prototype, providerBrand, { value: true });
+  }
+
   private readonly workerName: string;
 
   constructor(
@@ -135,7 +146,7 @@ export class OnHostSandboxClientProvider extends SandboxProviderBase {
     try {
       await remove();
     } catch (err) {
-      if (isNonRetryable(err)) this._sessions.delete(sessionId);
+      if (await isNonRetryable(err)) this._sessions.delete(sessionId);
       throw err;
     }
     this._sessions.delete(sessionId);

@@ -14,9 +14,11 @@
  * before the user's workflow module regardless of user import order.
  */
 
+import { Headers } from 'headers-polyfill';
 import { inWorkflowContext, type WorkflowInterceptorsFactory } from '@temporalio/workflow';
+import { installStreamsPolyfill, loadStructuredClone } from '#web-polyfills';
 
-import { webcrypto } from './crypto-shim';
+import { webcrypto } from './crypto-shim.js';
 
 // Satisfies the documented interceptor-module contract (modules on
 // `workflowInterceptorModules` export an `interceptors` factory); this module
@@ -27,14 +29,11 @@ if (inWorkflowContext()) {
   const globals = globalThis as Record<string, unknown>;
 
   if (typeof globals.Headers === 'undefined') {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { Headers } = require('headers-polyfill');
     globals.Headers = Headers;
   }
 
   if (typeof globals.structuredClone === 'undefined') {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    globals.structuredClone = require('@ungap/structured-clone').default;
+    globals.structuredClone = loadStructuredClone();
   }
 
   // ADK's id generator (`utils/env_aware_utils.js`, `randomUUID()`) reads
@@ -54,8 +53,7 @@ if (inWorkflowContext()) {
   globals.crypto = webcrypto;
 
   if (typeof globals.ReadableStream === 'undefined') {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports,import/no-unassigned-import
-    require('web-streams-polyfill/polyfill');
+    installStreamsPolyfill();
   }
 
   if (typeof globals.performance === 'undefined') {

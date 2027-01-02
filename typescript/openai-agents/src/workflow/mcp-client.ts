@@ -6,7 +6,7 @@ import {
   MCP_LIST_TOOLS_SUFFIX,
   MCP_STATELESS_SUFFIX,
   type McpServerHandleOptions,
-} from '../common/mcp-types';
+} from '../common/mcp-types.js';
 
 export interface StatelessMcpServerOptions extends McpServerHandleOptions {
   cacheToolsList?: boolean;

@@ -11,7 +11,7 @@ import { isTracingEnabled } from 'langsmith';
 import { getCurrentRunTree } from 'langsmith/traceable';
 import type { WorkflowClientInterceptor, WorkflowStartInput } from '@temporalio/client';
 
-import { withContextHeader, type LangSmithTraceContext } from './propagation';
+import { withContextHeader, type LangSmithTraceContext } from './propagation.js';
 import {
   RUN_TYPE,
   buildRunTree,
@@ -23,8 +23,8 @@ import {
   startWorkflowRunName,
   startWorkflowUpdateRunName,
   wrapWithRun,
-} from './run-tree';
-import type { EmitterConfig } from './sinks';
+} from './run-tree.js';
+import type { EmitterConfig } from './sinks.js';
 
 type NextFn<I, O> = (input: I) => Promise<O>;
 type Headers = WorkflowStartInput['headers'];

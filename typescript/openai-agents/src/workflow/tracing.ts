@@ -6,7 +6,7 @@ import {
   setTracingIdGenerator,
 } from '@openai/agents-core';
 import { inWorkflowContext, uuid4 } from '@temporalio/workflow';
-import { WorkflowAgentSinkProcessor } from './agent-sink-processor';
+import { WorkflowAgentSinkProcessor } from './agent-sink-processor.js';
 
 // Module-level idempotency flag — lives once per V8 isolate.
 let processorRegistered = false;

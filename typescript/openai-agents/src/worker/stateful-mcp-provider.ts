@@ -15,8 +15,8 @@ import {
   MCP_SERVER_SESSION_SUFFIX,
   MCP_STATEFUL_SUFFIX,
   type StatefulMcpServerSessionArgs,
-} from '../common/mcp-types';
-import { startAdaptiveHeartbeat } from './heartbeat';
+} from '../common/mcp-types.js';
+import { startAdaptiveHeartbeat } from './heartbeat.js';
 import {
   assertMCPServer,
   assertMCPServerFactory,
@@ -24,7 +24,7 @@ import {
   filterListedTools,
   rejectCallableToolFilter,
   rejectToolMetaResolver,
-} from './mcp-provider';
+} from './mcp-provider.js';
 
 export function registerCancelShutdown(ctx: Context, dedicatedWorker: { shutdown: () => void }): void {
   ctx.cancelled.catch(() => {
@@ -256,6 +256,12 @@ class SessionHeartbeats {
   }
 }
 
+const providerBrand = Symbol.for('@temporalio/openai-agents.statefulMcpServerProvider');
+
+export function isStatefulMCPServerProvider(provider: object): boolean {
+  return providerBrand in provider;
+}
+
 /**
  * Stateful MCP server provider. Maintains a persistent MCP connection per
  * Workflow run via a dedicated in-process Worker on a per-run Task Queue.
@@ -265,6 +271,10 @@ class SessionHeartbeats {
  * session Activity is retried after it may have opened a session.
  */
 export class StatefulMCPServerProvider {
+  static {
+    Object.defineProperty(this.prototype, providerBrand, { value: true });
+  }
+
   private readonly _name: string;
   private readonly _servers: Map<string, MCPServer> = new Map();
   private readonly _serverFactory: (factoryArgument?: unknown) => MCPServer;
@@ -379,7 +389,7 @@ export class StatefulMCPServerProvider {
           // this session, so it stays out of Activity arguments. Lazy import to
           // avoid pulling the Worker package unnecessarily.
           const { OpenAIAgentsTraceActivityInboundInterceptor, tracingApiKeyResolverFor } =
-            await import('./trace-interceptor');
+            await import('./trace-interceptor.js');
           const interceptorOpts = {
             ...input?.activityInterceptorOptions,
             tracingApiKey: tracingApiKeyResolverFor(Context.current()),

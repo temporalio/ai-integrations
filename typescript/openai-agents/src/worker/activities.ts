@@ -7,7 +7,6 @@ import {
   type ModelSettings,
   type StreamEvent,
 } from '@openai/agents-core';
-import { APIError } from 'openai';
 import { Context } from '@temporalio/activity';
 import { ApplicationFailure, type Duration } from '@temporalio/common';
 import { WorkflowStreamClient } from '@temporalio/workflow-streams/client';
@@ -19,9 +18,10 @@ import {
   type SerializedModelRequest,
   type SerializedModelResponse,
   type SerializedStreamEvent,
-} from '../common/serialized-model';
-import { startAdaptiveHeartbeat } from './heartbeat';
-import { injectHostedToolCredentials, type HostedToolCredentialsResolver } from './hosted-tool-credentials';
+} from '../common/serialized-model.js';
+import { startAdaptiveHeartbeat } from './heartbeat.js';
+import { injectHostedToolCredentials, type HostedToolCredentialsResolver } from './hosted-tool-credentials.js';
+import { asOpenAIAPIError } from './openai-api-error.js';
 
 export function toSerializedModelResponse(response: ModelResponse): SerializedModelResponse {
   return {
@@ -80,7 +80,8 @@ function withDefaultModelSettings(
 
 async function fromSerializedModelRequest(
   wire: SerializedModelRequest,
-  hostedToolCredentials: HostedToolCredentialsResolver | undefined
+  hostedToolCredentials: HostedToolCredentialsResolver | undefined,
+  signal: AbortSignal | undefined
 ): Promise<ModelRequest> {
   const { modelSettings, reasoningEffortImplicit } = wire.implicitModelSettings
     ? withDefaultModelSettings(wire.modelSettings, wire.clearedModelSettings)
@@ -101,13 +102,14 @@ async function fromSerializedModelRequest(
     conversationId: wire.conversationId,
     tracing: wire.tracing as ModelRequest['tracing'],
     overridePromptModel: wire.overridePromptModel,
+    ...(signal && { signal }),
   };
 }
 
-function toModelInvocationFailure(error: unknown): ApplicationFailure {
-  if (error instanceof APIError) {
-    const status = error.status;
-    const headers = error.headers;
+async function toModelInvocationFailure(error: unknown): Promise<ApplicationFailure> {
+  const apiError = await asOpenAIAPIError(error);
+  if (apiError) {
+    const { status, headers } = apiError;
 
     // Prefer retry-after-ms (ms precision) over Retry-After (seconds).
     let nextRetryDelay: number | undefined;
@@ -149,10 +151,10 @@ function toModelInvocationFailure(error: unknown): ApplicationFailure {
     else type = 'ModelInvocationError';
 
     return ApplicationFailure.create({
-      message: `Model invocation failed: ${error.message}`,
+      message: `Model invocation failed: ${apiError.message}`,
       type,
       nonRetryable,
-      cause: error,
+      cause: apiError,
       ...(nextRetryDelay !== undefined ? { nextRetryDelay } : {}),
     });
   }
@@ -171,9 +173,10 @@ function toModelInvocationFailure(error: unknown): ApplicationFailure {
  * After the Activity is cancelled the model client aborts with its own error, which Temporal
  * would record as a retryable failure. Throw the signal's `CancelledFailure` instead.
  */
-function failureOrCancellation(error: unknown): unknown {
-  const signal = Context.current().cancellationSignal;
-  return signal.aborted ? signal.reason : toModelInvocationFailure(error);
+async function failureOrCancellation(error: unknown, signal: AbortSignal | undefined): Promise<unknown> {
+  if (signal?.aborted) return signal.reason;
+  const failure = await toModelInvocationFailure(error);
+  return signal?.aborted ? signal.reason : failure;
 }
 
 /**
@@ -196,18 +199,16 @@ export function createModelActivity(
       try {
         // Outside the inner catch: toModelInvocationFailure would rewrap a
         // credential-injection failure as a retryable ModelInvocationError.
-        const request = {
-          ...(await fromSerializedModelRequest(input.request, hostedToolCredentials)),
-          signal: Context.current().cancellationSignal,
-        };
+        const signal = input.propagateCancellation ? Context.current().cancellationSignal : undefined;
+        const request = await fromSerializedModelRequest(input.request, hostedToolCredentials, signal);
 
         try {
           const model = await Promise.resolve(modelProvider.getModel(input.modelName));
           const response = await model.getResponse(request);
-          request.signal.throwIfAborted();
+          signal?.throwIfAborted();
           return toSerializedModelResponse(response);
         } catch (error) {
-          throw failureOrCancellation(error);
+          throw await failureOrCancellation(error, signal);
         }
       } finally {
         stopHeartbeat();
@@ -218,10 +219,8 @@ export function createModelActivity(
       const stopHeartbeat = startAdaptiveHeartbeat();
 
       try {
-        const request = {
-          ...(await fromSerializedModelRequest(input.request, hostedToolCredentials)),
-          signal: Context.current().cancellationSignal,
-        };
+        const signal = input.propagateCancellation ? Context.current().cancellationSignal : undefined;
+        const request = await fromSerializedModelRequest(input.request, hostedToolCredentials, signal);
 
         try {
           const model = await Promise.resolve(modelProvider.getModel(input.modelName));
@@ -254,10 +253,10 @@ export function createModelActivity(
           if (modelError !== undefined) throw modelError;
 
           // Some providers end iteration normally on abort.
-          request.signal.throwIfAborted();
+          signal?.throwIfAborted();
           return events;
         } catch (error) {
-          throw failureOrCancellation(error);
+          throw await failureOrCancellation(error, signal);
         }
       } finally {
         stopHeartbeat();

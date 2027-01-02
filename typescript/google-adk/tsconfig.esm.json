@@ -1,0 +1,17 @@
+{
+  "extends": [
+    "./tsconfig.json",
+    "../_shared/tsconfig.esm.json"
+  ],
+  "compilerOptions": {
+    "outDir": "./esm",
+    "paths": {
+      "#google-adk-runtime": ["./src/adk-runtime.mts"],
+      "#*": ["./src/*.cts"]
+    }
+  },
+  "include": ["./src/**/*.ts", "./src/**/*.cts", "./src/**/*.mts"],
+  "exclude": [
+    "./src/__tests__"
+  ]
+}

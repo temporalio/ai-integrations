@@ -11,7 +11,7 @@
 import type { HookableEvent, HookCallback } from '@strands-agents/sdk';
 import * as workflow from '@temporalio/workflow';
 import type { ActivityOptions } from '@temporalio/workflow';
-import { TemporalActivityTool, type ActivityAsToolOptions } from './temporal-activity-tool';
+import { TemporalActivityTool, type ActivityAsToolOptions } from './temporal-activity-tool.js';
 
 /**
  * Wrap a Temporal activity as a Strands tool.

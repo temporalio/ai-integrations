@@ -135,17 +135,26 @@ def test_tooling_installs_pnpm_for_cooldown_regressions() -> None:
     assert steps.index(setup) < steps.index(tests)
 
 
-def test_typescript_checks_tarball_after_testing() -> None:
+def test_typescript_checks_tarball_on_both_ubuntu_versions() -> None:
     workflow = yaml.safe_load((REPO / ".github/workflows/_typescript-plugin.yml").read_text())
     steps = workflow["jobs"]["test"]["steps"]
     setup_node = next(step for step in steps if step.get("uses", "").startswith("actions/setup-node@"))
     assert setup_node["with"]["check-latest"] is True
     test = next(step for step in steps if step.get("name") == "Lint and test")
     build = next(step for step in steps if step.get("name") == "Build and verify npm package")
-    assert steps.index(test) < steps.index(build)
+    smoke = next(step for step in steps if step.get("name") == "Smoke-test npm tarball")
+    upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
+    assert steps.index(test) < steps.index(build) < steps.index(smoke) < steps.index(upload)
     assert "make lint && make test" in test["run"]
     assert "check_npm_package.py" in build["run"]
-    assert build["if"] == "matrix.dist"
+    assert build["if"] == "matrix.os == 'ubuntu-latest'"
+    assert "smoke.mjs" in smoke["run"]
+    assert smoke["if"] == (
+        "matrix.os == 'ubuntu-latest' && "
+        "(github.event_name == 'pull_request' || github.event_name == 'merge_group' || "
+        "inputs.deps == 'latest' || inputs.version != '')"
+    )
+    assert upload["if"] == "matrix.dist && inputs.artifact-name != ''"
     sync = next(step for step in steps if step.get("name") == "Sync dependencies")
     assert "make sync-latest" in sync["run"] and "make sync" in sync["run"]
 
@@ -223,7 +232,6 @@ def test_latest_dependency_jobs_disable_the_cooldown_before_sync(language: str, 
 
 @pytest.mark.parametrize("language,verify_name,smoke_command", [
     ("python", "Build and verify distributions", "scripts/ci/smoke.py"),
-    ("typescript", "Build and verify npm package", "smoke.mjs"),
     ("java", "Verify tested distributions", "smoke_java.py"),
     ("dotnet", "Build and verify NuGet package", "smoke_dotnet.py"),
 ])

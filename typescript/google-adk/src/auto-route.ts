@@ -32,10 +32,10 @@
  * this module out of the bundle's interceptor list.
  */
 
-import { ApigeeLlm, Gemini, LLMRegistry, getLogger, type Logger, setLogger } from '@google/adk';
+import { ApigeeLlm, Gemini, LLMRegistry, getLogger, type Logger, setLogger } from '#google-adk-runtime';
 import { inWorkflowContext, type WorkflowInterceptorsFactory } from '@temporalio/workflow';
 
-import { TemporalModel } from './model';
+import { TemporalModel } from './model.js';
 
 /**
  * The {@link TemporalModel} the registry constructs for a built-in model name.

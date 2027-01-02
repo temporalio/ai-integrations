@@ -2,10 +2,10 @@ import { JsonBlock, TextBlock, Tool, ToolResultBlock } from '@strands-agents/sdk
 import type { JSONValue, ToolContext, ToolSpec, ToolStreamGenerator } from '@strands-agents/sdk';
 import * as workflow from '@temporalio/workflow';
 import type { ActivityOptions } from '@temporalio/workflow';
-import type { CallToolInput, McpToolInfo } from './temporal-mcp-client';
-import { callToolActivityName } from './temporal-mcp-client';
-import { activityErrorResult } from './temporal-activity-tool';
-import { toJsonSchema } from './json-schema';
+import type { CallToolInput, McpToolInfo } from './temporal-mcp-client.js';
+import { callToolActivityName } from './mcp-activity-names.js';
+import { activityErrorResult } from './temporal-activity-tool.js';
+import { toJsonSchema } from './json-schema.js';
 
 /**
  * Workflow-side stub for a single MCP tool. Each invocation dispatches the

@@ -8,10 +8,16 @@
     "moduleResolution": "node16",
     "outDir": "./lib",
     "rootDir": "./src",
-    "stripInternal": true
+    "stripInternal": true,
+    "paths": {
+      "#temporal-time": [
+        "./src/temporal-time.cts"
+      ]
+    }
   },
   "references": [],
   "include": [
-    "./src/**/*.ts"
+    "./src/**/*.ts",
+    "./src/**/*.cts"
   ]
 }

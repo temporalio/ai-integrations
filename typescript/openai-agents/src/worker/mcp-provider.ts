@@ -7,7 +7,7 @@ import {
   MCP_STATELESS_SUFFIX,
   TOOL_FILTER_UNSUPPORTED_TYPE,
   TOOL_META_RESOLVER_UNSUPPORTED_TYPE,
-} from '../common/mcp-types';
+} from '../common/mcp-types.js';
 
 // Names a value for an error message: `undefined`, `null`, `number`, or an object's class, such as `MCPServerStdio`.
 function describeValue(value: unknown): string {

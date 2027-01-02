@@ -4,6 +4,7 @@ dist/
 # TypeScript
 node_modules/
 lib/
+typescript/*/esm/
 *.tsbuildinfo
 .test-results/
 

@@ -40,19 +40,17 @@
  * Signal/Update.
  */
 
+import type { Event, UserInputKind, UserInputRequest } from '@google/adk';
 import type { Part } from '@google/genai';
+import { z } from 'zod/v4';
 import {
   getPendingUserInputRequests,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   REQUEST_INPUT_FUNCTION_CALL_NAME,
-  type Event,
-  type UserInputKind,
-  type UserInputRequest,
-} from '@google/adk';
-import { z } from 'zod/v4';
+} from '#google-adk-runtime';
 import { ApplicationFailure } from '@temporalio/common';
 
-import { HITL_RESPONSE_FAILURE_TYPE } from './error-types';
+import { HITL_RESPONSE_FAILURE_TYPE } from './error-types.js';
 
 /**
  * A pause awaiting free-form or structured data: ADK's own

@@ -6,9 +6,9 @@ import type { KVMap } from 'langsmith/schemas';
 import type { RunTree, RunTreeConfig } from 'langsmith/run_trees';
 import { v7 as uuidv7 } from 'uuid';
 import { getRandomStream, proxySinks, workflowInfo } from '@temporalio/workflow';
-import { isUntraced, patchRunTree, serializeRun, suppressRun, type RunTreeOverrides } from './run-tree';
-import { LANGSMITH_SINK_NAME, type LangSmithSinks } from './sinks';
-import type { WorkflowLangSmithConfig } from './workflow-interceptors';
+import { isUntraced, patchRunTree, serializeRun, suppressRun, type RunTreeOverrides } from './run-tree.js';
+import { LANGSMITH_SINK_NAME, type LangSmithSinks } from './sinks.js';
+import type { WorkflowLangSmithConfig } from './workflow-interceptors.js';
 
 const LANGSMITH_RUN_TREE_STREAM = 'package-langsmith-tracing';
 

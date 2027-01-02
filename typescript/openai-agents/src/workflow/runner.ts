@@ -27,15 +27,15 @@ import {
   STREAMING_TOPIC_NOT_CONFIGURED,
   type ModelActivityOptions,
   type SerializableModelActivityOptions,
-} from '../common/model-activity-options';
-import { unwrapTemporalFailure } from '../common/errors';
-import { refuseTracingApiKey } from '../common/headers';
-import { ActivityBackedModelProvider } from './activity-backed-model';
-import { checkAgent } from './check-agent';
-import { validateTemporalSandboxClient } from './sandbox-client';
-import { ensureTracingProcessorRegistered } from './tracing';
-import { flushOpenSpans } from './agent-sink-processor';
-import { getCurrentPluginConfig } from './plugin-config-store';
+} from '../common/model-activity-options.js';
+import { unwrapTemporalFailure } from '../common/errors.js';
+import { refuseTracingApiKey } from '../common/headers.js';
+import { ActivityBackedModelProvider } from './activity-backed-model.js';
+import { checkAgent } from './check-agent.js';
+import { validateTemporalSandboxClient } from './sandbox-client.js';
+import { ensureTracingProcessorRegistered } from './tracing.js';
+import { flushOpenSpans } from './agent-sink-processor.js';
+import { getCurrentPluginConfig } from './plugin-config-store.js';
 
 export interface TemporalRunOptions<TContext = undefined> {
   /** Run context passed to agents and tools */

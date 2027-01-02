@@ -315,7 +315,7 @@ test('create delegates to the real client and returns a serializable state handl
   });
 
   t.is(client.createCalls.length, 1);
-  t.true(client.createCalls[0]!.manifest instanceof Manifest);
+  t.deepEqual(client.createCalls[0]!.manifest?.environment, { FOO: { value: 'bar' } });
   t.is(typeof result.state.sessionId, 'string');
   t.is(decodeManifest(result.state.manifest).environment.FOO!.value, 'bar');
   t.deepEqual(result.state.providerState, { workspacePath: '/tmp/fake-workspace', environment: { FOO: 'bar' } });

@@ -2,7 +2,7 @@ import type { FunctionTool, RunContext } from '@openai/agents-core';
 import type * as nexus from 'nexus-rpc';
 import type { Duration } from '@temporalio/common';
 import { createNexusServiceClient } from '@temporalio/workflow';
-import { ToolSerializationError, type JsonObjectSchema } from './tools';
+import { ToolSerializationError, type JsonObjectSchema } from './tools.js';
 
 /** `TOp`'s input shape types `parameters`. */
 export interface NexusOperationToolDefinition<TOp extends nexus.OperationDefinition<any, any>> {

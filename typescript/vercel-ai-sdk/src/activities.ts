@@ -20,11 +20,15 @@ import type { MCPClient } from '@ai-sdk/mcp';
 import { ApplicationFailure } from '@temporalio/common';
 import { Context } from '@temporalio/activity';
 import { WorkflowStreamClient } from '@temporalio/workflow-streams/client';
-import { msOptionalToNumber, type Duration } from '@temporalio/common/lib/time';
-import type { McpClientFactories, McpClientFactory } from './mcp';
-import { withSources } from './activity-sources';
-import { encodeContentFileData, encodeResultFileData } from './file-data';
+import type { Duration } from '@temporalio/common';
+import { requireFromPlugin } from './node-require.cjs';
+import type { McpClientFactories, McpClientFactory } from './mcp.js';
+import { withSources } from './activity-sources.js';
+import { encodeContentFileData, encodeResultFileData } from './file-data.js';
 
+const { msOptionalToNumber } = requireFromPlugin('@temporalio/common/lib/time') as typeof import(
+  '@temporalio/common/lib/time'
+);
 const encoder = new TextEncoder();
 
 // A slow provider call must not look like a lost Worker, and a cancellation request

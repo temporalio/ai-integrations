@@ -5,7 +5,10 @@ import { ApplicationFailure } from '@temporalio/common';
 import * as workflow from '@temporalio/workflow';
 import type { ActivityOptions } from '@temporalio/workflow';
 import { activityInfo, Context as ActivityContext } from '@temporalio/activity';
-import type { TemporalMCPTool } from './temporal-mcp-tool';
+import { TemporalMCPTool } from './temporal-mcp-tool.js';
+import { callToolActivityName, listToolsActivityName } from './mcp-activity-names.js';
+
+export { callToolActivityName, listToolsActivityName } from './mcp-activity-names.js';
 
 /** Tool descriptor returned by the per-server `{server}-listTools` activity. */
 export interface McpToolInfo {
@@ -143,9 +146,6 @@ export class TemporalMCPClient extends McpClient {
   // `name`/`toolSpec`/`stream` on each tool, all of which
   // {@link TemporalMCPTool} provides.
   override async listTools(): Promise<never[]> {
-    // Imported lazily to avoid a circular module cycle with TemporalMCPTool.
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { TemporalMCPTool } = require('./temporal-mcp-tool') as typeof import('./temporal-mcp-tool');
     const activities = workflow.proxyActivities<{
       [key: string]: (args: { server: string }) => Promise<McpToolInfo[]>;
     }>({
@@ -239,9 +239,6 @@ export class TemporalMCPClient extends McpClient {
   // them: drop the names each client held and no longer lists, and add or replace the listed tools.
   // A refusal throws Strands' `ToolValidationError` and changes nothing.
   private static apply(registry: ToolRegistryView, listings: Listing[]): void {
-    // Imported lazily to avoid a circular module cycle with TemporalMCPTool.
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { TemporalMCPTool } = require('./temporal-mcp-tool') as typeof import('./temporal-mcp-tool');
     const held = new Map(listings.map(({ client }) => [client, client.heldIn(registry)]));
     const freed = new Set([...held.values()].flatMap((names) => [...names]));
     const taken = new Map<string, { name: string }>();
@@ -350,14 +347,6 @@ function duplicateToolName(name: string, other: string, source: string): ToolVal
   const refused =
     other === name ? `Tool with name '${name}' already registered.` : `Tool name '${name}' already exists as '${other}'.`;
   return new ToolValidationError(`${refused} ${source}`);
-}
-
-export function listToolsActivityName(server: string): string {
-  return `${server}-listTools`;
-}
-
-export function callToolActivityName(server: string): string {
-  return `${server}-callTool`;
 }
 
 /**

@@ -10,10 +10,11 @@ import {
 } from '@openai/agents-core';
 import type { InjectedSink } from '@temporalio/worker';
 import type { WorkflowInfo } from '@temporalio/workflow';
-import type { AgentTracingSink, AgentTracingSinkEvent } from '../common/agent-sink-types';
-import type { TracingApiKeyResolver } from './trace-interceptor';
+import type { AgentTracingSink, AgentTracingSinkEvent } from '../common/agent-sink-types.js';
+import type { TracingApiKeyResolver } from './trace-interceptor.js';
 
-const SUPPRESS_OTEL_BRIDGE = Symbol('@temporalio/openai-agents/suppress-otel-bridge');
+// One Activity tracing processor handles events from both builds.
+const SUPPRESS_OTEL_BRIDGE = Symbol.for('@temporalio/openai-agents/suppress-otel-bridge');
 
 export function markSuppressOtelBridge(obj: object): void {
   Object.defineProperty(obj, SUPPRESS_OTEL_BRIDGE, {

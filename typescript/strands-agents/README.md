@@ -10,6 +10,8 @@ This Temporal [Plugin](https://docs.temporal.io/develop/plugins-guide) allows yo
 npm install @temporalio/strands-agents @strands-agents/sdk
 ```
 
+The package supports native ES module imports and CommonJS `require()`.
+
 ## Quickstart
 
 `workflow.ts` defines the workflow:

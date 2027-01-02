@@ -3,8 +3,8 @@ import type { JSONValue, Model, ModelStreamEvent, StreamOptions } from '@strands
 import { Context } from '@temporalio/activity';
 import { ApplicationFailure } from '@temporalio/common';
 import { WorkflowStreamClient } from '@temporalio/workflow-streams/client';
-import type { Duration } from '@temporalio/common/lib/time';
-import { autoHeartbeat } from './heartbeat';
+import type { Duration } from '@temporalio/common';
+import { autoHeartbeat } from './heartbeat.js';
 
 /**
  * Reconstruct Strands `Message` instances from the wire data the workflow

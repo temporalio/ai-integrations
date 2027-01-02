@@ -1,7 +1,7 @@
 import { Headers } from 'headers-polyfill';
 import structuredClonePolyfill from '@ungap/structured-clone';
 import * as webStreamsPolyfill from 'web-streams-polyfill';
-import { decodeBase64, encodeBase64 } from './base64';
+import { decodeBase64, encodeBase64 } from './base64.js';
 
 /**
  * Installs the Web-API globals that the AI SDK needs inside the workflow sandbox: `Headers`,

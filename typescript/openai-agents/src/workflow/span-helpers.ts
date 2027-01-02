@@ -1,9 +1,9 @@
 import { getCurrentTrace, createCustomSpan } from '@openai/agents-core';
 import type { Headers } from '@temporalio/workflow';
-import { currentAgentsSpanHeader, injectAgentsTraceHeader, type AgentsSpanHeader } from '../common/headers';
-import { MCP_SERVER_SESSION_SUFFIX } from '../common/mcp-types';
-import { withScopedSpan } from '../common/trace-context';
-import { getCurrentPluginConfig } from './plugin-config-store';
+import { currentAgentsSpanHeader, injectAgentsTraceHeader, type AgentsSpanHeader } from '../common/headers.js';
+import { MCP_SERVER_SESSION_SUFFIX } from '../common/mcp-types.js';
+import { withScopedSpan } from '../common/trace-context.js';
+import { getCurrentPluginConfig } from './plugin-config-store.js';
 
 export function shouldAddTemporalSpans(): boolean {
   return getCurrentPluginConfig()?.addTemporalSpans === true;

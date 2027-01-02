@@ -11,7 +11,9 @@ import type { Worker } from '@temporalio/worker';
  * followed by what it depends on. Two Activities with the same operation and
  * the same dependencies do the same thing, so one may replace the other.
  */
-const activitySources = new WeakMap<object, readonly unknown[]>();
+const activitySourcesKey = Symbol.for('@temporalio/google-adk.activitySources');
+const scope = globalThis as typeof globalThis & { [activitySourcesKey]?: WeakMap<object, readonly unknown[]> };
+const activitySources = (scope[activitySourcesKey] ??= new WeakMap());
 
 /**
  * Records, for every Activity in `activities`, its own key and `sources`, and
@@ -24,23 +26,26 @@ export function withSources<T extends object>(activities: T, sources: readonly u
 }
 
 /**
- * Throws if an Activity in `added` would replace a different Activity with the
- * same name in `existing`. The same function, or one built for the same
- * operation from the same sources with the same Activity metadata, may replace
- * itself: that is the same plugin instance, or one with the same options,
- * registered twice (e.g. on the NativeConnection and the Worker).
+ * Keeps already-registered Activities with identical sources and metadata and
+ * rejects name collisions with any other Activity.
  */
-export function refuseReplacedActivities(plugin: string, existing: object | undefined, added: object): void {
+export function equivalentActivities(plugin: string, existing: object | undefined, added: object): object {
   // What the Worker registers: own enumerable keys with function values.
   const registered = new Map(Object.entries(existing ?? {}).filter(([, fn]) => typeof fn === 'function'));
+  const equivalent: Record<string, unknown> = {};
   for (const [name, fn] of Object.entries(added)) {
     const other = registered.get(name);
-    if (other === undefined || other === fn || sameSources(other, fn)) continue;
+    if (other === undefined) continue;
+    if (other === fn || sameSources(other, fn)) {
+      equivalent[name] = other;
+      continue;
+    }
     throw new TypeError(
       `Duplicate registration of Activity '${name}': ${plugin} would replace a different Activity with this name. ` +
         remedy(plugin)
     );
   }
+  return equivalent;
 }
 
 /**

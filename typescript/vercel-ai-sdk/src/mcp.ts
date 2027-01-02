@@ -2,7 +2,7 @@ import type { ToolSet } from 'ai';
 import type { MCPClient } from '@ai-sdk/mcp';
 import * as workflow from '@temporalio/workflow';
 import type { ActivityOptions } from '@temporalio/workflow';
-import type { ListToolResult } from './activities';
+import type { ListToolResult } from './activities.js';
 
 export type McpClientFactory = (args: unknown) => Promise<MCPClient>;
 export type McpClientFactories = { [serviceName: string]: McpClientFactory };

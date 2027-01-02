@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import { resolve } from 'node:path';
 import test from 'ava';
 import type {
   WorkflowStartInput,
@@ -161,6 +163,31 @@ test('TemporalIdGenerator: returns seeded ids inside withSeededIds, falls back o
   t.is(unseededSpan.length, 16);
   t.not(unseededTrace, traceSeed);
   t.not(unseededSpan, spanSeed);
+});
+
+test('tracer providers use Worker trace seeds across module formats', (t) => {
+  const traceId = 'aabbccddeeff00112233445566778899';
+  const spanId = 'aabbccddeeff0011';
+  const result = execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import { createRequire } from 'node:module';
+    import { createTracerProvider as createEsmProvider } from '@temporalio/openai-agents/otel';
+    import { withSeededIds as esmScope } from './esm/worker/seeded-ids.js';
+    const require = createRequire(import.meta.url);
+    const { createTracerProvider: createCjsProvider } = require('@temporalio/openai-agents/otel');
+    const { withSeededIds: cjsScope } = require('./lib/worker/seeded-ids.js');
+    const ids = [];
+    for (const [createProvider, scope] of [[createEsmProvider, cjsScope], [createCjsProvider, esmScope]]) {
+      const provider = createProvider();
+      const span = scope('${traceId}', '${spanId}', () => provider.getTracer('test').startSpan('seeded'));
+      const { traceId, spanId } = span.spanContext();
+      ids.push({ traceId, spanId });
+      span.end();
+      await provider.shutdown();
+    }
+    process.stdout.write(JSON.stringify(ids));
+  `], { cwd: resolve(__dirname, '../..'), encoding: 'utf8' });
+
+  t.deepEqual(JSON.parse(result), [{ traceId, spanId }, { traceId, spanId }]);
 });
 
 test('replay-safe tracer provider marker: marks custom providers without exposing the brand key', (t) => {

@@ -1,7 +1,7 @@
 import * as otel from '@opentelemetry/api';
 import { getCurrentTraceContext, type Trace } from '@openai/agents-core';
 import { defaultPayloadConverter, type Headers } from '@temporalio/common';
-import type { SerializableModelActivityOptions } from './model-activity-options';
+import type { SerializableModelActivityOptions } from './model-activity-options.js';
 
 export const AGENTS_TRACE_HEADER_KEY = '__openai_span';
 
