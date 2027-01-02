@@ -76,7 +76,7 @@ class TemporalAsyncFileSearchStores(AsyncFileSearchStores):
                 )
             else:
                 upload_config = config
-            _validate_http_options(upload_config.http_options)
+            _validate_http_options(upload_config.http_options, file_request=True)
 
         if isinstance(file, io.IOBase):
             file_bytes = file.read()
