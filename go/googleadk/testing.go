@@ -12,15 +12,16 @@ import (
 	"google.golang.org/adk/v2/tool"
 )
 
-// FakeModel is a model.LLM that replays a scripted sequence of responses, so
+// FakeModel replays a scripted sequence of responses, so
 // users can test their workflows through the plugin without a live LLM endpoint.
 // Register it via a ModelFactory keyed by its Name. Each call to GenerateContent
 // yields the next scripted response (the last one repeats once exhausted).
+// Use NewFakeModelWithCapabilities for ADK v2.9 and later.
 type FakeModel struct {
-	name      string
 	responses []*model.LLMResponse
 
 	mu   sync.Mutex
+	name string
 	next int
 }
 
@@ -30,17 +31,29 @@ func NewFakeModel(responses ...*model.LLMResponse) *FakeModel {
 	return &FakeModel{name: "fake-model", responses: responses}
 }
 
+// NewFakeModelWithCapabilities returns a scripted model ready to pass to ADK.
+// Use the same name when registering it in Config.Models.
+func NewFakeModelWithCapabilities(name string, responses ...*model.LLMResponse) model.LLM {
+	return adaptModel(NewFakeModel(responses...).WithName(name))
+}
+
 // WithName overrides the model name (the key used in Config.Models and set on
 // LLMRequest.Model). It returns the receiver for chaining.
 func (m *FakeModel) WithName(name string) *FakeModel {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.name = name
 	return m
 }
 
-// Name implements model.LLM.
-func (m *FakeModel) Name() string { return m.name }
+// Name reports the fake model's name.
+func (m *FakeModel) Name() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.name
+}
 
-// GenerateContent implements model.LLM by yielding the next scripted response.
+// GenerateContent yields the next scripted response.
 func (m *FakeModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		m.mu.Lock()

@@ -21,7 +21,7 @@ func TestRequestForModel(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := &model.LLMRequest{Model: tc.requestModel}
-			got := requestForModel(req, NewFakeModel().WithName(tc.workerModel), tc.temporalModel)
+			got := requestForModel(req, NewFakeModelWithCapabilities(tc.workerModel), tc.temporalModel)
 			assert.Equal(t, tc.want, got.Model)
 			assert.Equal(t, tc.requestModel, req.Model, "the Activity's input is not changed")
 		})

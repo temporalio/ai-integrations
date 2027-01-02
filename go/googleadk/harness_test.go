@@ -273,6 +273,10 @@ type agentBuild struct {
 	ctxOpts        []googleadk.ContextOption
 	modelName      string
 	modelOpts      []googleadk.ModelOption
+	model          model.LLM
+	outputSchema   *genai.Schema
+	modelConfig    *genai.GenerateContentConfig
+	runConfig      agent.RunConfig
 	streamingTopic string
 	sse            bool
 	sequentialRoot bool
@@ -295,8 +299,8 @@ type agentBuild struct {
 	sessionID string
 }
 
-// runAgent builds a real ADK llmagent + runner using googleadk.NewModel as the
-// agent's Model and the bridged context, then drives runner.Run — the native ADK
+// runAgent builds a real ADK llmagent + runner using a durable model and the
+// bridged context, then drives runner.Run — the native ADK
 // entry point — entirely inside the workflow. Model calls are dispatched to the
 // InvokeModel Activity; ordinary function tools run in-workflow; ActivityAsTool
 // and MCP tools dispatch their own Activities.
@@ -325,15 +329,21 @@ func runAgent(ctx workflow.Context, b agentBuild) (runResult, error) {
 			AgentConfig: agent.Config{Name: "assistant", Description: "root sequence", SubAgents: b.subAgents},
 		})
 	} else {
+		llm := b.model
+		if llm == nil {
+			llm = googleadk.NewModelWithCapabilities(b.modelName, b.modelOpts...)
+		}
 		root, err = llmagent.New(llmagent.Config{
-			Name:                 "assistant",
-			Description:          "root assistant",
-			Model:                googleadk.NewModel(b.modelName, b.modelOpts...),
-			Instruction:          "be helpful",
-			Tools:                b.tools,
-			Toolsets:             b.toolsets,
-			SubAgents:            b.subAgents,
-			BeforeModelCallbacks: beforeModel,
+			Name:                  "assistant",
+			Description:           "root assistant",
+			Model:                 llm,
+			Instruction:           "be helpful",
+			OutputSchema:          b.outputSchema,
+			GenerateContentConfig: b.modelConfig,
+			Tools:                 b.tools,
+			Toolsets:              b.toolsets,
+			SubAgents:             b.subAgents,
+			BeforeModelCallbacks:  beforeModel,
 		})
 	}
 	if err != nil {
@@ -375,7 +385,8 @@ func runAgent(ctx workflow.Context, b agentBuild) (runResult, error) {
 		return runResult{}, err
 	}
 
-	runCfg := agent.RunConfig{StreamingMode: agent.StreamingModeNone}
+	runCfg := b.runConfig
+	runCfg.StreamingMode = agent.StreamingModeNone
 	if b.sse {
 		runCfg.StreamingMode = agent.StreamingModeSSE
 	}
@@ -506,7 +517,7 @@ func agentRunWorkflow(ctx workflow.Context, in runInput) (runResult, error) {
 		child, cerr := llmagent.New(llmagent.Config{
 			Name:        sa.Name,
 			Description: sa.Description,
-			Model:       googleadk.NewModel(sa.ModelName),
+			Model:       googleadk.NewModelWithCapabilities(sa.ModelName),
 			Instruction: "child agent",
 		})
 		if cerr != nil {
@@ -728,7 +739,7 @@ func newEnv(t *testing.T, s *testsuite.WorkflowTestSuite, cfg googleadk.Config) 
 // Activity invocations lets the scripted sequence advance turn by turn (turn 1
 // returns the first response, turn 2 the second, ...).
 func scriptedModelFactory(responses ...*model.LLMResponse) googleadk.ModelFactory {
-	fm := googleadk.NewFakeModel(responses...)
+	fm := googleadk.NewFakeModelWithCapabilities("fake-model", responses...)
 	return func(context.Context, string) (model.LLM, error) {
 		return fm, nil
 	}

@@ -51,7 +51,7 @@ func listingsLifetimeWorkflow(ctx workflow.Context, turns int) (listingsAfterTur
 	var out listingsAfterTurns
 	root, err := llmagent.New(llmagent.Config{
 		Name:     "assistant",
-		Model:    NewModel("fake-model"),
+		Model:    NewModelWithCapabilities("fake-model"),
 		Toolsets: []tool.Toolset{NewMCPToolset(MCPToolsetOptions{Name: "search-server"})},
 	})
 	if err != nil {
@@ -94,7 +94,7 @@ func TestMcpListingsReleaseFinishedRuns(t *testing.T) {
 	const turns = 20
 	server := NewFakeMCPServer("search-server").AddTool("search", "search the web", nil,
 		func(map[string]any) (map[string]any, error) { return map[string]any{"hits": 1}, nil })
-	fm := NewFakeModel(
+	fm := NewFakeModelWithCapabilities("fake-model",
 		FunctionCallResponse("c1", "search", map[string]any{"query": "temporal"}),
 		TextResponse("done"),
 	)
@@ -181,7 +181,7 @@ func TestMcpAgentRunOfReadsOnlyADKContexts(t *testing.T) {
 		p := &runProbe{}
 		root, err := llmagent.New(llmagent.Config{
 			Name:     "assistant",
-			Model:    NewFakeModel(TextResponse("done")),
+			Model:    NewFakeModelWithCapabilities("fake-model", TextResponse("done")),
 			Toolsets: []tool.Toolset{p},
 		})
 		require.NoError(t, err)
@@ -247,7 +247,7 @@ func callerContextWorkflow(ctx workflow.Context) (int, error) {
 	ts := callerContextToolset{NewMCPToolset(MCPToolsetOptions{Name: "search-server"}).(*mcpToolset), &calls}
 	root, err := llmagent.New(llmagent.Config{
 		Name:     "assistant",
-		Model:    NewModel("fake-model"),
+		Model:    NewModelWithCapabilities("fake-model"),
 		Toolsets: []tool.Toolset{ts},
 	})
 	if err != nil {
@@ -287,7 +287,7 @@ func (l *warningLog) Warn(msg string, _ ...any) {
 func TestMcpFallbackListsOnEveryCall(t *testing.T) {
 	server := NewFakeMCPServer("search-server").AddTool("search", "search the web", nil,
 		func(map[string]any) (map[string]any, error) { return map[string]any{"hits": 1}, nil })
-	fm := NewFakeModel(
+	fm := NewFakeModelWithCapabilities("fake-model",
 		FunctionCallResponse("c1", "search", map[string]any{"query": "temporal"}),
 		TextResponse("done"),
 	)

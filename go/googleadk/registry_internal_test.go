@@ -67,12 +67,11 @@ func TestGeminiRegistrationIsCallerOwned(t *testing.T) {
 
 	require.NotPanics(t, func() {
 		model.Register("^(?i)gemini-.*", func(context.Context, string) (model.LLM, error) {
-			return NewFakeModel(TextResponse("app-owned gemini")), nil
+			return NewFakeModelWithCapabilities("app-owned", TextResponse("app-owned gemini")), nil
 		})
 	})
 
 	llm, err := a.resolveModel(context.Background(), "gemini-2.0-flash")
 	require.NoError(t, err)
-	_, ok := llm.(*FakeModel)
-	require.True(t, ok, "app-registered gemini factory must win over the built-in fallback")
+	require.Equal(t, "app-owned", llm.Name(), "app-registered gemini factory must win over the built-in fallback")
 }

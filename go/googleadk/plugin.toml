@@ -11,3 +11,4 @@ docs = "https://github.com/temporalio/ai-integrations/blob/main/go/googleadk/REA
 
 [ci]
 runtime-versions = ["1.26.10", "1.27"]
+latest-runtime-versions = ["1.26.12", "1.27"]

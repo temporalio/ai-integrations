@@ -37,7 +37,7 @@ import (
 func mcpLookupWorkflow(ctx workflow.Context) (map[string]any, error) {
 	root, err := llmagent.New(llmagent.Config{
 		Name:        "assistant",
-		Model:       googleadk.NewModel("fake-model"),
+		Model:       googleadk.NewModelWithCapabilities("fake-model"),
 		Instruction: "look up orders",
 		OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{
 			func(_ agent.Context, _ tool.Tool, _ map[string]any, err error) (map[string]any, error) {

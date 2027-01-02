@@ -5,9 +5,9 @@
 // tool.Tools / tool.Toolsets and SubAgents, wrapped in runner.New and driven by
 // Runner.Run. To make it durable they change two things:
 //
-//  1. Use [NewModel] as the agent's Model. It is a model.LLM whose calls are
-//     dispatched to the InvokeModel Temporal Activity, so the real model runs
-//     worker-side (reconstructed by a ModelFactory) and never in the workflow.
+//  1. Use [NewModelWithCapabilities] as the agent's Model. Calls are dispatched
+//     to the InvokeModel Temporal Activity, where a ModelFactory reconstructs
+//     the real model on the Worker.
 //  2. Pass the bridged context.Context returned by [NewContext] to Runner.Run,
 //     which installs Temporal-deterministic providers for time, UUIDs and
 //     concurrent fan-out on the ADK platform seams.
