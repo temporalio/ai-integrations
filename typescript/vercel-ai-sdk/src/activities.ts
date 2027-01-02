@@ -13,7 +13,7 @@ import type {
   SharedV4Warning,
   ProviderV4,
 } from '@ai-sdk/provider';
-import { APICallError, getErrorMessage } from '@ai-sdk/provider';
+import { AISDKError, APICallError, getErrorMessage } from '@ai-sdk/provider';
 import { detectMediaType, isFullMediaType, isUrlSupported } from '@ai-sdk/provider-utils';
 import { asSchema, createDownload, type Schema, type ToolExecutionOptions } from 'ai';
 import type { MCPClient } from '@ai-sdk/mcp';
@@ -57,6 +57,67 @@ async function callProvider<T>(call: () => PromiseLike<T>): Promise<T> {
         type: error.constructor.name,
         nonRetryable: true,
         cause: error,
+      });
+    }
+    throw error;
+  }
+}
+
+// JSON-RPC errors that a retry of the same request cannot fix: parse error, invalid request,
+// method not found and invalid params. Internal errors, transport errors, timeouts, unknown codes
+// and a lost session (see `isSessionLost`) stay retryable.
+const MCP_INVALID_REQUEST = -32600;
+const NON_RETRYABLE_MCP_ERROR_CODES = new Set([-32700, MCP_INVALID_REQUEST, -32601, -32602]);
+
+// The messages that the Python MCP plugins also take as a lost session.
+const MCP_SESSION_LOST_MESSAGES = new Set(['Session terminated', 'Session not found']);
+
+interface JsonRpcError {
+  code: number;
+  message: string;
+  data?: unknown;
+  statusCode?: number;
+}
+
+// The JSON-RPC error response behind an MCP client error. `@ai-sdk/mcp` does not export
+// `MCPClientError`, so it is recognised by name. After a retried tool call, the SDK puts the final
+// error in the `cause` of an error that has no `code`.
+function findJsonRpcError(error: unknown): JsonRpcError | undefined {
+  while (AISDKError.isInstance(error) && error.name === 'MCPClientError') {
+    const { code, message, data, statusCode, cause } = error as AISDKError & Partial<JsonRpcError>;
+    if (code !== undefined) return { code, message, data, statusCode };
+    error = cause;
+  }
+  return undefined;
+}
+
+// A server answers HTTP 404 for a session it no longer knows, for example after a restart, and can
+// report it as an invalid request. The failed call drops the pooled connection, so a retry opens a
+// new session. Older versions of `@ai-sdk/mcp` leave out the HTTP status of a JSON-RPC error, so
+// the message is checked too.
+function isSessionLost({ code, message, data, statusCode }: JsonRpcError): boolean {
+  return (
+    code === MCP_INVALID_REQUEST &&
+    (statusCode === 404 || (data == null && MCP_SESSION_LOST_MESSAGES.has(message)))
+  );
+}
+
+// An MCP request that fails the same way on retry becomes a non-retryable failure instead of an
+// error that the Activity retry policy would retry until it gives up.
+async function failNonRetryableMcpError<T>(request: () => Promise<T>): Promise<T> {
+  try {
+    return await request();
+  } catch (error) {
+    const rpcError = findJsonRpcError(error);
+    if (rpcError !== undefined && NON_RETRYABLE_MCP_ERROR_CODES.has(rpcError.code) && !isSessionLost(rpcError)) {
+      // No `cause`: the original error holds the whole error response of the server, and Event
+      // History must not record its `data`.
+      throw ApplicationFailure.create({
+        message: rpcError.message,
+        // The type the other MCP integrations give to the same failure.
+        type: 'MCPProtocolError',
+        nonRetryable: true,
+        details: [rpcError.code],
       });
     }
     throw error;
@@ -235,7 +296,8 @@ function describeValue(value: unknown): string {
 }
 
 async function resolveMcpClient(name: string, factory: McpClientFactory, clientArgs: unknown): Promise<MCPClient> {
-  const client = await factory(clientArgs);
+  // A factory connects to the server, so it can fail with a JSON-RPC error on `initialize`.
+  const client = await failNonRetryableMcpError(async () => await factory(clientArgs));
   if (client == null || typeof client.tools !== 'function' || typeof client.close !== 'function') {
     // A rejected client may still hold a connection; release it before failing. Best-effort, so a
     // cleanup error can't replace the validation failure.
@@ -616,7 +678,7 @@ function activitiesForName(name: string, mcpClientFactory: McpClientFactory, idl
       // Opt-out: restore the original create-then-close-per-call behavior.
       const mcpClient = await resolveMcpClient(name, mcpClientFactory, args.clientArgs);
       try {
-        return await extractTools(mcpClient);
+        return await failNonRetryableMcpError(() => extractTools(mcpClient));
       } finally {
         await mcpClient.close();
       }
@@ -625,7 +687,7 @@ function activitiesForName(name: string, mcpClientFactory: McpClientFactory, idl
     let broken = false;
     try {
       const mcpClient = await client;
-      return await extractTools(mcpClient);
+      return await failNonRetryableMcpError(() => extractTools(mcpClient));
     } catch (err) {
       // The session may be broken (e.g. the server was restarted); mark it so it's dropped once no
       // concurrent call is still using it, instead of tearing down a connection siblings depend on.
@@ -640,7 +702,7 @@ function activitiesForName(name: string, mcpClientFactory: McpClientFactory, idl
       // Opt-out: restore the original create-then-close-per-call behavior.
       const mcpClient = await resolveMcpClient(name, mcpClientFactory, args.clientArgs);
       try {
-        return await callTool(mcpClient, args);
+        return await failNonRetryableMcpError(() => callTool(mcpClient, args));
       } finally {
         await mcpClient.close();
       }
@@ -649,7 +711,7 @@ function activitiesForName(name: string, mcpClientFactory: McpClientFactory, idl
     let broken = false;
     try {
       const mcpClient = await client;
-      return await callTool(mcpClient, args);
+      return await failNonRetryableMcpError(() => callTool(mcpClient, args));
     } catch (err) {
       // The session may be broken; mark it so it's dropped once no concurrent call is still using it,
       // instead of tearing down a connection siblings depend on.
